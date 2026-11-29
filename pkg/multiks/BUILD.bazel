@@ -1,0 +1,37 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "multiks",
+    srcs = [
+        "doc.go",
+        "http.go",
+        "manager.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/multiks",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/config",
+        "//pkg/ddl",
+        "//pkg/domain",
+        "//pkg/kv",
+        "//pkg/session",
+        "//pkg/store",
+        "//pkg/store/driver",
+        "//pkg/util/logutil",
+        "@com_github_pingcap_errors//:errors",
+        "@org_uber_go_zap//:zap",
+    ],
+)
+
+go_test(
+    name = "multiks_test",
+    srcs = ["manager_test.go"],
+    embed = [":multiks"],
+    deps = [
+        "//pkg/domain",
+        "//pkg/kv",
+        "//pkg/session",
+        "//pkg/store/mockstore",
+        "@com_github_stretchr_testify//require",
+    ],
+)

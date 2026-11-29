@@ -121,7 +121,39 @@ type InfoSyncer struct {
 // globalInfoSyncer stores the global infoSyncer.
 // Use a global variable for simply the code, use the domain.infoSyncer will have circle import problem in some pkg.
 // Use atomic.Pointer to avoid data race in the test.
-var globalInfoSyncer atomic.Pointer[InfoSyncer]
+var (
+	globalInfoSyncer    atomic.Pointer[InfoSyncer]
+	keyspaceInfoSyncers sync.Map // keyspace string -> *InfoSyncer
+)
+
+// GetInfoSyncerByKeyspace returns the InfoSyncer registered for the given keyspace,
+// falling back to globalInfoSyncer if not found.
+func GetInfoSyncerByKeyspace(ks string) (*InfoSyncer, error) {
+	if ks != "" {
+		if v, ok := keyspaceInfoSyncers.Load(ks); ok {
+			return v.(*InfoSyncer), nil
+		}
+	}
+	return getGlobalInfoSyncer()
+}
+
+// RemoveKeyspaceInfoSyncer unregisters a keyspace's InfoSyncer on runtime eviction
+// and rotates globalInfoSyncer away from it if it was the fallback global entry.
+func RemoveKeyspaceInfoSyncer(ks string, is *InfoSyncer) {
+	if ks != "" {
+		keyspaceInfoSyncers.CompareAndDelete(ks, is)
+	}
+	if is != nil && globalInfoSyncer.CompareAndSwap(is, nil) {
+		keyspaceInfoSyncers.Range(func(_, v any) bool {
+			if candidate, ok := v.(*InfoSyncer); ok && candidate != nil && candidate != is {
+				if globalInfoSyncer.CompareAndSwap(nil, candidate) {
+					return false
+				}
+			}
+			return true
+		})
+	}
+}
 
 func getGlobalInfoSyncer() (*InfoSyncer, error) {
 	v := globalInfoSyncer.Load()
@@ -150,6 +182,22 @@ type infoschemaMinTS interface {
 	GetAndResetRecentInfoSchemaTS(now uint64) uint64
 }
 
+// NewKeyspaceInfoSyncer initializes an InfoSyncer for a co-hosted keyspace in
+// multi-keyspace pool mode without overwriting an existing globalInfoSyncer.
+func NewKeyspaceInfoSyncer(
+	ctx context.Context,
+	uuid string,
+	serverIDGetter func() uint64,
+	etcdCli, unprefixedEtcdCli *clientv3.Client,
+	pdCli pd.Client, pdHTTPCli pdhttp.Client,
+	codec tikv.Codec,
+	skipRegisterToDashBoard bool,
+	infoCache infoschemaMinTS,
+	serverInfoOptions ...serverinfo.SyncerOption,
+) (*InfoSyncer, error) {
+	return initInfoSyncer(ctx, uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, false, serverInfoOptions...)
+}
+
 // GlobalInfoSyncerInit return a new InfoSyncer. It is exported for testing.
 func GlobalInfoSyncerInit(
 	ctx context.Context,
@@ -160,6 +208,21 @@ func GlobalInfoSyncerInit(
 	codec tikv.Codec,
 	skipRegisterToDashBoard bool,
 	infoCache infoschemaMinTS,
+	serverInfoOptions ...serverinfo.SyncerOption,
+) (*InfoSyncer, error) {
+	return initInfoSyncer(ctx, uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, true, serverInfoOptions...)
+}
+
+func initInfoSyncer(
+	ctx context.Context,
+	uuid string,
+	serverIDGetter func() uint64,
+	etcdCli, unprefixedEtcdCli *clientv3.Client,
+	pdCli pd.Client, pdHTTPCli pdhttp.Client,
+	codec tikv.Codec,
+	skipRegisterToDashBoard bool,
+	infoCache infoschemaMinTS,
+	overwriteGlobal bool,
 	serverInfoOptions ...serverinfo.SyncerOption,
 ) (*InfoSyncer, error) {
 	if pdHTTPCli != nil {
@@ -186,10 +249,16 @@ func GlobalInfoSyncerInit(
 	is.initScheduleManager()
 	is.initTiFlashReplicaManager(codec)
 	is.initResourceManagerClient(pdCli)
-	setGlobalInfoSyncer(is)
-
-	// Initialize affinity package
-	affinity.InitManager(is.pdHTTPCli)
+	if codec != nil && len(codec.GetKeyspace()) > 0 {
+		keyspaceInfoSyncers.Store(string(codec.GetKeyspace()), is)
+	}
+	if overwriteGlobal {
+		setGlobalInfoSyncer(is)
+		// Initialize affinity package
+		affinity.InitManager(is.pdHTTPCli)
+	} else if globalInfoSyncer.CompareAndSwap(nil, is) {
+		affinity.InitManager(is.pdHTTPCli)
+	}
 
 	return is, nil
 }
@@ -358,6 +427,16 @@ func SetKeyspaceConfig(ctx context.Context, keyspaceName string, config pdhttp.U
 // GetAllServerInfo gets all servers static information from etcd.
 func GetAllServerInfo(ctx context.Context) (map[string]*serverinfo.ServerInfo, error) {
 	is, err := getGlobalInfoSyncer()
+	if err != nil {
+		return nil, err
+	}
+	return is.svrInfoSyncer.GetAllServerInfo(ctx)
+}
+
+// GetAllServerInfoForKeyspace gets all servers static information from etcd
+// using the keyspace-specific InfoSyncer when available.
+func GetAllServerInfoForKeyspace(ctx context.Context, ks string) (map[string]*serverinfo.ServerInfo, error) {
+	is, err := GetInfoSyncerByKeyspace(ks)
 	if err != nil {
 		return nil, err
 	}

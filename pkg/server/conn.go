@@ -146,7 +146,7 @@ var (
 func newClientConn(s *Server) *clientConn {
 	cc := &clientConn{
 		server:       s,
-		connectionID: s.dom.NextConnID(),
+		connectionID: s.nextConnID(),
 		collation:    mysql.DefaultCollationID,
 		alloc:        arena.NewAllocator(32 * 1024),
 		chunkAlloc:   chunk.NewAllocator(),
@@ -177,6 +177,8 @@ type clientConn struct {
 	capability   uint32                  // client capability affects the way server handles client request.
 	connectionID uint64                  // atomically allocated by a global variable, unique in process scope.
 	user         string                  // user of the client.
+	bareUser     string                  // username without keyspace prefix in multi-keyspace mode.
+	keyspaceName string                  // target keyspace routed during handshake in multi-keyspace mode.
 	dbname       string                  // default database name.
 	salt         []byte                  // random bytes used for authentication.
 	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
@@ -415,7 +417,7 @@ func closeConn(cc *clientConn) error {
 	var err error
 	cc.closeOnce.Do(func() {
 		if cc.connectionID > 0 {
-			cc.server.dom.ReleaseConnID(cc.connectionID)
+			cc.server.releaseConnID(cc.connectionID)
 			cc.connectionID = 0
 		}
 		if cc.bufReadConn != nil {
@@ -505,27 +507,40 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	data = append(data, cc.salt[8:]...)
 	data = append(data, 0)
 	// auth-plugin name
-	if ctx := cc.getCtx(); ctx == nil {
-		if err := cc.openSession(); err != nil {
+	if _, isMultiKS := cc.server.driver.(KeyspaceAwareDriver); isMultiKS {
+		// In multi-keyspace mode the target keyspace is only known after the client
+		// sends HandshakeResponse41 (username/connect-attrs). Advertise the default
+		// auth plugin without hydrating any keyspace; checkAuthPlugin will issue an
+		// AuthSwitchRequest if the target keyspace's user requires a different plugin.
+		defAuthPlugin := mysql.AuthNativePassword
+		if sv := variable.GetSysVar(vardef.DefaultAuthPlugin); sv != nil && sv.Value != "" {
+			defAuthPlugin = sv.Value
+		}
+		cc.authPlugin = defAuthPlugin
+		data = append(data, []byte(defAuthPlugin)...)
+	} else {
+		if ctx := cc.getCtx(); ctx == nil {
+			if err := cc.openSession(); err != nil {
+				return err
+			}
+		}
+		defAuthPlugin, err := cc.ctx.GetSessionVars().GetGlobalSystemVar(context.Background(), vardef.DefaultAuthPlugin)
+		if err != nil {
 			return err
 		}
-	}
-	defAuthPlugin, err := cc.ctx.GetSessionVars().GetGlobalSystemVar(context.Background(), vardef.DefaultAuthPlugin)
-	if err != nil {
-		return err
-	}
-	cc.authPlugin = defAuthPlugin
-	data = append(data, []byte(defAuthPlugin)...)
+		cc.authPlugin = defAuthPlugin
+		data = append(data, []byte(defAuthPlugin)...)
 
-	// Close the session to force this to be re-opened after we parse the response. This is needed
-	// to ensure we use the collation and client flags from the response for the session.
-	if err = cc.ctx.Close(); err != nil {
-		return err
+		// Close the session to force this to be re-opened after we parse the response. This is needed
+		// to ensure we use the collation and client flags from the response for the session.
+		if err = cc.ctx.Close(); err != nil {
+			return err
+		}
+		cc.SetCtx(nil)
 	}
-	cc.SetCtx(nil)
 
 	data = append(data, 0)
-	if err = cc.writePacket(data); err != nil {
+	if err := cc.writePacket(data); err != nil {
 		return err
 	}
 	return cc.flush(ctx)
@@ -838,7 +853,21 @@ func (cc *clientConn) SessionStatusToString() string {
 }
 
 func (cc *clientConn) openSession() error {
-	ctx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	var (
+		ctx *TiDBContext
+		err error
+	)
+	if ksDriver, ok := cc.server.driver.(KeyspaceAwareDriver); ok {
+		ksName, bareUser := ExtractKeyspaceAndUser(cc.user, cc.attrs)
+		if ksName == "" {
+			return errors.New("keyspace is required in multi-keyspace mode: specify username as '<keyspace>.<user>' or connection attribute 'keyspace'")
+		}
+		cc.keyspaceName = ksName
+		cc.bareUser = bareUser
+		ctx, err = ksDriver.OpenCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	} else {
+		ctx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	}
 	if err != nil {
 		return err
 	}
@@ -971,6 +1000,15 @@ func (cc *clientConn) checkAuthPlugin(ctx context.Context, resp *handshake.Respo
 	}
 	if identity == nil {
 		identity, err = cc.ctx.MatchIdentity(ctx, cc.user, host)
+		if err != nil && cc.keyspaceName != "" && cc.bareUser != "" && cc.bareUser != cc.user {
+			// In multi-keyspace mode, allow both "<keyspace>.<user>" (Starter style)
+			// and bare "<user>" (standard bootstrap) accounts inside the target keyspace.
+			if bareIdentity, bareErr := cc.ctx.MatchIdentity(ctx, cc.bareUser, host); bareErr == nil {
+				cc.user = cc.bareUser
+				identity = bareIdentity
+				err = nil
+			}
+		}
 		if err != nil {
 			return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, host, hasPassword)
 		}
@@ -2808,7 +2846,12 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
-	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	var tidbCtx *TiDBContext
+	if ksDriver, ok := cc.server.driver.(KeyspaceAwareDriver); ok && cc.keyspaceName != "" {
+		tidbCtx, err = ksDriver.OpenCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	} else {
+		tidbCtx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	}
 	if err != nil {
 		return err
 	}

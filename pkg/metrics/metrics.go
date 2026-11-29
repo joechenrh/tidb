@@ -416,6 +416,19 @@ func Register(cs ...prometheus.Collector) {
 	prometheus.MustRegister(cs...)
 }
 
+// TryRegister registers a collector and returns true if it was newly registered.
+// If an identical collector is already registered (e.g. when multiple domains
+// coexist in one process), it returns false without panicking.
+func TryRegister(c prometheus.Collector) bool {
+	if err := prometheus.Register(c); err != nil {
+		if _, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			return false
+		}
+		panic(err)
+	}
+	return true
+}
+
 // Unregister unregisters custom collectors.
 func Unregister(cs ...prometheus.Collector) {
 	for _, c := range cs {

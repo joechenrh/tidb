@@ -135,9 +135,11 @@ var (
 )
 
 const (
-	indexUsageGCDuration  = 30 * time.Minute
-	systemSessionPoolSize = 200
-	dxfSessionPoolSize    = 100
+	indexUsageGCDuration      = 30 * time.Minute
+	systemSessionPoolSize     = 200
+	dxfSessionPoolSize        = 100
+	thinSystemSessionPoolSize = 16
+	thinInfoCacheLimit        = 2
 )
 
 // NewMockDomain is only used for test
@@ -246,6 +248,11 @@ type Domain struct {
 	// only used for nextgen
 	crossKSSessMgr           *crossks.Manager
 	crossKSSessFactoryGetter func(string, validatorapi.Validator) pools.Factory
+
+	// thinMode runs this Domain as a lightweight tenant runtime inside a
+	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
+	// per-tenant background loops, non-clobbering infosync).
+	thinMode bool
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -518,7 +525,9 @@ func (do *Domain) Close() {
 	}
 	do.closeInferenceProviders()
 
-	do.runawayManager.Stop()
+	if do.runawayManager != nil {
+		do.runawayManager.Stop()
+	}
 
 	do.slowQuery.Close()
 
@@ -536,12 +545,19 @@ func (do *Domain) Close() {
 		do.info.ServerInfoSyncer().RemoveServerInfo()
 		do.info.RemoveMinStartTS()
 		do.info.ServerInfoSyncer().RemoveTopologyInfo()
+		if do.thinMode && do.store != nil {
+			infosync.RemoveKeyspaceInfoSyncer(do.store.GetKeyspace(), do.info)
+		}
 	}
 	if do.unprefixedEtcdCli != nil {
-		terror.Log(errors.Trace(do.unprefixedEtcdCli.Close()))
+		if err := do.unprefixedEtcdCli.Close(); err != nil && !errors.ErrorEqual(err, context.Canceled) {
+			terror.Log(errors.Trace(err))
+		}
 	}
 	if do.etcdClient != nil {
-		terror.Log(errors.Trace(do.etcdClient.Close()))
+		if err := do.etcdClient.Close(); err != nil && !errors.ErrorEqual(err, context.Canceled) {
+			terror.Log(errors.Trace(err))
+		}
 	}
 
 	do.sysSessionPool.Close()
@@ -574,6 +590,20 @@ func NewDomain(store kv.Storage, schemaLease time.Duration, statsLease time.Dura
 	return NewDomainWithEtcdClient(store, schemaLease, statsLease, dumpFileGcLease, factory, nil, nil, nil)
 }
 
+// NewThinDomain creates a lightweight Domain tailored for multi-keyspace pool
+// nodes (slim session pools, slim InfoCache, shared etcd transport, no
+// per-tenant global singleton clobbering).
+func NewThinDomain(
+	store kv.Storage,
+	schemaLease time.Duration,
+	factory pools.Factory,
+	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
+	schemaFilter issyncer.Filter,
+	serverInfoSyncerOptions ...serverinfo.SyncerOption,
+) *Domain {
+	return newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, true, serverInfoSyncerOptions...)
+}
+
 // NewDomainWithEtcdClient creates a new domain with etcd client. Should not create multiple domains for the same store.
 func NewDomainWithEtcdClient(
 	store kv.Storage,
@@ -586,22 +616,50 @@ func NewDomainWithEtcdClient(
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
+	return newDomainImpl(store, schemaLease, statsLease, dumpFileGcLease, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, false, serverInfoSyncerOptions...)
+}
+
+func newDomainImpl(
+	store kv.Storage,
+	schemaLease time.Duration,
+	statsLease time.Duration,
+	dumpFileGcLease time.Duration,
+	factory pools.Factory,
+	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
+	etcdClient *clientv3.Client,
+	schemaFilter issyncer.Filter,
+	thinMode bool,
+	serverInfoSyncerOptions ...serverinfo.SyncerOption,
+) *Domain {
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
+	sysPoolSize := systemSessionPoolSize
+	dxfPoolSize := dxfSessionPoolSize
+	infoCacheLimit := int(vardef.SchemaVersionCacheLimit.Load())
+	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
+	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
+	if thinMode {
+		sysPoolSize = thinSystemSessionPoolSize
+		dxfPoolSize = 1
+		infoCacheLimit = thinInfoCacheLimit
+		topNSlow = 0
+		recentSlow = 0
+	}
 	do := &Domain{
 		store:             store,
 		exit:              make(chan struct{}),
-		sysSessionPool:    createInternalSessionPool(systemSessionPoolSize, factory),
-		dxfSessionPool:    createInternalSessionPool(dxfSessionPoolSize, factory),
+		sysSessionPool:    createInternalSessionPool(sysPoolSize, factory),
+		dxfSessionPool:    createInternalSessionPool(dxfPoolSize, factory),
 		statsLease:        statsLease,
 		schemaLease:       schemaLease,
-		slowQuery:         newTopNSlowQueries(config.GetGlobalConfig().InMemSlowQueryTopNNum, time.Hour*24*7, config.GetGlobalConfig().InMemSlowQueryRecentNum),
+		slowQuery:         newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
 		dumpFileGcChecker: &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}},
+		thinMode:          thinMode,
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
 		serverInfoSyncerOptions:  serverInfoSyncerOptions,
 	}
 
-	do.advancedSysSessionPool = syssession.NewAdvancedSessionPool(systemSessionPoolSize, func() (syssession.SessionContext, error) {
+	do.advancedSysSessionPool = syssession.NewAdvancedSessionPool(sysPoolSize, func() (syssession.SessionContext, error) {
 		r, err := factory()
 		if err != nil {
 			return nil, err
@@ -613,7 +671,7 @@ func NewDomainWithEtcdClient(
 		}
 		return sctx, nil
 	})
-	do.infoCache = infoschema.NewCache(do.store, int(vardef.SchemaVersionCacheLimit.Load()))
+	do.infoCache = infoschema.NewCache(do.store, infoCacheLimit)
 	do.stopAutoAnalyze.Store(false)
 	do.wg = util.NewWaitGroupEnhancedWrapper("domain", do.exit, config.GetGlobalConfig().TiDBEnableExitCheck)
 	do.expensiveQueryHandle = expensivequery.NewExpensiveQueryHandle(do.exit)
@@ -676,21 +734,31 @@ func (do *Domain) Init(
 		return errors.Trace(err)
 	}
 	if len(addrs) > 0 {
-		cli, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
-		if err2 != nil {
-			return errors.Trace(err2)
+		if do.thinMode && config.GetGlobalConfig().MultiKeyspace.SharedTransport {
+			cli, unprefixedCli, err2 := kvstore.AcquireSharedEtcdCli(do.store)
+			if err2 != nil {
+				return errors.Trace(err2)
+			}
+			do.etcdClient = cli
+			do.autoidClient = autoid.NewClientDiscover(cli)
+			do.unprefixedEtcdCli = unprefixedCli
+		} else {
+			cli, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
+			if err2 != nil {
+				return errors.Trace(err2)
+			}
+			etcd.SetEtcdCliByNamespace(cli, keyspace.MakeKeyspaceEtcdNamespace(do.store.GetCodec()))
+
+			do.etcdClient = cli
+
+			do.autoidClient = autoid.NewClientDiscover(cli)
+
+			unprefixedEtcdCli, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
+			if err2 != nil {
+				return errors.Trace(err2)
+			}
+			do.unprefixedEtcdCli = unprefixedEtcdCli
 		}
-		etcd.SetEtcdCliByNamespace(cli, keyspace.MakeKeyspaceEtcdNamespace(do.store.GetCodec()))
-
-		do.etcdClient = cli
-
-		do.autoidClient = autoid.NewClientDiscover(cli)
-
-		unprefixedEtcdCli, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
-		if err2 != nil {
-			return errors.Trace(err2)
-		}
-		do.unprefixedEtcdCli = unprefixedEtcdCli
 	}
 
 	ctx, cancelFunc := context.WithCancel(context.Background())
@@ -756,10 +824,16 @@ func (do *Domain) Init(
 
 	// step 1: prepare the info/schema syncer which domain reload needed.
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
-	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard
-	do.info, err = infosync.GlobalInfoSyncerInit(ctx, do.ddl.GetID(), do.ServerID,
-		do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
-		do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
+	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.thinMode
+	if do.thinMode {
+		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, do.ddl.GetID(), do.ServerID,
+			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
+			do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
+	} else {
+		do.info, err = infosync.GlobalInfoSyncerInit(ctx, do.ddl.GetID(), do.ServerID,
+			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
+			do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
+	}
 	if err != nil {
 		return err
 	}
@@ -772,7 +846,7 @@ func (do *Domain) Init(
 	schemaVerSyncer.SetServerInfoSyncer(do.info.ServerInfoSyncer())
 
 	// step 2: initialize the global kill, which depends on `globalInfoSyncer`.`
-	if config.GetGlobalConfig().EnableGlobalKill {
+	if !do.thinMode && config.GetGlobalConfig().EnableGlobalKill {
 		do.connIDAllocator = globalconn.NewGlobalAllocator(do.ServerID, config.GetGlobalConfig().Enable32BitsConnectionID)
 
 		if do.etcdClient != nil {
@@ -794,10 +868,14 @@ func (do *Domain) Init(
 		do.connIDAllocator = globalconn.NewSimpleAllocator()
 	}
 
-	// should put `initResourceGroupsController` after fetching server ID
-	err = do.initResourceGroupsController(ctx, pdCli, do.ServerID())
-	if err != nil {
-		return err
+	// should put `initResourceGroupsController` after fetching server ID.
+	// Thin multi-keyspace domains skip per-tenant resource group controllers to
+	// avoid O(N) PD watcher goroutines and global client-go interceptor clobbering.
+	if !do.thinMode {
+		err = do.initResourceGroupsController(ctx, pdCli, do.ServerID())
+		if err != nil {
+			return err
+		}
 	}
 
 	do.isSyncer.InitRequiredFields(

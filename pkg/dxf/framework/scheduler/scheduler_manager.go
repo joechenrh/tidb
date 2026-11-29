@@ -650,9 +650,11 @@ func (sm *Manager) collectLoop() {
 	ticker := time.NewTicker(defaultCollectMetricsInterval)
 	defer ticker.Stop()
 	sm.metricCollector = dxfmetric.NewCollector()
-	metrics.Register(sm.metricCollector)
+	registered := metrics.TryRegister(sm.metricCollector)
 	defer func() {
-		metrics.Unregister(sm.metricCollector)
+		if registered {
+			metrics.Unregister(sm.metricCollector)
+		}
 	}()
 	trace := traceevent.NewTrace()
 	ctx := tracing.WithFlightRecorder(sm.ctx, trace)

@@ -68,6 +68,7 @@ type domainMap struct {
 type domainCreateOptions struct {
 	extWorkloadMgr          extworkload.Manager
 	serverInfoSyncerOptions []serverinfo.SyncerOption
+	thinMode                bool
 }
 
 // Get or create the domain for store.
@@ -87,6 +88,7 @@ func (dm *domainMap) GetOrCreateWithFilter(store kv.Storage, filter issyncer.Fil
 
 func (dm *domainMap) getDomainForGlobalVarInit(store kv.Storage) (d *domain.Domain, err error) {
 	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, domainCreateOptions{
+		thinMode:                config.GetGlobalConfig().MultiKeyspace.Enabled,
 		serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()},
 	})
 }
@@ -125,14 +127,19 @@ func (dm *domainMap) getWithEtcdClient(
 			zap.Stringer("stats lease", statisticLease))
 		factory := getSessionFactory(store)
 		sysFactory := getSessionFactoryWithDom(store)
-		d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
-			func(targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
-				return getCrossKSSessionFactory(store, targetKS, schemaValidator)
-			},
-			etcdClient,
-			schemaFilter,
-			opts.serverInfoSyncerOptions...,
-		)
+		crossKSGetter := func(targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
+			return getCrossKSSessionFactory(store, targetKS, schemaValidator)
+		}
+		if opts.thinMode {
+			d = domain.NewThinDomain(store, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
+		} else {
+			d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
+				crossKSGetter,
+				etcdClient,
+				schemaFilter,
+				opts.serverInfoSyncerOptions...,
+			)
+		}
 		d.SetExternalWorkloadManager(opts.extWorkloadMgr)
 
 		var ddlInjector func(ddl.DDL, ddl.Executor, *infoschema.InfoCache) *schematracker.Checker

@@ -110,12 +110,21 @@ func WithPDClientConfig(client config.PDClient) Option {
 	}
 }
 
+// WithSharedTransport configures TiKVDriver to reuse a pooled shared PD client
+// and TiKV RPCClient across keyspaces on the same cluster.
+func WithSharedTransport(enabled bool) Option {
+	return func(c *TiKVDriver) {
+		c.sharedTransport = enabled
+	}
+}
+
 // TiKVDriver implements engine TiKV.
 type TiKVDriver struct {
 	pdConfig        config.PDClient
 	security        config.Security
 	tikvConfig      config.TiKVClient
 	txnLocalLatches config.TxnLocalLatches
+	sharedTransport bool
 }
 
 // Open opens or creates an TiKV storage with given path using global config.
@@ -144,6 +153,9 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	pdAddrsInConfigPath, disableGC, keyspaceName, err := config.ParsePath(path)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	if d.sharedTransport || strings.Contains(path, "sharedTransport=true") {
+		return d.openWithSharedTransport(pdAddrsInConfigPath, disableGC, keyspaceName)
 	}
 
 	var (
@@ -252,9 +264,23 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if d.txnLocalLatches.Enabled {
 		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
 	}
+	return buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, uuid)
+}
+
+func buildTiKVStore(
+	s *tikv.KVStore,
+	tlsConfig *tls.Config,
+	disableGC bool,
+	codec tikv.Codec,
+	clusterID uint64,
+	keyspaceName string,
+	metaServiceInfo *metaservice.Info,
+	uuid string,
+) (kv.Storage, error) {
 	coprCacheConfig := &config.GetGlobalConfig().TiKVClient.CoprCache
 	coprStore, err := copr.NewStore(s, coprCacheConfig)
 	if err != nil {
+		_ = s.Close()
 		return nil, errors.Trace(err)
 	}
 

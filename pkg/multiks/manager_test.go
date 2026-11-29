@@ -1,0 +1,271 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package multiks
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/stretchr/testify/require"
+)
+
+func TestManagerSingleflightAndRefcount(t *testing.T) {
+	var hydrateCount atomic.Int32
+	var closeCount atomic.Int32
+
+	mgr := NewManager(
+		Config{IdleTimeout: 0, MaxActive: 10},
+		WithHydrateFunc(func(_ context.Context, _ string) (kv.Storage, *domain.Domain, error) {
+			hydrateCount.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			return nil, nil, nil
+		}),
+		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {
+			closeCount.Add(1)
+		}),
+	)
+	defer mgr.Close()
+
+	const workers = 16
+	handles := make([]*Handle, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			h, err := mgr.Acquire(context.Background(), "ks_alpha")
+			require.NoError(t, err)
+			handles[idx] = h
+		}(i)
+	}
+	wg.Wait()
+
+	require.Equal(t, int32(1), hydrateCount.Load(), "concurrent cold acquires must coalesce via singleflight")
+	snap := mgr.SnapshotStatus()
+	require.Equal(t, 1, snap.ActiveKeyspaces)
+	require.Equal(t, int64(workers), snap.Runtimes[0].ActiveConns)
+
+	for _, h := range handles {
+		h.Release()
+		h.Release() // idempotent
+	}
+	snap = mgr.SnapshotStatus()
+	require.Equal(t, 0, snap.ActiveKeyspaces)
+	require.Equal(t, 1, snap.WarmIdleKeyspaces)
+	require.Equal(t, int64(0), snap.Runtimes[0].ActiveConns)
+	require.Equal(t, int32(0), closeCount.Load())
+}
+
+func TestManagerIdleTTLEvictionAndRehydration(t *testing.T) {
+	var hydrateCount atomic.Int32
+	var closeCount atomic.Int32
+
+	mgr := NewManager(
+		Config{
+			IdleTimeout:   80 * time.Millisecond,
+			SweepInterval: 20 * time.Millisecond,
+			MaxActive:     10,
+		},
+		WithHydrateFunc(func(_ context.Context, _ string) (kv.Storage, *domain.Domain, error) {
+			hydrateCount.Add(1)
+			return nil, nil, nil
+		}),
+		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {
+			closeCount.Add(1)
+		}),
+	)
+	defer mgr.Close()
+
+	h1, err := mgr.Acquire(context.Background(), "ks_ttl")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), hydrateCount.Load())
+
+	// Active connection must prevent eviction beyond IdleTimeout.
+	time.Sleep(130 * time.Millisecond)
+	require.Equal(t, int32(0), closeCount.Load())
+
+	// Releasing allows the sweeper to evict the runtime.
+	h1.Release()
+	require.Eventually(t, func() bool {
+		return closeCount.Load() == 1
+	}, 2*time.Second, 15*time.Millisecond)
+
+	snap := mgr.SnapshotStatus()
+	require.Equal(t, 0, snap.TotalHydrated)
+	require.Equal(t, int64(1), snap.TotalEvictions)
+
+	// Acquiring again cleanly re-hydrates.
+	h2, err := mgr.Acquire(context.Background(), "ks_ttl")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), hydrateCount.Load())
+	h2.Release()
+}
+
+func TestManagerLRUCapacityEviction(t *testing.T) {
+	var evicted []string
+	var mu sync.Mutex
+
+	mgr := NewManager(
+		Config{IdleTimeout: 0, MaxActive: 2},
+		WithHydrateFunc(func(_ context.Context, _ string) (kv.Storage, *domain.Domain, error) {
+			return nil, nil, nil
+		}),
+		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {
+			mu.Lock()
+			evicted = append(evicted, "evicted")
+			mu.Unlock()
+		}),
+	)
+	defer mgr.Close()
+
+	h1, err := mgr.Acquire(context.Background(), "ks_1")
+	require.NoError(t, err)
+	h2, err := mgr.Acquire(context.Background(), "ks_2")
+	require.NoError(t, err)
+
+	// Both active: 3rd keyspace must fail cleanly with capacity error.
+	_, err = mgr.Acquire(context.Background(), "ks_3")
+	require.ErrorIs(t, err, ErrMaxActiveKeyspacesReached)
+
+	// Release ks_1 first, then ks_2 so ks_1 is LRU idle.
+	h1.Release()
+	time.Sleep(5 * time.Millisecond)
+	h2.Release()
+
+	// Acquiring ks_3 must evict ks_1 (LRU) and keep ks_2.
+	h3, err := mgr.Acquire(context.Background(), "ks_3")
+	require.NoError(t, err)
+	defer h3.Release()
+
+	snap := mgr.SnapshotStatus()
+	require.Equal(t, 2, snap.TotalHydrated)
+	require.Equal(t, int64(1), snap.TotalEvictions)
+	names := []string{snap.Runtimes[0].Keyspace, snap.Runtimes[1].Keyspace}
+	require.Equal(t, []string{"ks_2", "ks_3"}, names)
+
+	// Verify HTTP status & evict handlers.
+	rec := httptest.NewRecorder()
+	mgr.StatusHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/multi-keyspace/status", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var httpSnap StatusSnapshot
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &httpSnap))
+	require.Equal(t, 2, httpSnap.TotalHydrated)
+
+	rec2 := httptest.NewRecorder()
+	mgr.EvictHandler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/multi-keyspace/evict", nil))
+	require.Equal(t, http.StatusOK, rec2.Code)
+	require.Equal(t, 1, mgr.SnapshotStatus().TotalHydrated, "only ks_3 (active) should remain after evicting idle")
+}
+
+func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
+	// Keep persistent backing mockstores per logical keyspace so eviction and
+	// re-hydration verify true state persistence across runtime lifecycles.
+	stores := make(map[string]kv.Storage)
+	var mu sync.Mutex
+	for _, ks := range []string{"ks_a", "ks_b"} {
+		st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+		require.NoError(t, err)
+		stores[ks] = st
+		t.Cleanup(func() { _ = st.Close() })
+	}
+
+	mgr := NewManager(
+		Config{IdleTimeout: 0, MaxActive: 10, RunDDL: true},
+		WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			mu.Lock()
+			st := stores[ks]
+			mu.Unlock()
+			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+		WithCloseRuntimeFunc(func(_ kv.Storage, dom *domain.Domain) {
+			if dom != nil {
+				dom.Close()
+			}
+		}),
+	)
+	defer mgr.Close()
+
+	execSQL := func(st kv.Storage, sql string) [][]string {
+		se, err := session.CreateSession(st)
+		require.NoError(t, err)
+		defer se.Close()
+		rss, err := se.Execute(context.Background(), sql)
+		require.NoError(t, err)
+		var out [][]string
+		for _, rs := range rss {
+			chk := rs.NewChunk(nil)
+			for {
+				require.NoError(t, rs.Next(context.Background(), chk))
+				if chk.NumRows() == 0 {
+					break
+				}
+				for i := range chk.NumRows() {
+					row := chk.GetRow(i)
+					vals := make([]string, chk.NumCols())
+					for c := range chk.NumCols() {
+						d := row.GetDatum(c, &rs.Fields()[c].Column.FieldType)
+						vals[c] = d.GetString()
+					}
+					out = append(out, vals)
+				}
+			}
+			require.NoError(t, rs.Close())
+		}
+		return out
+	}
+
+	// Hydrate two independent keyspaces simultaneously in the same process.
+	ha, err := mgr.Acquire(context.Background(), "ks_a")
+	require.NoError(t, err)
+	hb, err := mgr.Acquire(context.Background(), "ks_b")
+	require.NoError(t, err)
+
+	// Both create identically named databases and tables with different secrets.
+	execSQL(ha.Store(), "CREATE DATABASE app")
+	execSQL(ha.Store(), "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
+	execSQL(ha.Store(), "INSERT INTO app.memories VALUES (1, 'alpha-only')")
+
+	execSQL(hb.Store(), "CREATE DATABASE app")
+	execSQL(hb.Store(), "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
+	execSQL(hb.Store(), "INSERT INTO app.memories VALUES (1, 'beta-only')")
+
+	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha.Store(), "SELECT secret FROM app.memories"))
+	require.Equal(t, [][]string{{"beta-only"}}, execSQL(hb.Store(), "SELECT secret FROM app.memories"))
+
+	// Evict both runtimes and verify clean re-hydration with data intact.
+	ha.Release()
+	hb.Release()
+	require.Equal(t, 2, mgr.EvictIdleNow())
+	require.Equal(t, 0, mgr.SnapshotStatus().TotalHydrated)
+
+	ha2, err := mgr.Acquire(context.Background(), "ks_a")
+	require.NoError(t, err)
+	defer ha2.Release()
+	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha2.Store(), "SELECT secret FROM app.memories"))
+}

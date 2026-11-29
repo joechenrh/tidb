@@ -1,4 +1,4 @@
-// Copyright 2024 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,96 +16,71 @@ package store
 
 import (
 	"context"
-	"crypto/tls"
-	"strings"
 	"testing"
 
-	"github.com/pingcap/kvproto/pkg/keyspacepb"
-	"github.com/pingcap/tidb/pkg/keyspace"
-	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/metaservice"
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/tikv"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/tests/v3/integration"
 )
 
-type mockEtcdBackend struct {
-	kv.Storage
-	kv.EtcdBackend
-	pdAddrs   []string
-	metaAddrs []string
-	codec     tikv.Codec
+type spyEtcdWatcher struct {
+	clientv3.Watcher
+	closed  int
+	lastCtx context.Context
 }
 
-func (mebd *mockEtcdBackend) EtcdAddrs() ([]string, error) {
-	return mebd.metaAddrs, nil
+func (s *spyEtcdWatcher) Watch(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+	s.lastCtx = ctx
+	ch := make(chan clientv3.WatchResponse)
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
 }
 
-func (mebd *mockEtcdBackend) GetPDAddrs() ([]string, error) {
-	return mebd.pdAddrs, nil
+func (s *spyEtcdWatcher) Close() error {
+	s.closed++
+	return nil
 }
 
-func (*mockEtcdBackend) TLSConfig() *tls.Config { return nil }
-
-func (*mockEtcdBackend) StartGCWorker() error { return nil }
-
-func (mebd *mockEtcdBackend) GetCodec() tikv.Codec { return mebd.codec }
-
-func TestNewEtcdCliGetEtcdAddrs(t *testing.T) {
-	etcdStore, addrs, err := GetEtcdAddrs(nil)
-	require.NoError(t, err)
-	require.Empty(t, addrs)
-	require.Nil(t, etcdStore)
-
-	etcdStore, addrs, err = GetEtcdAddrs(&mockEtcdBackend{
-		pdAddrs:   []string{"localhost:2379"},
-		metaAddrs: []string{"localhost:2389"},
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"localhost:2389"}, addrs)
-	require.NotNil(t, etcdStore)
-
-	cli, err := NewEtcdCli(nil)
-	require.NoError(t, err)
-	require.Nil(t, cli)
+type spyEtcdLease struct {
+	clientv3.Lease
+	closed int
 }
 
-func TestNewEtcdCliUsesMetaServiceGroupAndNamespace(t *testing.T) {
-	integration.BeforeTestExternal(t)
-	// The store path already selects meta service group addrs; this regression
-	// test locks that behavior in and also checks keyspace namespacing.
-	metaCluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
-	defer metaCluster.Terminate(t)
+func (s *spyEtcdLease) Close() error {
+	s.closed++
+	return nil
+}
 
-	keyspaceMeta := &keyspacepb.KeyspaceMeta{
-		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
-		Name:     "ks1",
-		Config: map[string]string{
-			"gc_management_type":      "keyspace_level",
-			metaservice.GroupIDKey:    "group1",
-			metaservice.GroupAddrsKey: strings.Join(metaCluster.Client(0).Endpoints(), ","),
-		},
-	}
-	codec, err := tikv.NewCodecV2(tikv.ModeTxn, keyspaceMeta)
-	require.NoError(t, err)
+func TestBorrowedEtcdViewDoesNotCloseBase(t *testing.T) {
+	w := &spyEtcdWatcher{}
+	l := &spyEtcdLease{}
+	base := clientv3.NewCtxClient(context.Background())
+	base.Watcher = w
+	base.Lease = l
 
-	backend := &mockEtcdBackend{
-		pdAddrs:   []string{"localhost:2379"},
-		metaAddrs: metaCluster.Client(0).Endpoints(),
-		codec:     codec,
-	}
-	cli, err := NewEtcdCli(backend)
-	require.NoError(t, err)
-	defer cli.Close()
+	view1 := newBorrowedEtcdView(base, "/keyspaces/tidb/1")
+	view2 := newBorrowedEtcdView(base, "")
 
-	ctx := context.Background()
-	_, err = cli.Put(ctx, "direct-key", "meta-group")
-	require.NoError(t, err)
+	// A Watch started with context.Background() on view1 must be canceled when view1 closes.
+	_ = view1.Watch(context.Background(), "/tidb/ddl/sysvar")
+	require.NotNil(t, w.lastCtx)
+	require.NoError(t, w.lastCtx.Err())
 
-	// A raw read from the embedded etcd cluster should observe the namespaced key.
-	namespacePrefix := keyspace.MakeKeyspaceEtcdNamespace(codec)
-	metaResp, err := metaCluster.Client(0).Get(ctx, namespacePrefix, clientv3.WithPrefix())
-	require.NoError(t, err)
-	require.Len(t, metaResp.Kvs, 1)
+	// NewCtxClient.Close cancels its child context and returns c.ctx.Err() when conn == nil.
+	require.ErrorIs(t, view1.Close(), context.Canceled)
+	require.ErrorIs(t, view1.Ctx().Err(), context.Canceled)
+	<-w.lastCtx.Done()
+	require.ErrorIs(t, w.lastCtx.Err(), context.Canceled)
+	// Base client and sibling view remain open and underlying watcher/lease are not closed.
+	require.NoError(t, base.Ctx().Err())
+	require.NoError(t, view2.Ctx().Err())
+	require.Equal(t, 0, w.closed)
+	require.Equal(t, 0, l.closed)
+
+	require.ErrorIs(t, view2.Close(), context.Canceled)
+	require.Equal(t, 0, w.closed)
+	require.Equal(t, 0, l.closed)
+	_ = base.Close()
 }

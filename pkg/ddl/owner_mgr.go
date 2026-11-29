@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
@@ -30,40 +31,54 @@ import (
 )
 
 // keyspace name -> *ownerManager
-// we make it a map, as in real TiKV test, we might need to start multiple domain
-// and DDL owner manager in nextgen.
+// we make it a map, as in real TiKV test and multi-keyspace pool mode, we might
+// need to start multiple domains and DDL owner managers concurrently.
 // for classic kernel, the keyspace name is empty, we always init it, as some
 // test depends on it.
-var globalOwnerManagers = map[string]*ownerManager{
-	"": {},
-}
+var (
+	globalOwnerManagersMu sync.Mutex
+	globalOwnerManagers   = map[string]*ownerManager{
+		"": {},
+	}
+)
 
 // StartOwnerManager starts a global DDL owner manager.
 func StartOwnerManager(ctx context.Context, store kv.Storage) error {
 	keyspace := store.GetKeyspace()
+	globalOwnerManagersMu.Lock()
 	mgr, ok := globalOwnerManagers[keyspace]
 	if !ok {
 		mgr = &ownerManager{}
 		globalOwnerManagers[keyspace] = mgr
 	}
+	globalOwnerManagersMu.Unlock()
 	return mgr.Start(ctx, store)
 }
 
 // CloseOwnerManager closes the global DDL owner manager.
 func CloseOwnerManager(store kv.Storage) {
 	keyspace := store.GetKeyspace()
-	if mgr, ok := globalOwnerManagers[keyspace]; ok {
+	globalOwnerManagersMu.Lock()
+	mgr, ok := globalOwnerManagers[keyspace]
+	if ok && keyspace != "" {
+		delete(globalOwnerManagers, keyspace)
+	}
+	globalOwnerManagersMu.Unlock()
+	if ok {
 		mgr.Close()
 	}
 }
 
 func getOwnerManager(store kv.Storage) *ownerManager {
+	globalOwnerManagersMu.Lock()
+	defer globalOwnerManagersMu.Unlock()
 	return globalOwnerManagers[store.GetKeyspace()]
 }
 
 // ownerManager is used to manage lifecycle of a global DDL owner manager which
 // we only want it to init session once, to avoid DDL owner change after upgrade.
 type ownerManager struct {
+	mu       sync.Mutex
 	etcdCli  *clientv3.Client
 	id       string
 	ownerMgr owner.Manager
@@ -72,15 +87,26 @@ type ownerManager struct {
 
 // Start starts the TiDBInstance.
 func (om *ownerManager) Start(ctx context.Context, store kv.Storage) error {
+	om.mu.Lock()
+	defer om.mu.Unlock()
 	// BR might start domain multiple times, we need to avoid it. when BR have refactored
 	// this part, we can remove this.
 	if om.started {
 		return nil
 	}
-	if config.GetGlobalConfig().Store != config.StoreTypeTiKV {
+	cfg := config.GetGlobalConfig()
+	if cfg.Store != config.StoreTypeTiKV {
 		return nil
 	}
-	cli, err := storepkg.NewEtcdCli(store)
+	var (
+		cli *clientv3.Client
+		err error
+	)
+	if cfg.MultiKeyspace.Enabled && cfg.MultiKeyspace.SharedTransport {
+		cli, _, err = storepkg.AcquireSharedEtcdCli(store)
+	} else {
+		cli, err = storepkg.NewEtcdCli(store)
+	}
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -96,13 +122,17 @@ func (om *ownerManager) Start(ctx context.Context, store kv.Storage) error {
 
 // Close closes the TiDBInstance.
 func (om *ownerManager) Close() {
+	om.mu.Lock()
+	defer om.mu.Unlock()
 	if om.ownerMgr != nil {
 		om.ownerMgr.Close()
+		om.ownerMgr = nil
 	}
 	if om.etcdCli != nil {
-		if err := om.etcdCli.Close(); err != nil {
+		if err := om.etcdCli.Close(); err != nil && !errors.ErrorEqual(err, context.Canceled) {
 			logutil.BgLogger().Error("close etcd client failed", zap.Error(err))
 		}
+		om.etcdCli = nil
 	}
 	om.started = false
 }

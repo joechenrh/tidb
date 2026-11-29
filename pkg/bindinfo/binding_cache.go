@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/ristretto"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -315,8 +316,13 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 			zap.String("sqlDigest", binding.SQLDigest), zap.String("bindSQL", binding.BindSQL))
 	}
 
+	numCounters := int64(1e6)
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		// Avoid allocating ~4MB of ristretto BloomFilter + Count-Min Sketch per co-hosted keyspace.
+		numCounters = 1000
+	}
 	cache, _ := ristretto.NewCache(&ristretto.Config{
-		NumCounters: 1e6,
+		NumCounters: numCounters,
 		MaxCost:     maxCost,
 		BufferItems: 64,
 		Cost: func(value any) int64 {

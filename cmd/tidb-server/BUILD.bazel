@@ -21,6 +21,7 @@ go_library(
         "//pkg/keyspace",
         "//pkg/kv",
         "//pkg/metrics",
+        "//pkg/multiks",
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/parser/types",

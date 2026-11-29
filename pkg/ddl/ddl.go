@@ -1034,7 +1034,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 			vardef.SetLegacyECDSASessionTokenDisabled(true)
 		}
 	}
-	infos, err := infosync.GetAllServerInfo(d.ctx)
+	infos, err := infosync.GetAllServerInfoForKeyspace(d.ctx, d.store.GetKeyspace())
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@ go_library(
         "starter_bootstrap_file.go",
         "sync_upgrade.go",
         "testutil.go",  #keep
+        "thin.go",
         "tidb.go",
         "txn.go",
         "txnmanager.go",

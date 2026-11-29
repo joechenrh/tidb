@@ -340,6 +340,8 @@ type Config struct {
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
 	// Standby is the config for standby mode.
 	Standby Standby `toml:"standby" json:"standby"`
+	// MultiKeyspace configures native multi-keyspace thin-runtime pool mode.
+	MultiKeyspace MultiKeyspace `toml:"multi-keyspace" json:"multi-keyspace"`
 	// StarterParams contains Starter-only extension parameters.
 	StarterParams StarterParams `toml:"starter-params" json:"starter-params"`
 
@@ -1108,6 +1110,25 @@ type Standby struct {
 	EnableZeroBackend bool `toml:"enable-zero-backend" json:"enable-zero-backend"`
 }
 
+// MultiKeyspace configures native multi-keyspace thin-runtime pool mode where a
+// single tidb-server process serves client connections for multiple TiKV API v2
+// keyspaces with lazy hydration, idle eviction, and shared PD/TiKV/etcd transport.
+type MultiKeyspace struct {
+	// Enabled enables native multi-keyspace thin-runtime pool mode.
+	Enabled bool `toml:"enabled" json:"enabled"`
+	// IdleTimeout specifies how long an idle keyspace runtime (with zero active
+	// connections) is kept warm before automatic eviction (e.g. "5m", "30s").
+	IdleTimeout string `toml:"idle-timeout" json:"idle-timeout"`
+	// MaxActiveKeyspaces limits the maximum number of simultaneously hydrated
+	// keyspace runtimes in this process; idle runtimes are LRU-evicted above it.
+	MaxActiveKeyspaces int `toml:"max-active-keyspaces" json:"max-active-keyspaces"`
+	// SharedTransport shares a single PD client, TiKV RPCClient, and etcd client
+	// across all keyspaces managed by this process.
+	SharedTransport bool `toml:"shared-transport" json:"shared-transport"`
+	// RunDDL enables lightweight DDL execution inside hydrated keyspace runtimes.
+	RunDDL bool `toml:"run-ddl" json:"run-ddl"`
+}
+
 // StarterParams contains Starter-only extension parameters.
 type StarterParams struct {
 	// ExportID is the export identifier supplied by standby activation.
@@ -1335,6 +1356,13 @@ var defaultConf = Config{
 	CSE: CSE{
 		ColumnarStoreType:      "tiflash",
 		ColumnarCollectTimeout: 5 * time.Second,
+	},
+	MultiKeyspace: MultiKeyspace{
+		Enabled:            false,
+		IdleTimeout:        "5m",
+		MaxActiveKeyspaces: 1000,
+		SharedTransport:    true,
+		RunDDL:             true,
 	},
 }
 

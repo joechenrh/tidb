@@ -1368,3 +1368,74 @@ Example `POST` response with `detail=1`:
   ]
 }
 ```
+
+## Multi-Keyspace Pool APIs
+
+Availability: These endpoints are registered only when `tidb-server` is started in multi-keyspace pool mode (`--multi-keyspace=true` or `[multi-keyspace] enabled = true`).
+
+### Query Multi-Keyspace Pool Status
+
+- **Method & Path**: `GET /multi-keyspace/status`
+- **Purpose**: Returns a JSON snapshot of all currently hydrated keyspace runtimes, active connection reference counts, warm-idle counts, hydration latencies, and cumulative hydration/eviction counters.
+
+Example request:
+
+```bash
+curl http://{TiDBIP}:10080/multi-keyspace/status
+```
+
+Example response:
+
+```json
+{
+  "active_keyspaces": 1,
+  "warm_idle_keyspaces": 1,
+  "total_hydrated": 2,
+  "max_active": 1000,
+  "idle_timeout": "5m0s",
+  "shared_transport": true,
+  "total_hydrations": 2,
+  "total_evictions": 0,
+  "runtimes": [
+    {
+      "keyspace": "ks_001",
+      "state": "active",
+      "active_conns": 1,
+      "hydrated_at": "2026-11-29T08:00:00Z",
+      "hydrate_duration_ns": 24500000,
+      "hydrate_ms": 24.5,
+      "last_active_at": "2026-11-29T08:00:05Z"
+    }
+  ]
+}
+```
+
+### Evict Idle Keyspace Runtimes
+
+- **Method & Path**: `POST /multi-keyspace/evict`
+- **Purpose**: Immediately evicts all warm-idle keyspace runtimes that have zero active client connections, freeing their in-memory caches without waiting for `idle-timeout`.
+
+Example request:
+
+```bash
+curl -X POST http://{TiDBIP}:10080/multi-keyspace/evict
+```
+
+Example response:
+
+```json
+{
+  "evicted": 1,
+  "status": {
+    "active_keyspaces": 1,
+    "warm_idle_keyspaces": 0,
+    "total_hydrated": 1,
+    "max_active": 1000,
+    "idle_timeout": "5m0s",
+    "shared_transport": true,
+    "total_hydrations": 2,
+    "total_evictions": 1,
+    "runtimes": []
+  }
+}
+```

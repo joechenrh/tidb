@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dgraph-io/ristretto"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache/internal"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache/metrics"
@@ -59,9 +60,15 @@ func NewLFU(totalMemCost int64) (*LFU, error) {
 	result := &LFU{}
 	bufferItems := int64(64)
 
+	numCounters := max(min(cost/128, 1_000_000), 10) // assume the cost per table stats is 128
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		// In multi-keyspace pool mode, avoid allocating ~4MB of ristretto BloomFilter +
+		// Count-Min Sketch arrays per co-hosted tenant when each tenant has modest tables.
+		numCounters = min(numCounters, 1000)
+	}
 	cache, err := ristretto.NewCache(
 		&ristretto.Config{
-			NumCounters:        max(min(cost/128, 1_000_000), 10), // assume the cost per table stats is 128
+			NumCounters:        numCounters,
 			MaxCost:            cost,
 			BufferItems:        bufferItems,
 			OnEvict:            result.onEvict,

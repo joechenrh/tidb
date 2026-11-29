@@ -1,0 +1,153 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package driver
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/util/async"
+	"google.golang.org/grpc/metadata"
+)
+
+type fakeSharedRPCClient struct {
+	closed     atomic.Bool
+	lastCtx    context.Context
+	lastReq    *tikvrpc.Request
+	listener   tikv.ClientEventListener
+	sendCalled atomic.Int32
+}
+
+func (f *fakeSharedRPCClient) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func (f *fakeSharedRPCClient) CloseAddr(string) error {
+	return nil
+}
+
+func (f *fakeSharedRPCClient) SendRequest(
+	ctx context.Context,
+	_ string,
+	req *tikvrpc.Request,
+	_ time.Duration,
+) (*tikvrpc.Response, error) {
+	f.sendCalled.Add(1)
+	f.lastCtx = ctx
+	f.lastReq = req
+	return &tikvrpc.Response{
+		Resp: &kvrpcpb.GetResponse{Value: []byte("ok")},
+	}, nil
+}
+
+func (f *fakeSharedRPCClient) SendRequestAsync(
+	ctx context.Context,
+	addr string,
+	req *tikvrpc.Request,
+	cb async.Callback[*tikvrpc.Response],
+) {
+	resp, err := f.SendRequest(ctx, addr, req, time.Second)
+	cb.Invoke(resp, err)
+}
+
+func (f *fakeSharedRPCClient) SetEventListener(l tikv.ClientEventListener) {
+	f.listener = l
+}
+
+type fakeEventListener struct {
+	count atomic.Int32
+}
+
+func (l *fakeEventListener) OnHealthFeedback(*kvrpcpb.HealthFeedback) {
+	l.count.Add(1)
+}
+
+func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
+	shared := &fakeSharedRPCClient{}
+	fanout := newFanoutClientEventListener()
+	shared.SetEventListener(fanout)
+
+	codec1, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101},
+		Name:     "ks_101",
+	})
+	require.NoError(t, err)
+	codec2, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 202},
+		Name:     "ks_202",
+	})
+	require.NoError(t, err)
+
+	tr := &sharedClusterTransport{
+		rpcClient:   shared,
+		eventFanout: fanout,
+	}
+
+	cli1 := tr.newKeyspaceRPCClient(codec1)
+	cli2 := tr.newKeyspaceRPCClient(codec2)
+
+	l1 := &fakeEventListener{}
+	l2 := &fakeEventListener{}
+	cli1.SetEventListener(l1)
+	cli2.SetEventListener(l2)
+
+	// Send request on ks_101 and verify keyspace metadata + API v2 prefix encoding.
+	rawKey := []byte("hello")
+	req1 := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: rawKey})
+	resp, err := cli1.SendRequest(context.Background(), "127.0.0.1:20160", req1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, []byte("ok"), resp.Resp.(*kvrpcpb.GetResponse).Value)
+
+	md, ok := metadata.FromOutgoingContext(shared.lastCtx)
+	require.True(t, ok)
+	require.Equal(t, []string{"101"}, md.Get(keyspaceIDMetadataKey))
+	require.Equal(t, codec1.EncodeKey(rawKey), shared.lastReq.Get().Key)
+
+	// Send request on ks_202 and verify different keyspace prefix & metadata on same shared client.
+	req2 := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: rawKey})
+	_, err = cli2.SendRequest(context.Background(), "127.0.0.1:20160", req2, time.Second)
+	require.NoError(t, err)
+	md, ok = metadata.FromOutgoingContext(shared.lastCtx)
+	require.True(t, ok)
+	require.Equal(t, []string{"202"}, md.Get(keyspaceIDMetadataKey))
+	require.Equal(t, codec2.EncodeKey(rawKey), shared.lastReq.Get().Key)
+	require.NotEqual(t, codec1.EncodeKey(rawKey), codec2.EncodeKey(rawKey))
+
+	// Health feedback fans out to both active views.
+	fanout.OnHealthFeedback(&kvrpcpb.HealthFeedback{})
+	require.Equal(t, int32(1), l1.count.Load())
+	require.Equal(t, int32(1), l2.count.Load())
+
+	// Closing cli1 detaches its listener without closing the shared underlying RPC client.
+	require.NoError(t, cli1.Close())
+	require.False(t, shared.closed.Load())
+	fanout.OnHealthFeedback(&kvrpcpb.HealthFeedback{})
+	require.Equal(t, int32(1), l1.count.Load())
+	require.Equal(t, int32(2), l2.count.Load())
+
+	// Closing cli2 still leaves shared client open until transport close.
+	require.NoError(t, cli2.Close())
+	require.False(t, shared.closed.Load())
+	tr.close()
+	require.True(t, shared.closed.Load())
+}

@@ -49,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
@@ -161,6 +162,10 @@ const (
 	nmMaxIdleSeconds    = "max-idle-seconds"
 	nmKeyspaceActivate  = "keyspace-activate"
 	nmStarterParams     = "starter-additional-params"
+
+	nmMultiKeyspace            = "multi-keyspace"
+	nmMultiKeyspaceIdleTimeout = "multi-keyspace-idle-timeout"
+	nmMultiKeyspaceMaxActive   = "multi-keyspace-max-active"
 )
 
 const (
@@ -239,6 +244,11 @@ var (
 	keyspaceActivateMode *bool
 	// Starter additional params
 	starterAdditionalParams *string
+
+	// Multi-Keyspace Pool
+	multiKeyspaceMode        *bool
+	multiKeyspaceIdleTimeout *string
+	multiKeyspaceMaxActive   *int
 )
 
 func initFlagSet() *flag.FlagSet {
@@ -309,6 +319,11 @@ func initFlagSet() *flag.FlagSet {
 	maxIdleSeconds = fset.Uint(nmMaxIdleSeconds, 0, "max idle seconds for a connection, 0 means no limit")
 	keyspaceActivateMode = flagBoolean(fset, nmKeyspaceActivate, false, "exit after activating the keyspace")
 	starterAdditionalParams = fset.String(nmStarterParams, "", "starter additional params in k=v,k=v format")
+
+	// Multi-Keyspace Pool
+	multiKeyspaceMode = flagBoolean(fset, nmMultiKeyspace, false, "enable native multi-keyspace thin-runtime pool mode")
+	multiKeyspaceIdleTimeout = fset.String(nmMultiKeyspaceIdleTimeout, "5m", "idle eviction timeout for inactive keyspaces in multi-keyspace mode")
+	multiKeyspaceMaxActive = fset.Int(nmMultiKeyspaceMaxActive, 1000, "maximum simultaneously hydrated keyspaces in multi-keyspace mode")
 
 	session.RegisterMockUpgradeFlag(fset)
 	// Ignore errors; CommandLine is set for ExitOnError.
@@ -429,10 +444,13 @@ func main() {
 	}
 	// we cannot add this check inside config.Valid(), as previous '-V' also relies
 	// on initialized global config.
-	if kerneltype.IsNextGen() && len(config.GetGlobalConfig().KeyspaceName) == 0 && !config.GetGlobalConfig().Standby.StandByMode {
-		fmt.Fprintln(os.Stderr, "invalid config: keyspace name or standby mode is required for nextgen TiDB")
+	if kerneltype.IsNextGen() && len(config.GetGlobalConfig().KeyspaceName) == 0 &&
+		!config.GetGlobalConfig().Standby.StandByMode &&
+		!config.GetGlobalConfig().MultiKeyspace.Enabled {
+		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode, or multi-keyspace mode is required for nextgen TiDB")
 		os.Exit(0)
-	} else if kerneltype.IsClassic() && (len(config.GetGlobalConfig().KeyspaceName) > 0 || config.GetGlobalConfig().Standby.StandByMode || config.GetGlobalConfig().KeyspaceActivateMode) {
+	} else if kerneltype.IsClassic() && !config.GetGlobalConfig().MultiKeyspace.Enabled &&
+		(len(config.GetGlobalConfig().KeyspaceName) > 0 || config.GetGlobalConfig().Standby.StandByMode || config.GetGlobalConfig().KeyspaceActivateMode) {
 		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode or keyspace-activate mode is not supported for classic TiDB")
 		os.Exit(0)
 	}
@@ -535,6 +553,12 @@ func main() {
 	keyspaceName := keyspace.GetKeyspaceNameBySettings()
 	executor.Start()
 	resourcemanager.InstanceResourceManager.Start()
+
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		runMultiKeyspaceServer()
+		return
+	}
+
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
 	terror.MustNil(err)
 	repository.SetupRepository(dom)
@@ -995,6 +1019,16 @@ func overrideConfig(cfg *config.Config, fset *flag.FlagSet) {
 	if actualFlags[nmKeyspaceActivate] {
 		cfg.KeyspaceActivateMode = *keyspaceActivateMode
 	}
+
+	if actualFlags[nmMultiKeyspace] {
+		cfg.MultiKeyspace.Enabled = *multiKeyspaceMode
+	}
+	if actualFlags[nmMultiKeyspaceIdleTimeout] {
+		cfg.MultiKeyspace.IdleTimeout = *multiKeyspaceIdleTimeout
+	}
+	if actualFlags[nmMultiKeyspaceMaxActive] {
+		cfg.MultiKeyspace.MaxActiveKeyspaces = *multiKeyspaceMaxActive
+	}
 }
 
 func validateVersionConfigPolicy(cfg *config.Config) error {
@@ -1265,6 +1299,42 @@ func printInfo() {
 	log.SetLevel(zap.InfoLevel)
 	printer.PrintTiDBInfo()
 	log.SetLevel(level)
+}
+
+func runMultiKeyspaceServer() {
+	cfg := config.GetGlobalConfig()
+	ksMgr := multiks.NewManager(multiks.ConfigFromGlobal())
+	mkDriver := server.NewMultiKeyspaceDriver(ksMgr)
+	svr, err := server.NewServer(cfg, mkDriver)
+	if err != nil {
+		ksMgr.Close()
+		log.Fatal("failed to create multi-keyspace server", zap.Error(err), zap.Stack("stack"))
+	}
+
+	exited := make(chan struct{})
+	exitCode := exitCodeOK
+	signal.SetupSignalHandler(func(sig os.Signal) {
+		svr.Close()
+		resourcemanager.InstanceResourceManager.Stop()
+		drainClientWait := time.Duration(cfg.GracefulCloseConnectionsTimeout) * time.Second
+		svr.DrainClients(drainClientWait, time.Second)
+		ksMgr.Close()
+		disk.CleanUp()
+		closeStmtSummary()
+		cgmon.StopCgroupMonitor()
+		cpuprofile.StopCPUProfiler()
+		executor.Stop()
+		exitCode = exitCodeForSignal(sig)
+		close(exited)
+	})
+	terror.MustNil(svr.Run(nil))
+	<-exited
+	if err := syncLog(); err != nil {
+		exitCode = exitCodeErr
+	}
+	if exitCode != exitCodeOK {
+		os.Exit(exitCode)
+	}
 }
 
 func createServer(storage kv.Storage, dom *domain.Domain) *server.Server {

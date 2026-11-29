@@ -149,6 +149,7 @@ type Server struct {
 
 	capability uint32
 	dom        *domain.Domain
+	connIDSeq  atomic.Uint64
 
 	statusAddr     string
 	statusListener net.Listener
@@ -287,6 +288,19 @@ func (s *Server) releaseToken(token *util.Token) {
 // SetDomain use to set the server domain.
 func (s *Server) SetDomain(dom *domain.Domain) {
 	s.dom = dom
+}
+
+func (s *Server) nextConnID() uint64 {
+	if s.dom != nil {
+		return s.dom.NextConnID()
+	}
+	return s.connIDSeq.Add(1)
+}
+
+func (s *Server) releaseConnID(id uint64) {
+	if s.dom != nil {
+		s.dom.ReleaseConnID(id)
+	}
 }
 
 // newConn creates a new *clientConn from a net.Conn.
@@ -539,7 +553,7 @@ func (s *Server) Run(dom *domain.Domain) error {
 	go s.startNetworkListener(s.listener, false, errChan)
 	go s.startNetworkListener(s.socket, true, errChan)
 	// The diagnostic HTTP allowlist does not expose /info for this identity check.
-	if s.fullStatusServerEnabled() {
+	if s.fullStatusServerEnabled() && s.dom != nil {
 		endpointCheckCtx, cancelEndpointCheck := context.WithCancel(context.Background())
 		defer cancelEndpointCheck()
 		advertisedstatus.Start(endpointCheckCtx, advertisedstatus.Options{
@@ -1234,6 +1248,9 @@ func (s *Server) DrainClients(drainWait time.Duration, cancelWait time.Duration)
 
 // ServerID implements SessionManager interface.
 func (s *Server) ServerID() uint64 {
+	if s.dom == nil {
+		return 0
+	}
 	return s.dom.ServerID()
 }
 

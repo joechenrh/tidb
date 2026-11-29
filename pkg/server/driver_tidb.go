@@ -62,7 +62,8 @@ func NewTiDBDriver(store kv.Storage) *TiDBDriver {
 // TiDBContext implements QueryCtx.
 type TiDBContext struct {
 	sessionapi.Session
-	stmts map[int]*TiDBStatement
+	stmts   map[int]*TiDBStatement
+	onClose func()
 }
 
 // TiDBStatement implements PreparedStatement.
@@ -373,6 +374,10 @@ func (tc *TiDBContext) Close() error {
 	}
 
 	tc.Session.Close()
+	if tc.onClose != nil {
+		tc.onClose()
+		tc.onClose = nil
+	}
 	return nil
 }
 
