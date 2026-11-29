@@ -97,6 +97,7 @@ var (
 	globalIdxV1FirstVer                = *semver.New("8.5.6")
 	modernECDSASessionTokenVer         = *semver.New("8.5.9")
 	detectClassicCompatibilityInterval = 10 * time.Second
+	multiKSCleanUpTempDirStarted       atomicutil.Bool
 )
 
 // StartMode is an enum type for the start mode of the DDL.
@@ -813,9 +814,12 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		})
 	scheduler.RegisterCleanerFactory(proto.Backfill, newBackfillCleaner)
 	// Register functions for enable/disable ddl when changing system variable `tidb_enable_ddl`.
-	variable.EnableDDL = d.EnableDDL
-	variable.DisableDDL = d.DisableDDL
-	variable.SwitchMDL = d.SwitchMDL
+	// Skip in multi-keyspace mode to avoid concurrent writes across co-hosted keyspaces.
+	if !config.GetGlobalConfig().MultiKeyspace.Enabled {
+		variable.EnableDDL = d.EnableDDL
+		variable.DisableDDL = d.DisableDDL
+		variable.SwitchMDL = d.SwitchMDL
+	}
 
 	ddlJobDoneChMap := generic.NewSyncMap[int64, chan struct{}](10)
 	limitJobCh := make(chan *JobWrapper, batchAddingJobs)
@@ -942,7 +946,9 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 	metrics.DDLCounter.WithLabelValues(metrics.CreateDDLInstance).Inc()
 
 	// Start some background routine to manage TiFlash replica.
-	d.wg.Run(d.PollTiFlashRoutine)
+	if !config.GetGlobalConfig().MultiKeyspace.Enabled {
+		d.wg.Run(d.PollTiFlashRoutine)
+	}
 
 	ingestDataDir, err := ingest.GenIngestTempDataDir()
 	if err != nil {
@@ -950,7 +956,7 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 			zap.Error(err))
 	} else {
 		ok := ingest.InitGlobalLightningEnv(ingestDataDir)
-		if ok {
+		if ok && (!config.GetGlobalConfig().MultiKeyspace.Enabled || multiKSCleanUpTempDirStarted.CompareAndSwap(false, true)) {
 			d.wg.Run(func() {
 				d.CleanUpTempDirLoop(d.ctx, ingestDataDir)
 			})

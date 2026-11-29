@@ -32,12 +32,21 @@ var (
 )
 
 // BootstrapThinKeyspaceSession hydrates a lightweight Domain for a single
-// keyspace inside a multi-keyspace TiDB pool. If the keyspace has never been
-// bootstrapped, it performs initial schema bootstrap once; otherwise it takes
-// the fast hydration path with minimal sessions and zero heavy background loops
-// (no DXF, no stats auto-analyze/owner, no TTL, no MV service, no GC worker,
-// no runaway sync loop, no plan replayer workers, no telemetry).
-func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, runDDL bool) (_ *domain.Domain, err error) {
+// keyspace inside a multi-keyspace TiDB pool using the global LazyDDL setting.
+func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, runDDL bool) (*domain.Domain, error) {
+	return BootstrapThinKeyspaceSessionWithLazyDDL(ctx, store, runDDL, config.GetGlobalConfig().MultiKeyspace.LazyDDL)
+}
+
+// BootstrapThinKeyspaceSessionWithLazyDDL hydrates a lightweight Domain for a
+// single keyspace inside a multi-keyspace TiDB pool. If the keyspace has never
+// been bootstrapped, it performs initial schema bootstrap once; otherwise it
+// takes the fast hydration path with zero pinned internal sessions and zero
+// heavy background loops (no DXF, no stats auto-analyze/owner, no bindinfo
+// owner/GC loop, no instance plan cache background loops, no TTL, no MV
+// service, no GC worker, no runaway sync loop, no plan replayer workers, no
+// telemetry). When lazyDDL is true, DDL workers and owner election stay dormant
+// until the keyspace's first DDL statement.
+func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Storage, runDDL, lazyDDL bool) (_ *domain.Domain, err error) {
 	if err = initLegacyECDSASessionToken(store, false); err != nil {
 		return nil, err
 	}
@@ -90,63 +99,34 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, runDDL 
 	if err != nil {
 		return nil, err
 	}
+	dom.SetOnClose(func() {
+		domap.Delete(store)
+	})
 	defer func() {
 		if err != nil {
 			dom.Close()
 		}
 	}()
 
-	sessions, err := createThinSessions(store, dom)
-	if err != nil {
-		return nil, err
-	}
-
-	if err = dom.StartThin(runDDL); err != nil {
+	if err = dom.StartThin(runDDL, lazyDDL); err != nil {
 		return nil, err
 	}
 
 	cfg := config.GetGlobalConfig()
 	if !cfg.Security.SkipGrantTable {
-		if err = dom.LoadPrivilegeLoop(sessions[thinPrivilegeSession]); err != nil {
+		if err = dom.LoadPrivilegeThin(); err != nil {
 			return nil, err
 		}
 	}
-	if err = dom.LoadSysVarCacheLoop(sessions[thinSysvarSession]); err != nil {
+	if err = dom.LoadSysVarCacheThin(); err != nil {
 		return nil, err
 	}
-	if err = dom.InitBindingHandle(); err != nil {
+	if err = dom.LoadBindingHandle(); err != nil {
 		return nil, err
 	}
 	if err = dom.LoadStatsThin(ctx); err != nil {
 		return nil, err
 	}
-	dom.InitInstancePlanCache()
+	dom.InitInstancePlanCacheThin()
 	return dom, nil
-}
-
-const (
-	thinPrivilegeSession = iota
-	thinSysvarSession
-	thinSessionCount
-)
-
-func createThinSessions(store kv.Storage, dom *domain.Domain) ([]*session, error) {
-	sessions := make([]*session, thinSessionCount)
-	dom.SetOnClose(func() {
-		for _, s := range sessions {
-			if s != nil {
-				s.Close()
-			}
-		}
-		domap.Delete(store)
-	})
-	for i := range sessions {
-		s, err := createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
-		if err != nil {
-			return nil, err
-		}
-		sessions[i] = s
-		s.GetSessionVars().InRestrictedSQL = true
-	}
-	return sessions, nil
 }

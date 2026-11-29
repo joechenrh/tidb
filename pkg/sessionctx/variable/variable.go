@@ -408,7 +408,7 @@ func (sv *SysVar) GetSessionFromHook(s *SessionVars) (string, error) {
 		ok  bool
 		val string
 	)
-	if val, ok = s.systems[sv.Name]; !ok {
+	if val, ok = s.getSystemVarRaw(sv.Name); !ok {
 		return val, errors.New("sysvar has not yet loaded")
 	}
 	return val, nil

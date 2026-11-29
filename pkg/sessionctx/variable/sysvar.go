@@ -173,7 +173,7 @@ func allowSetForeignKeyCheckInSharedLock() bool {
 }
 
 func getForeignKeyCheckInSharedLockSession(s *SessionVars) (string, error) {
-	if val, ok := s.systems[vardef.TiDBForeignKeyCheckInSharedLock]; ok {
+	if val, ok := s.getSystemVarRaw(vardef.TiDBForeignKeyCheckInSharedLock); ok {
 		return val, nil
 	}
 	if s.GlobalVarsAccessor != nil {
@@ -210,13 +210,13 @@ var defaultSysVars = []*SysVar{
 
 	/* The system variables below have SESSION scope  */
 	{Scope: vardef.ScopeSession, Name: vardef.Timestamp, Value: vardef.DefTimestamp, MinValue: 0, MaxValue: math.MaxInt32, Type: vardef.TypeFloat, GetSession: func(s *SessionVars) (string, error) {
-		if timestamp, ok := s.systems[vardef.Timestamp]; ok && timestamp != vardef.DefTimestamp {
+		if timestamp, ok := s.getSystemVarRaw(vardef.Timestamp); ok && timestamp != vardef.DefTimestamp {
 			return timestamp, nil
 		}
 		timestamp := s.StmtCtx.GetOrStoreStmtCache(stmtctx.StmtNowTsCacheKey, time.Now()).(time.Time)
 		return types.ToString(float64(timestamp.UnixNano()) / float64(time.Second))
 	}, GetStateValue: func(s *SessionVars) (string, bool, error) {
-		timestamp, ok := s.systems[vardef.Timestamp]
+		timestamp, ok := s.getSystemVarRaw(vardef.Timestamp)
 		return timestamp, ok && timestamp != vardef.DefTimestamp, nil
 	}, Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 		val := tidbOptFloat64(originalValue, vardef.DefTimestampFloat)

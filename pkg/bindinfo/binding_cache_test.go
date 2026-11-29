@@ -280,6 +280,27 @@ func TestMatchSQLBindingSkipsInsertValues(t *testing.T) {
 	require.Zero(t, getBindingHandleCalls)
 }
 
+func TestThinBindingCacheBasicOperations(t *testing.T) {
+	c := &thinBindingCache{maxCost: 1 << 20}
+	defer c.Close()
+
+	require.Equal(t, 0, c.Size())
+	require.Nil(t, c.GetBinding("d1"))
+	require.Nil(t, c.GetAllBindings())
+
+	b1 := &Binding{SQLDigest: "d1", BindSQL: "SELECT /*+ use_index(t, idx) */ * FROM t"}
+	b2 := &Binding{SQLDigest: "d2", BindSQL: "SELECT * FROM t2"}
+	require.NoError(t, c.SetBinding("d1", b1))
+	require.NoError(t, c.SetBinding("d2", b2))
+	require.Equal(t, 2, c.Size())
+	require.Equal(t, b1, c.GetBinding("d1"))
+	require.Len(t, c.GetAllBindings(), 2)
+
+	c.RemoveBinding("d1")
+	require.Nil(t, c.GetBinding("d1"))
+	require.Equal(t, 1, c.Size())
+}
+
 func getTableName(n []*ast.TableName) ([]string, error) {
 	result := make([]string, 0, len(n))
 	for _, v := range n {

@@ -58,11 +58,18 @@ import (
 
 const defaultWriterSize = 16 * 1024
 
+var bufWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, defaultWriterSize)
+	},
+}
+
 // PacketIO is a helper to read and write data in packet format.
 // MySQL Packets: https://dev.mysql.com/doc/internals/en/mysql-packet.html
 type PacketIO struct {
 	bufReadConn      *util.BufferedReadConn
 	bufWriter        *bufio.Writer
+	pooledWriter     bool
 	compressedWriter *compressedWriter
 	compressedReader *compressedReader
 	readTimeout      time.Duration
@@ -115,11 +122,12 @@ func (p *PacketIO) SetCompressedSequence(s uint8) {
 // SetBufWriter sets the bufio.Writer of PacketIO.
 func (p *PacketIO) SetBufWriter(bufWriter *bufio.Writer) {
 	p.bufWriter = bufWriter
+	p.pooledWriter = false
 }
 
 // ResetBufWriter resets the bufio.Writer of PacketIO.
 func (p *PacketIO) ResetBufWriter(w io.Writer) {
-	p.bufWriter.Reset(w)
+	p.ensureBufWriter().Reset(w)
 }
 
 // SetCompressionAlgorithm sets the compression algorithm of PacketIO.
@@ -129,13 +137,47 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 	p.compressedWriter.zstdLevel = p.zstdLevel
 	p.compressedReader = newCompressedReader(p.bufReadConn, ca, &p.compressedSequence)
 	p.compressedReader.zstdLevel = p.zstdLevel
-	p.bufWriter.Flush()
+	if p.bufWriter != nil {
+		p.bufWriter.Flush()
+	}
 }
 
 // SetBufferedReadConn sets the BufferedReadConn of PacketIO.
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
-	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
+	if p.bufWriter != nil && p.pooledWriter {
+		p.bufWriter.Reset(bufReadConn)
+		return
+	}
+	w := bufWriterPool.Get().(*bufio.Writer)
+	w.Reset(bufReadConn)
+	p.bufWriter = w
+	p.pooledWriter = true
+}
+
+func (p *PacketIO) ensureBufWriter() *bufio.Writer {
+	if p.bufWriter == nil {
+		w := bufWriterPool.Get().(*bufio.Writer)
+		w.Reset(p.bufReadConn)
+		p.bufWriter = w
+		p.pooledWriter = true
+	}
+	return p.bufWriter
+}
+
+// ReleaseIdleWriter returns an empty pooled bufio.Writer back to the shared
+// pool while a connection is idle waiting for the next client packet.
+func (p *PacketIO) ReleaseIdleWriter() {
+	if p.compressionAlgorithm != mysql.CompressionNone || !p.pooledWriter || p.bufWriter == nil {
+		return
+	}
+	if p.bufWriter.Buffered() != 0 {
+		return
+	}
+	p.bufWriter.Reset(nil)
+	bufWriterPool.Put(p.bufWriter)
+	p.bufWriter = nil
+	p.pooledWriter = false
 }
 
 // SetReadTimeout sets the read timeout of PacketIO.
@@ -265,7 +307,7 @@ func (p *PacketIO) WritePacket(data []byte) error {
 				return errors.Trace(mysql.ErrBadConn)
 			}
 		} else {
-			if n, err := p.bufWriter.Write(data[:4+maxPayloadLen]); err != nil {
+			if n, err := p.ensureBufWriter().Write(data[:4+maxPayloadLen]); err != nil {
 				return errors.Trace(mysql.ErrBadConn)
 			} else if n != (4 + maxPayloadLen) {
 				return errors.Trace(mysql.ErrBadConn)
@@ -290,7 +332,7 @@ func (p *PacketIO) WritePacket(data []byte) error {
 		p.sequence++
 		return nil
 	}
-	if n, err := p.bufWriter.Write(data); err != nil {
+	if n, err := p.ensureBufWriter().Write(data); err != nil {
 		terror.Log(errors.Trace(err))
 		return errors.Trace(mysql.ErrBadConn)
 	} else if n != len(data) {
@@ -305,7 +347,7 @@ func (p *PacketIO) Flush() error {
 	var err error
 	if p.compressionAlgorithm != mysql.CompressionNone {
 		err = p.compressedWriter.Flush()
-	} else {
+	} else if p.bufWriter != nil {
 		err = p.bufWriter.Flush()
 	}
 	if err != nil {

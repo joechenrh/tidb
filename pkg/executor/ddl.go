@@ -148,6 +148,12 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		}
 	}
 
+	if dom := domain.GetDomain(e.Ctx()); dom != nil {
+		if err = dom.EnsureThinDDLStarted(); err != nil {
+			return err
+		}
+	}
+
 	if err = sessiontxn.NewTxnInStmt(ctx, e.Ctx()); err != nil {
 		return err
 	}

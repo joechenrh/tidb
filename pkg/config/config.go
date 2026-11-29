@@ -1127,6 +1127,9 @@ type MultiKeyspace struct {
 	SharedTransport bool `toml:"shared-transport" json:"shared-transport"`
 	// RunDDL enables lightweight DDL execution inside hydrated keyspace runtimes.
 	RunDDL bool `toml:"run-ddl" json:"run-ddl"`
+	// LazyDDL defers starting per-keyspace DDL workers, owner election, and MDL
+	// loops until the keyspace executes its first DDL statement.
+	LazyDDL bool `toml:"lazy-ddl" json:"lazy-ddl"`
 }
 
 // StarterParams contains Starter-only extension parameters.
@@ -1363,6 +1366,7 @@ var defaultConf = Config{
 		MaxActiveKeyspaces: 1000,
 		SharedTransport:    true,
 		RunDDL:             true,
+		LazyDDL:            true,
 	},
 }
 

@@ -283,6 +283,9 @@ func (s *session) AddTableLock(locks []model.TableLockTpInfo) {
 	for _, l := range locks {
 		// read only lock is session unrelated, skip it when adding lock to session.
 		if l.Tp != ast.TableLockReadOnly {
+			if s.lockedTables == nil {
+				s.lockedTables = make(map[int64]model.TableLockTpInfo)
+			}
 			s.lockedTables[l.TableID] = l
 		}
 	}
@@ -329,7 +332,7 @@ func (s *session) HasLockedTables() bool {
 
 // ReleaseAllTableLocks releases all table locks hold by the session.
 func (s *session) ReleaseAllTableLocks() {
-	s.lockedTables = make(map[int64]model.TableLockTpInfo)
+	s.lockedTables = nil
 }
 
 // IsDDLOwner checks whether this session is DDL owner.
@@ -2094,6 +2097,9 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
 		return err
+	}
+	if s.advisoryLocks == nil {
+		s.advisoryLocks = make(map[string]*advisoryLock)
 	}
 	s.advisoryLocks[lockName] = lock
 	return nil
@@ -5138,13 +5144,10 @@ func createSessionWithOpt(
 	s.pctx = newPlanContextImpl(s)
 	s.tblctx = tblsession.NewMutateContext(s)
 
-	s.functionUsageMu.builtinFunctionUsage = make(telemetry.BuiltinFunctionsUsage)
 	if opt != nil && opt.PreparedPlanCache != nil {
 		s.sessionPlanCache = opt.PreparedPlanCache
 	}
 	s.mu.values = make(map[fmt.Stringer]any)
-	s.lockedTables = make(map[int64]model.TableLockTpInfo)
-	s.advisoryLocks = make(map[string]*advisoryLock)
 
 	// session implements variable.GlobalVarAccessor. Bind it to ctx.
 	s.sessionVars.GlobalVarsAccessor = s
@@ -5321,19 +5324,50 @@ func (s *session) loadCommonGlobalVariablesIfNeeded() error {
 
 	vars.CommonGlobalLoaded = true
 
-	// Deep copy sessionvar cache
-	sessionCache, err := domain.GetDomain(s).GetSessionCache()
-	if err != nil {
-		return err
-	}
-	for varName, varVal := range sessionCache {
-		if _, ok := vars.GetSystemVar(varName); !ok {
-			err = vars.SetSystemVarWithRelaxedValidation(varName, varVal)
-			if err != nil {
-				if variable.ErrUnknownSystemVar.Equal(err) {
-					continue // sessionCache is stale; sysvar has likely been unregistered
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		// Share Domain's immutable sysvar cache snapshot via copy-on-write
+		// baseSystems instead of cloning and inserting ~400 entries per session.
+		sessionCache, err := domain.GetDomain(s).GetSessionCacheRef()
+		if err != nil {
+			return err
+		}
+		vars.SetBaseSystems(sessionCache)
+		for varName, varVal := range sessionCache {
+			if _, ok := vars.GetLocalSystemVar(varName); !ok {
+				err = vars.ApplyBaseSystemVar(varName, varVal)
+				if err != nil {
+					if variable.ErrUnknownSystemVar.Equal(err) {
+						continue // sessionCache is stale; sysvar has likely been unregistered
+					}
+					return err
 				}
-				return err
+			}
+		}
+		// Apply lightweight defaults tuned for small OLTP/agentic queries when
+		// the tenant has not overridden them globally.
+		if vars.BatchSize.InitChunkSize == vardef.DefInitChunkSize {
+			_ = vars.SetSystemVar(vardef.TiDBInitChunkSize, "4")
+		}
+		if vars.BatchSize.MaxChunkSize == vardef.DefMaxChunkSize {
+			_ = vars.SetSystemVar(vardef.TiDBMaxChunkSize, "256")
+		}
+		vars.EnablePreparedPlanCache = false
+		vars.EnableNonPreparedPlanCache = false
+	} else {
+		// Deep copy sessionvar cache
+		sessionCache, err := domain.GetDomain(s).GetSessionCache()
+		if err != nil {
+			return err
+		}
+		for varName, varVal := range sessionCache {
+			if _, ok := vars.GetSystemVar(varName); !ok {
+				err = vars.SetSystemVarWithRelaxedValidation(varName, varVal)
+				if err != nil {
+					if variable.ErrUnknownSystemVar.Equal(err) {
+						continue // sessionCache is stale; sysvar has likely been unregistered
+					}
+					return err
+				}
 			}
 		}
 	}
@@ -5866,9 +5900,12 @@ func (s *session) updateTelemetryMetric(es *executor.ExecStmt) {
 
 // GetBuiltinFunctionUsage returns the replica of counting of builtin function usage
 func (s *session) GetBuiltinFunctionUsage() map[string]uint32 {
-	replica := make(map[string]uint32)
 	s.functionUsageMu.RLock()
 	defer s.functionUsageMu.RUnlock()
+	if len(s.functionUsageMu.builtinFunctionUsage) == 0 {
+		return nil
+	}
+	replica := make(map[string]uint32, len(s.functionUsageMu.builtinFunctionUsage))
 	for key, value := range s.functionUsageMu.builtinFunctionUsage {
 		replica[key] = value
 	}
@@ -5879,6 +5916,9 @@ func (s *session) GetBuiltinFunctionUsage() map[string]uint32 {
 func (s *session) BuiltinFunctionUsageInc(scalarFuncSigName string) {
 	s.functionUsageMu.Lock()
 	defer s.functionUsageMu.Unlock()
+	if s.functionUsageMu.builtinFunctionUsage == nil {
+		s.functionUsageMu.builtinFunctionUsage = make(telemetry.BuiltinFunctionsUsage)
+	}
 	s.functionUsageMu.builtinFunctionUsage.Inc(scalarFuncSigName)
 }
 

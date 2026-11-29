@@ -23,6 +23,10 @@ import (
 // DefaultReaderSize is the default size of bufio.Reader.
 const DefaultReaderSize = 16 * 1024
 
+// ThinReaderSize is the smaller bufio.Reader size used for co-hosted
+// multi-keyspace connections to minimize idle per-connection memory.
+const ThinReaderSize = 4 * 1024
+
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {
 	net.Conn
@@ -31,9 +35,17 @@ type BufferedReadConn struct {
 
 // NewBufferedReadConn creates a BufferedReadConn.
 func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
+	return NewBufferedReadConnWithSize(conn, DefaultReaderSize)
+}
+
+// NewBufferedReadConnWithSize creates a BufferedReadConn with a custom buffer size.
+func NewBufferedReadConnWithSize(conn net.Conn, size int) *BufferedReadConn {
+	if size <= 0 {
+		size = DefaultReaderSize
+	}
 	return &BufferedReadConn{
 		Conn: conn,
-		rb:   bufio.NewReaderSize(conn, DefaultReaderSize),
+		rb:   bufio.NewReaderSize(conn, size),
 	}
 }
 

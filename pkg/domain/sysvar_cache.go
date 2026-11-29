@@ -68,6 +68,18 @@ func (do *Domain) GetSessionCache() (map[string]string, error) {
 	return maps.Clone(do.sysVarCache.session), nil
 }
 
+// GetSessionCacheRef returns a read-only reference to the current immutable
+// session sysvar snapshot without cloning the map. Callers MUST NOT mutate the
+// returned map.
+func (do *Domain) GetSessionCacheRef() (map[string]string, error) {
+	if err := do.rebuildSysVarCacheIfNeeded(); err != nil {
+		return nil, err
+	}
+	do.sysVarCache.RLock()
+	defer do.sysVarCache.RUnlock()
+	return do.sysVarCache.session, nil
+}
+
 // GetGlobalVar gets an individual global var from the sysvar cache.
 func (do *Domain) GetGlobalVar(name string) (string, error) {
 	if err := do.rebuildSysVarCacheIfNeeded(); err != nil {

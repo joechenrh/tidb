@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -38,6 +39,9 @@ import (
 )
 
 var (
+	// litEnvInitMu serializes InitGlobalLightningEnv across concurrent DDL
+	// initializations in multi-keyspace pool mode.
+	litEnvInitMu sync.Mutex
 	// LitMemRoot is used to track the memory usage of the lightning backfill process.
 	LitMemRoot MemRoot
 	// LitDiskRoot is used to track the disk usage of the lightning backfill process.
@@ -55,8 +59,13 @@ const (
 
 // InitGlobalLightningEnv initialize Lightning backfill environment.
 func InitGlobalLightningEnv(path string) (ok bool) {
-	log.SetAppLogger(logutil.DDLIngestLogger())
+	litEnvInitMu.Lock()
+	defer litEnvInitMu.Unlock()
 	globalCfg := config.GetGlobalConfig()
+	if globalCfg.MultiKeyspace.Enabled && LitInitialized {
+		return true
+	}
+	log.SetAppLogger(logutil.DDLIngestLogger())
 	if globalCfg.Store != config.StoreTypeTiKV {
 		logutil.DDLIngestLogger().Warn(LitWarnEnvInitFail,
 			zap.String("storage limitation", "only support TiKV storage"),

@@ -300,6 +300,13 @@ type bindingCache struct {
 }
 
 func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		// Zero-goroutine map-backed cache for co-hosted keyspaces: avoids spawning
+		// 2 ristretto background goroutines and sketch/bloom buffers per tenant.
+		return &thinBindingCache{
+			maxCost: maxCost,
+		}
+	}
 	closed := new(atomic.Bool)
 	closed.Store(false)
 
@@ -316,13 +323,8 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 			zap.String("sqlDigest", binding.SQLDigest), zap.String("bindSQL", binding.BindSQL))
 	}
 
-	numCounters := int64(1e6)
-	if config.GetGlobalConfig().MultiKeyspace.Enabled {
-		// Avoid allocating ~4MB of ristretto BloomFilter + Count-Min Sketch per co-hosted keyspace.
-		numCounters = 1000
-	}
 	cache, _ := ristretto.NewCache(&ristretto.Config{
-		NumCounters: numCounters,
+		NumCounters: 1e6,
 		MaxCost:     maxCost,
 		BufferItems: 64,
 		Cost: func(value any) int64 {
@@ -339,6 +341,128 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 		closed:      closed,
 	}
 	return &c
+}
+
+// thinBindingCache is a zero-goroutine BindingCache backed by an ordinary Go map
+// for multi-keyspace pool mode. Maps are lazily allocated on first SetBinding so
+// keyspaces with no bindings incur zero heap allocations and zero goroutines.
+type thinBindingCache struct {
+	mu          sync.RWMutex
+	bindings    map[string]*Binding
+	digestBiMap digestBiMap
+	memUsage    int64
+	maxCost     int64
+}
+
+func (c *thinBindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (*Binding, bool) {
+	c.mu.RLock()
+	if len(c.bindings) == 0 {
+		c.mu.RUnlock()
+		return nil, false
+	}
+	digests := c.digestBiMap.NoDBDigest2SQLDigest(noDBDigest)
+	if len(digests) == 0 {
+		c.mu.RUnlock()
+		return nil, false
+	}
+	possibleBindings := make([]*Binding, 0, len(digests))
+	for _, sqlDigest := range digests {
+		if b, ok := c.bindings[sqlDigest]; ok && b != nil {
+			possibleBindings = append(possibleBindings, b)
+		}
+	}
+	c.mu.RUnlock()
+	if len(possibleBindings) == 0 {
+		return nil, false
+	}
+	return crossDBMatchBindings(sctx, tableNames, possibleBindings)
+}
+
+func (c *thinBindingCache) GetBinding(sqlDigest string) *Binding {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.bindings[sqlDigest]
+}
+
+func (c *thinBindingCache) GetAllBindings() []*Binding {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.bindings) == 0 {
+		return nil
+	}
+	res := make([]*Binding, 0, len(c.bindings))
+	for _, b := range c.bindings {
+		res = append(res, b)
+	}
+	return res
+}
+
+func (c *thinBindingCache) SetBinding(sqlDigest string, binding *Binding) error {
+	p := parser.New()
+	stmt, err := p.ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
+	if err != nil {
+		return err
+	}
+	_, noDBDigest := NormalizeStmtForBinding(stmt, "", true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bindings == nil {
+		c.bindings = make(map[string]*Binding)
+		c.digestBiMap = newDigestBiMap()
+	}
+	if old, ok := c.bindings[sqlDigest]; ok && old != nil {
+		c.memUsage -= int64(old.size())
+	}
+	c.bindings[sqlDigest] = binding
+	c.memUsage += int64(binding.size())
+	c.digestBiMap.Add(noDBDigest, sqlDigest)
+	return nil
+}
+
+func (c *thinBindingCache) RemoveBinding(sqlDigest string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old, ok := c.bindings[sqlDigest]; ok {
+		if old != nil {
+			c.memUsage -= int64(old.size())
+		}
+		delete(c.bindings, sqlDigest)
+	}
+	if c.digestBiMap != nil {
+		c.digestBiMap.Del(sqlDigest)
+	}
+}
+
+func (c *thinBindingCache) SetMemCapacity(capacity int64) {
+	c.mu.Lock()
+	c.maxCost = capacity
+	c.mu.Unlock()
+}
+
+func (c *thinBindingCache) GetMemUsage() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.memUsage
+}
+
+func (c *thinBindingCache) GetMemCapacity() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.maxCost
+}
+
+func (c *thinBindingCache) Size() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.bindings)
+}
+
+func (c *thinBindingCache) Close() {
+	c.mu.Lock()
+	c.bindings = nil
+	c.digestBiMap = nil
+	c.memUsage = 0
+	c.mu.Unlock()
 }
 
 func (c *bindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (matchedBinding *Binding, isMatched bool) {

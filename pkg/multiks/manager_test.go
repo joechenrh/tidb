@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
@@ -268,4 +269,56 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	require.NoError(t, err)
 	defer ha2.Release()
 	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha2.Store(), "SELECT secret FROM app.memories"))
+}
+
+func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
+	restore := config.RestoreFunc()
+	defer restore()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.Enabled = true
+		conf.MultiKeyspace.LazyDDL = true
+	})
+
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	require.NoError(t, err)
+	defer dom.Close()
+
+	// Before any DDL runs, DDL workers must stay dormant.
+	require.False(t, dom.ThinDDLStarted(), "lazy DDL must stay dormant before first DDL statement")
+
+	se, err := session.CreateSession(st)
+	require.NoError(t, err)
+	defer se.Close()
+
+	// Simple reads and slim session defaults must work without waking DDL.
+	rss, err := se.Execute(context.Background(), "SELECT 1")
+	require.NoError(t, err)
+	for _, rs := range rss {
+		require.NoError(t, rs.Close())
+	}
+	require.False(t, dom.ThinDDLStarted(), "SELECT must not trigger lazy DDL activation")
+	require.Equal(t, 4, se.GetSessionVars().BatchSize.InitChunkSize)
+	require.Equal(t, 256, se.GetSessionVars().BatchSize.MaxChunkSize)
+	require.False(t, se.GetSessionVars().EnablePreparedPlanCache)
+	require.False(t, se.GetSessionVars().EnableNonPreparedPlanCache)
+
+	// First DDL statement must transparently activate DDL and succeed.
+	_, err = se.Execute(context.Background(), "CREATE TABLE test.lazy_ddl_t (id INT PRIMARY KEY, v VARCHAR(32))")
+	require.NoError(t, err)
+	require.True(t, dom.ThinDDLStarted(), "first DDL must activate thin DDL runtime")
+
+	_, err = se.Execute(context.Background(), "INSERT INTO test.lazy_ddl_t VALUES (1, 'ok')")
+	require.NoError(t, err)
+	rss, err = se.Execute(context.Background(), "SELECT v FROM test.lazy_ddl_t WHERE id = 1")
+	require.NoError(t, err)
+	require.Len(t, rss, 1)
+	chk := rss[0].NewChunk(nil)
+	require.NoError(t, rss[0].Next(context.Background(), chk))
+	require.Equal(t, 1, chk.NumRows())
+	require.Equal(t, "ok", chk.GetRow(0).GetString(0))
+	require.NoError(t, rss[0].Close())
 }

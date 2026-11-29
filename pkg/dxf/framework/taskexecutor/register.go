@@ -16,26 +16,37 @@ package taskexecutor
 
 import (
 	"context"
+	"sync"
 
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 )
 
-var factoryFns = make(map[proto.TaskType]FactoryFn)
+var (
+	factoryFnsMu sync.RWMutex
+	factoryFns   = make(map[proto.TaskType]FactoryFn)
+)
 
 // FactoryFn is a function to create a TaskExecutor.
 type FactoryFn func(ctx context.Context, task *proto.Task, param Param) TaskExecutor
 
 // RegisterTaskType registers the task type.
 func RegisterTaskType(taskType proto.TaskType, factory FactoryFn) {
+	factoryFnsMu.Lock()
 	factoryFns[taskType] = factory
+	factoryFnsMu.Unlock()
 }
 
 // GetTaskExecutorFactory gets taskExecutorFactory by task type.
 func GetTaskExecutorFactory(taskType proto.TaskType) FactoryFn {
-	return factoryFns[taskType]
+	factoryFnsMu.RLock()
+	fn := factoryFns[taskType]
+	factoryFnsMu.RUnlock()
+	return fn
 }
 
 // ClearTaskExecutors is only used in test
 func ClearTaskExecutors() {
+	factoryFnsMu.Lock()
 	factoryFns = make(map[proto.TaskType]FactoryFn)
+	factoryFnsMu.Unlock()
 }

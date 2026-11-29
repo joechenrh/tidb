@@ -809,6 +809,9 @@ type SessionVars struct {
 	*UserVars
 	// systems variables, don't modify it directly, use GetSystemVar/SetSystemVar method.
 	systems map[string]string
+	// baseSystems is an optional read-only snapshot of default/global session
+	// variables shared across sessions (copy-on-write with systems as overlay).
+	baseSystems map[string]string
 	// SysWarningCount is the system variable "warning_count", because it is on the hot path, so we extract it from the systems
 	SysWarningCount int
 	// SysErrorCount is the system variable "error_count", because it is on the hot path, so we extract it from the systems
@@ -2368,12 +2371,9 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 	vars := &SessionVars{
 		UserVars:                         NewUserVars(),
 		systems:                          make(map[string]string),
-		PreparedStmts:                    make(map[uint32]any),
-		PreparedStmtNameToID:             make(map[string]uint32),
 		PlanCacheParams:                  NewPlanCacheParamList(),
 		TxnCtx:                           &TransactionContext{},
 		RetryInfo:                        &RetryInfo{},
-		ActiveRoles:                      make([]*auth.RoleIdentity, 0, 10),
 		AutoIncrementIncrement:           vardef.DefAutoIncrementIncrement,
 		AutoIncrementOffset:              vardef.DefAutoIncrementOffset,
 		StmtCtx:                          stmtctx.NewStmtCtx(),
@@ -2733,6 +2733,31 @@ func (s *SessionVars) RegisterScalarSubQ(scalarSubQ any) {
 	s.MapScalarSubQ = append(s.MapScalarSubQ, scalarSubQ)
 }
 
+func (s *SessionVars) getSystemVarRaw(name string) (string, bool) {
+	if val, ok := s.systems[name]; ok {
+		return val, true
+	}
+	if s.baseSystems != nil {
+		val, ok := s.baseSystems[name]
+		return val, ok
+	}
+	return "", false
+}
+
+// SetBaseSystems attaches an immutable shared map of session system variables
+// (typically Domain's sysvar cache snapshot) as a read-only base beneath the
+// per-session systems overlay.
+func (s *SessionVars) SetBaseSystems(base map[string]string) {
+	s.baseSystems = base
+}
+
+// GetLocalSystemVar returns the session-private override for name, ignoring
+// any shared baseSystems snapshot.
+func (s *SessionVars) GetLocalSystemVar(name string) (string, bool) {
+	val, ok := s.systems[name]
+	return val, ok
+}
+
 // GetCharsetInfo gets charset and collation for current context.
 // What character set should the server translate a statement to after receiving it?
 // For this, the server uses the character_set_connection and collation_connection system variables.
@@ -2743,8 +2768,8 @@ func (s *SessionVars) RegisterScalarSubQ(scalarSubQ any) {
 // have their own collation, which has a higher collation precedence.
 // See https://dev.mysql.com/doc/refman/5.7/en/charset-connection.html
 func (s *SessionVars) GetCharsetInfo() (charset, collation string) {
-	charset = s.systems[vardef.CharacterSetConnection]
-	collation = s.systems[vardef.CollationConnection]
+	charset, _ = s.getSystemVarRaw(vardef.CharacterSetConnection)
+	collation, _ = s.getSystemVarRaw(vardef.CollationConnection)
 	return
 }
 
@@ -2914,8 +2939,7 @@ func (s *SessionVars) GetSystemVar(name string) (string, bool) {
 	} else if name == vardef.ErrorCount {
 		return strconv.Itoa(int(s.SysErrorCount)), true
 	}
-	val, ok := s.systems[name]
-	return val, ok
+	return s.getSystemVarRaw(name)
 }
 
 func (s *SessionVars) setDDLReorgPriority(val string) {
@@ -2988,6 +3012,9 @@ func (s *SessionVars) SetPrepareStmtDedupCache(key string, val any) {
 
 // AddPreparedStmt adds prepareStmt to current session and count in global.
 func (s *SessionVars) AddPreparedStmt(stmtID uint32, stmt any) error {
+	if s.PreparedStmts == nil {
+		s.PreparedStmts = make(map[uint32]any)
+	}
 	if _, exists := s.PreparedStmts[stmtID]; !exists {
 		maxPreparedStmtCount := vardef.MaxPreparedStmtCountValue.Load()
 		newPreparedStmtCount := atomic.AddInt64(&PreparedStmtCount, 1)
@@ -3040,7 +3067,7 @@ func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name stri
 			// shortcut to the getter, we won't use the value
 			return sv.GetSessionFromHook(s)
 		}
-		if _, ok := s.systems[sv.Name]; !ok {
+		if _, ok := s.getSystemVarRaw(sv.Name); !ok {
 			if sv.HasGlobalScope() {
 				if val, err := s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name); err == nil {
 					s.systems[sv.Name] = val
@@ -3071,7 +3098,7 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 		return val, err == nil, err
 	}
 	// Only get the cached value. No need to check the global or default value.
-	if val, ok := s.systems[sv.Name]; ok {
+	if val, ok := s.getSystemVarRaw(sv.Name); ok {
 		return val, true, nil
 	}
 	return "", false, nil
@@ -3084,7 +3111,7 @@ func getSnapshotTSState(s *SessionVars) (string, bool, error) {
 		return "", false, nil
 	}
 	// Preserve the client's spelling when it still denotes the effective timestamp.
-	if value, ok := s.systems[vardef.TiDBSnapshot]; ok {
+	if value, ok := s.getSystemVarRaw(vardef.TiDBSnapshot); ok {
 		if ts, err := parseTSFromNumberOrTime(s, value); err == nil && ts == s.SnapshotTS {
 			return value, true, nil
 		}
@@ -3188,6 +3215,39 @@ func (s *SessionVars) SetSystemVarWithRelaxedValidation(name string, val string)
 	}
 	val = sv.ValidateWithRelaxedValidation(s, val, vardef.ScopeSession)
 	return sv.SetSessionFromHook(s, val)
+}
+
+// ApplyBaseSystemVar applies the typed SessionVars side-effects for a variable
+// already present in baseSystems without copying its string entry into the
+// per-session s.systems overlay unless normalization changes the value.
+func (s *SessionVars) ApplyBaseSystemVar(name string, val string) error {
+	sv := GetSysVar(name)
+	if sv == nil {
+		return ErrUnknownSystemVar.GenWithStackByArgs(name)
+	}
+	validated := sv.ValidateWithRelaxedValidation(s, val, vardef.ScopeSession)
+	if sv.SetSession != nil {
+		if err := sv.SetSession(s, validated); err != nil {
+			return err
+		}
+	}
+	if validated != val {
+		s.systems[sv.Name] = validated
+	}
+	if sv.Aliases != nil {
+		for _, aliasName := range sv.Aliases {
+			aliasSv := GetSysVar(aliasName)
+			if aliasSv.SetSession != nil {
+				if err := aliasSv.SetSession(s, validated); err != nil {
+					return err
+				}
+			}
+			if baseVal, ok := s.baseSystems[aliasSv.Name]; !ok || baseVal != validated {
+				s.systems[aliasSv.Name] = validated
+			}
+		}
+	}
+	return nil
 }
 
 // GetReadableTxnMode returns the session variable TxnMode but rewrites it to "OPTIMISTIC" when it's empty.

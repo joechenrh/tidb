@@ -2688,3 +2688,42 @@ func TestRemovedHistoricalStatsVarsWarn(t *testing.T) {
 	require.Len(t, warns, 1)
 	require.Contains(t, warns[0].Err.Error(), "the historical statistics feature has been removed")
 }
+
+func TestBaseSystemsCopyOnWrite(t *testing.T) {
+	base := map[string]string{
+		vardef.TiDBInitChunkSize: "32",
+		vardef.TiDBMaxChunkSize:  "1024",
+		vardef.SQLModeVar:        "STRICT_TRANS_TABLES",
+		vardef.AutoCommit:        "ON",
+	}
+
+	s1 := NewSessionVars(nil)
+	s2 := NewSessionVars(nil)
+	s1.SetBaseSystems(base)
+	s2.SetBaseSystems(base)
+
+	for k, v := range base {
+		require.NoError(t, s1.ApplyBaseSystemVar(k, v))
+		require.NoError(t, s2.ApplyBaseSystemVar(k, v))
+	}
+
+	// Both sessions read values from baseSystems without copying them into s.systems.
+	val, ok := s1.GetSystemVar(vardef.TiDBInitChunkSize)
+	require.True(t, ok)
+	require.Equal(t, "32", val)
+	require.Equal(t, 32, s1.BatchSize.InitChunkSize)
+	_, localExists := s1.GetLocalSystemVar(vardef.TiDBInitChunkSize)
+	require.False(t, localExists, "unchanged base variable must not be duplicated into s.systems")
+
+	// Overriding in s1 writes only to s1.systems and leaves base and s2 untouched.
+	require.NoError(t, s1.SetSystemVar(vardef.TiDBInitChunkSize, "4"))
+	val1, ok := s1.GetSystemVar(vardef.TiDBInitChunkSize)
+	require.True(t, ok)
+	require.Equal(t, "4", val1)
+	require.Equal(t, 4, s1.BatchSize.InitChunkSize)
+
+	val2, ok := s2.GetSystemVar(vardef.TiDBInitChunkSize)
+	require.True(t, ok)
+	require.Equal(t, "32", val2)
+	require.Equal(t, "32", base[vardef.TiDBInitChunkSize])
+}

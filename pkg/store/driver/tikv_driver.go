@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/errors"
 	deadlockpb "github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	tidbcfg "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metaservice"
@@ -278,6 +279,11 @@ func buildTiKVStore(
 	uuid string,
 ) (kv.Storage, error) {
 	coprCacheConfig := &config.GetGlobalConfig().TiKVClient.CoprCache
+	if tidbcfg.GetGlobalConfig().MultiKeyspace.Enabled {
+		// Avoid allocating an independent ristretto coprocessor cache (2 goroutines +
+		// BloomFilter/CmSketch/buffers) per co-hosted keyspace.
+		coprCacheConfig = &config.CoprocessorCache{CapacityMB: 0}
+	}
 	coprStore, err := copr.NewStore(s, coprCacheConfig)
 	if err != nil {
 		_ = s.Close()

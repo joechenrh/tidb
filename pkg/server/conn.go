@@ -140,15 +140,30 @@ var (
 var (
 	// ConnectionInMemCounterForTest is a variable to count live connection object
 	ConnectionInMemCounterForTest = atomic.Int64{}
+
+	// clientConnAllocPool recycles 32 KB per-connection response arenas across
+	// idle connections in multi-keyspace pool mode.
+	clientConnAllocPool = sync.Pool{
+		New: func() any {
+			return arena.NewAllocator(32 * 1024)
+		},
+	}
 )
 
 // newClientConn creates a *clientConn object.
 func newClientConn(s *Server) *clientConn {
+	var alloc arena.Allocator
+	if s != nil && s.cfg != nil && s.cfg.MultiKeyspace.Enabled {
+		alloc = clientConnAllocPool.Get().(arena.Allocator)
+		alloc.Reset()
+	} else {
+		alloc = arena.NewAllocator(32 * 1024)
+	}
 	cc := &clientConn{
 		server:       s,
 		connectionID: s.nextConnID(),
 		collation:    mysql.DefaultCollationID,
-		alloc:        arena.NewAllocator(32 * 1024),
+		alloc:        alloc,
 		chunkAlloc:   chunk.NewAllocator(),
 		status:       connStatusDispatching,
 		lastActive:   time.Now(),
@@ -1196,6 +1211,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 	defer func() {
 		r := recover()
 		if r != nil {
+			cc.ensureAlloc()
 			logutil.Logger(ctx).Error("connection running loop panic",
 				zap.Stringer("lastSQL", getLastStmtInConn{cc}),
 				zap.String("err", fmt.Sprintf("%v", r)),
@@ -1212,6 +1228,9 @@ func (cc *clientConn) Run(ctx context.Context) {
 					terror.Log(err)
 				}
 			}, nil)
+		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+			cc.releaseIdleBuffers()
+		}
 
 		close(cc.quit)
 	}()
@@ -1256,13 +1275,20 @@ func (cc *clientConn) Run(ctx context.Context) {
 			return
 		}
 
-		cc.alloc.Reset()
+		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+			cc.releaseIdleBuffers()
+		} else {
+			cc.alloc.Reset()
+		}
 		// close connection when idle time is more than wait_timeout
 		// default 28800(8h), FIXME: should not block at here when we kill the connection.
 		waitTimeout := cc.getWaitTimeout(ctx)
 		cc.pkt.SetReadTimeout(time.Duration(waitTimeout) * time.Second)
 		start := time.Now()
 		data, err := cc.readPacket()
+		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+			cc.ensureAlloc()
+		}
 		if err != nil {
 			if terror.ErrorNotEqual(err, io.EOF) {
 				if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
@@ -2724,8 +2750,31 @@ func (cc *clientConn) writeChunksWithFetchSize(ctx context.Context, rs resultset
 	return err
 }
 
+func (cc *clientConn) releaseIdleBuffers() {
+	if cc.alloc != nil {
+		cc.alloc.Reset()
+		clientConnAllocPool.Put(cc.alloc)
+		cc.alloc = nil
+	}
+	if cc.pkt != nil {
+		cc.pkt.ReleaseIdleWriter()
+	}
+}
+
+func (cc *clientConn) ensureAlloc() {
+	if cc.alloc == nil {
+		alloc := clientConnAllocPool.Get().(arena.Allocator)
+		alloc.Reset()
+		cc.alloc = alloc
+	}
+}
+
 func (cc *clientConn) setConn(conn net.Conn) {
-	cc.bufReadConn = util2.NewBufferedReadConn(conn)
+	if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+		cc.bufReadConn = util2.NewBufferedReadConnWithSize(conn, util2.ThinReaderSize)
+	} else {
+		cc.bufReadConn = util2.NewBufferedReadConn(conn)
+	}
 	if cc.pkt == nil {
 		cc.pkt = packetio.New(cc.bufReadConn)
 	} else {

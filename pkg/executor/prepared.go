@@ -162,6 +162,9 @@ func (e *PrepareExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		e.ID = vars.GetNextPreparedStmtID()
 	}
 	if e.name != "" {
+		if vars.PreparedStmtNameToID == nil {
+			vars.PreparedStmtNameToID = make(map[string]uint32)
+		}
 		vars.PreparedStmtNameToID[e.name] = e.ID
 	}
 

@@ -252,7 +252,10 @@ type Domain struct {
 	// thinMode runs this Domain as a lightweight tenant runtime inside a
 	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
 	// per-tenant background loops, non-clobbering infosync).
-	thinMode bool
+	thinMode          bool
+	thinDDLRunEnabled bool
+	thinDDLMu         sync.Mutex
+	thinDDLStarted    atomic.Bool
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -563,6 +566,11 @@ func (do *Domain) Close() {
 	do.sysSessionPool.Close()
 	do.dxfSessionPool.Close()
 	variable.UnregisterStatistics(do.BindingHandle())
+	if do.thinMode {
+		if bh := do.BindingHandle(); bh != nil {
+			bh.Close()
+		}
+	}
 	if do.onClose != nil {
 		do.onClose()
 	}

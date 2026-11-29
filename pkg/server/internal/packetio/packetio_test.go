@@ -919,3 +919,41 @@ func TestPooledZstdEncoderHoldsTheTablesOfOneEncoder(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(8<<20))
 }
+
+type rwBytesConn struct {
+	testutil.BytesConn
+	written bytes.Buffer
+}
+
+func (c *rwBytesConn) Write(p []byte) (int, error) {
+	return c.written.Write(p)
+}
+
+func TestReleaseIdleWriterAndReacquire(t *testing.T) {
+	conn := &rwBytesConn{}
+	pkt := New(util.NewBufferedReadConnWithSize(conn, util.ThinReaderSize))
+	require.NotNil(t, pkt.bufWriter)
+
+	// Empty pooled writer should be returned to pool.
+	pkt.ReleaseIdleWriter()
+	require.Nil(t, pkt.bufWriter)
+
+	// Flush on nil writer is a safe no-op.
+	require.NoError(t, pkt.Flush())
+	require.Nil(t, pkt.bufWriter)
+
+	// Writing transparently re-acquires a pooled writer.
+	payload := append([]byte{0, 0, 0, 0}, []byte("hello")...)
+	require.NoError(t, pkt.WritePacket(payload))
+	require.NotNil(t, pkt.bufWriter)
+
+	// Unflushed writer must NOT be released while data is buffered.
+	pkt.ReleaseIdleWriter()
+	require.NotNil(t, pkt.bufWriter)
+
+	// After Flush, data is delivered and idle release succeeds.
+	require.NoError(t, pkt.Flush())
+	require.Equal(t, append([]byte{5, 0, 0, 0}, []byte("hello")...), conn.written.Bytes())
+	pkt.ReleaseIdleWriter()
+	require.Nil(t, pkt.bufWriter)
+}

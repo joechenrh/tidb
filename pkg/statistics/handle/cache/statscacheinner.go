@@ -32,7 +32,8 @@ import (
 
 // NewStatsCache creates a new StatsCacheWrapper.
 func NewStatsCache() (*StatsCache, error) {
-	enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota
+	enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota &&
+		!config.GetGlobalConfig().MultiKeyspace.Enabled
 	if enableQuota {
 		capacity := vardef.StatsCacheMemQuota.Load()
 		stats, err := lfu.NewLFU(capacity)

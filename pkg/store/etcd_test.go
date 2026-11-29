@@ -16,24 +16,44 @@ package store
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 type spyEtcdWatcher struct {
 	clientv3.Watcher
-	closed  int
-	lastCtx context.Context
+	closed     int
+	watchCalls atomic.Int32
+	lastCtx    context.Context
+	feedCh     chan clientv3.WatchResponse
 }
 
 func (s *spyEtcdWatcher) Watch(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+	s.watchCalls.Add(1)
 	s.lastCtx = ctx
-	ch := make(chan clientv3.WatchResponse)
+	ch := make(chan clientv3.WatchResponse, 8)
 	go func() {
-		<-ctx.Done()
-		close(ch)
+		defer close(ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case resp, ok := <-s.feedCh:
+				if !ok {
+					return
+				}
+				select {
+				case ch <- resp:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
 	}()
 	return ch
 }
@@ -54,14 +74,14 @@ func (s *spyEtcdLease) Close() error {
 }
 
 func TestBorrowedEtcdViewDoesNotCloseBase(t *testing.T) {
-	w := &spyEtcdWatcher{}
+	w := &spyEtcdWatcher{feedCh: make(chan clientv3.WatchResponse, 8)}
 	l := &spyEtcdLease{}
 	base := clientv3.NewCtxClient(context.Background())
 	base.Watcher = w
 	base.Lease = l
 
-	view1 := newBorrowedEtcdView(base, "/keyspaces/tidb/1")
-	view2 := newBorrowedEtcdView(base, "")
+	view1 := newBorrowedEtcdView(base, nil, "/keyspaces/tidb/1")
+	view2 := newBorrowedEtcdView(base, nil, "")
 
 	// A Watch started with context.Background() on view1 must be canceled when view1 closes.
 	_ = view1.Watch(context.Background(), "/tidb/ddl/sysvar")
@@ -83,4 +103,96 @@ func TestBorrowedEtcdViewDoesNotCloseBase(t *testing.T) {
 	require.Equal(t, 0, w.closed)
 	require.Equal(t, 0, l.closed)
 	_ = base.Close()
+}
+
+func TestSharedEtcdWatchDemuxMultiplexesAndIsolates(t *testing.T) {
+	w := &spyEtcdWatcher{feedCh: make(chan clientv3.WatchResponse, 16)}
+	base := clientv3.NewCtxClient(context.Background())
+	base.Watcher = w
+	base.Lease = &spyEtcdLease{}
+	demux := newSharedEtcdWatchDemux(base.Ctx(), w)
+	defer func() {
+		demux.close()
+		_ = base.Close()
+	}()
+
+	view1 := newBorrowedEtcdView(base, demux, "/keyspaces/tidb/1")
+	view2 := newBorrowedEtcdView(base, demux, "/keyspaces/tidb/2")
+
+	ch1Priv := view1.Watch(context.Background(), "/tidb/privilege")
+	ch1Sys := view1.Watch(context.Background(), "/tidb/ddl/sysvar")
+	ch2Priv := view2.Watch(context.Background(), "/tidb/privilege")
+
+	// All 3 keyspace watches share a single underlying etcd Watch call.
+	require.Eventually(t, func() bool {
+		return w.watchCalls.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Send an event for keyspace 1 /tidb/privilege; only ch1Priv should receive it, with prefix stripped.
+	w.feedCh <- clientv3.WatchResponse{
+		Events: []*clientv3.Event{
+			{
+				Type: clientv3.EventTypePut,
+				Kv: &mvccpb.KeyValue{
+					Key:   []byte("/keyspaces/tidb/1/tidb/privilege"),
+					Value: []byte("ks1-priv"),
+				},
+			},
+		},
+	}
+
+	select {
+	case resp := <-ch1Priv:
+		require.Len(t, resp.Events, 1)
+		require.Equal(t, "/tidb/privilege", string(resp.Events[0].Kv.Key))
+		require.Equal(t, "ks1-priv", string(resp.Events[0].Kv.Value))
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected event on ch1Priv")
+	}
+
+	select {
+	case resp := <-ch2Priv:
+		t.Fatalf("unexpected cross-keyspace event on ch2Priv: %+v", resp)
+	case resp := <-ch1Sys:
+		t.Fatalf("unexpected cross-key event on ch1Sys: %+v", resp)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Closing view1 unsubscribes and closes view1's watch channels while view2 stays alive.
+	_ = view1.Close()
+	select {
+	case _, ok := <-ch1Priv:
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected ch1Priv to close when view1 closed")
+	}
+	select {
+	case _, ok := <-ch1Sys:
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected ch1Sys to close when view1 closed")
+	}
+
+	// Keyspace 2 still receives events through the single shared watch stream.
+	w.feedCh <- clientv3.WatchResponse{
+		Events: []*clientv3.Event{
+			{
+				Type: clientv3.EventTypePut,
+				Kv: &mvccpb.KeyValue{
+					Key:   []byte("/keyspaces/tidb/2/tidb/privilege"),
+					Value: []byte("ks2-priv"),
+				},
+			},
+		},
+	}
+	select {
+	case resp := <-ch2Priv:
+		require.Len(t, resp.Events, 1)
+		require.Equal(t, "/tidb/privilege", string(resp.Events[0].Kv.Key))
+		require.Equal(t, "ks2-priv", string(resp.Events[0].Kv.Value))
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected event on ch2Priv")
+	}
+	require.Equal(t, int32(1), w.watchCalls.Load())
+	_ = view2.Close()
 }

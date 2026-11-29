@@ -58,6 +58,7 @@ type Config struct {
 	MaxActive       int
 	SharedTransport bool
 	RunDDL          bool
+	LazyDDL         bool
 }
 
 // ConfigFromGlobal builds a Config from global TiDB configuration.
@@ -78,6 +79,7 @@ func ConfigFromGlobal() Config {
 		MaxActive:       maxActive,
 		SharedTransport: mk.SharedTransport,
 		RunDDL:          mk.RunDDL,
+		LazyDDL:         mk.LazyDDL,
 	}
 }
 
@@ -253,7 +255,7 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *d
 			return nil, nil, errors.Trace(err)
 		}
 	}
-	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, m.cfg.RunDDL)
+	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, store, m.cfg.RunDDL, m.cfg.LazyDDL)
 	if err != nil {
 		if m.cfg.RunDDL {
 			ddl.CloseOwnerManager(store)
