@@ -32,6 +32,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/diagclient"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	tikvcfg "github.com/tikv/client-go/v2/config"
+	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util"
@@ -44,22 +46,28 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-const keyspaceIDMetadataKey = "tikv-keyspace-id"
+const (
+	keyspaceIDMetadataKey      = "tikv-keyspace-id"
+	sharedOracleUpdateInterval = 2 * time.Second
+)
 
-// sharedClusterTransport pools a single PD client and a single codec-free TiKV
-// RPCClient across all keyspaces targeting the same PD cluster. Each keyspace
-// creates only a thin keyspaceCodecClient and CodecPDClient wrapper, avoiding
-// O(N_keyspaces) gRPC connection pools and PD watcher goroutines.
+// sharedClusterTransport pools a single PD client, PD HTTP client, codec-free
+// TiKV RPCClient, physical-key RegionCache/StoreCache, Oracle, and SafeTS cache
+// across all keyspaces targeting the same PD cluster. Each keyspace creates
+// only a zero-goroutine RegionCache view, keyspaceCodecClient, and CodecPDClient
+// wrapper, avoiding O(N_keyspaces) gRPC pools and client-go background loops.
 type sharedClusterTransport struct {
 	key          string
 	pdAddrs      []string
 	pdCli        pd.Client
+	pdHTTPCli    pdhttp.Client
 	clusterID    uint64
 	rpcClient    tikv.Client
-	eventFanout  *fanoutClientEventListener
+	regionCache  *tikv.RegionCache
+	oracle       oracle.Oracle
+	safeTS       *tikv.SharedSafeTSCache
 	metaMu       sync.RWMutex
 	metaInfoByKS map[string]*metaservice.Info
-	nextViewID   atomic.Uint64
 	closed       atomic.Bool
 }
 
@@ -92,6 +100,11 @@ func getOrCreateSharedTransport(
 		return tr, nil
 	}
 
+	tlsConfig, err := sec.ToTLSConfig()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
 	opts := slices.Clone(pdOpts)
 	if diagnosticmode.Enabled() {
 		opts = append(opts, diagclient.PDClientOption())
@@ -116,25 +129,48 @@ func getOrCreateSharedTransport(
 	pdCli := util.InterceptedPDClient{Client: rawPDCli}
 	clusterID := pdCli.GetClusterID(context.Background())
 
+	pdHTTPCli := pdhttp.NewClientWithServiceDiscovery(
+		"tidb-shared-transport",
+		pdCli.GetServiceDiscovery(),
+		pdhttp.WithTLSConfig(tlsConfig),
+		pdhttp.WithMetrics(metrics.PDAPIRequestCounter, metrics.PDAPIExecutionHistogram),
+	)
+
 	// Create a codec-free RPCClient so keyspaceCodecClient wrappers can encode
 	// requests per keyspace while sharing the single underlying TiKV gRPC pool.
 	rpcClient := diagclient.WrapKV(tikv.NewRPCClient(
 		tikv.WithSecurity(sec),
 	))
-	fanout := newFanoutClientEventListener()
-	rpcClient.SetEventListener(fanout)
+
+	// Create a single cluster-wide physical-key RegionCache (and StoreCache),
+	// Oracle, and SafeTS updater shared by all co-hosted keyspace KVStores.
+	regionCache := tikv.NewSharedRegionCache(pdCli, rpcClient)
+	sharedOracle, err := oracles.NewPdOracle(pdCli, &oracles.PDOracleOptions{
+		UpdateInterval: sharedOracleUpdateInterval,
+	})
+	if err != nil {
+		regionCache.Close()
+		pdHTTPCli.Close()
+		_ = rpcClient.Close()
+		pdCli.Close()
+		return nil, errors.Trace(err)
+	}
+	safeTS := tikv.NewSharedSafeTSCache(pdCli, pdHTTPCli, rpcClient, regionCache)
 
 	tr := &sharedClusterTransport{
 		key:          key,
 		pdAddrs:      slices.Clone(pdAddrs),
 		pdCli:        pdCli,
+		pdHTTPCli:    pdHTTPCli,
 		clusterID:    clusterID,
 		rpcClient:    rpcClient,
-		eventFanout:  fanout,
+		regionCache:  regionCache,
+		oracle:       sharedOracle,
+		safeTS:       safeTS,
 		metaInfoByKS: make(map[string]*metaservice.Info),
 	}
 	sharedTransports.byKey[key] = tr
-	logutil.BgLogger().Info("created shared TiKV/PD cluster transport",
+	logutil.BgLogger().Info("created shared TiKV/PD cluster transport and region cache",
 		zap.Uint64("clusterID", clusterID),
 		zap.Strings("pdAddrs", pdAddrs))
 	return tr, nil
@@ -162,15 +198,12 @@ func (tr *sharedClusterTransport) getMetaServiceInfo(codec tikv.Codec) (*metaser
 }
 
 func (tr *sharedClusterTransport) newKeyspaceRPCClient(codec tikv.Codec) *keyspaceCodecClient {
-	viewID := tr.nextViewID.Add(1)
 	var ksIDStr string
 	if codec != nil && codec.GetAPIVersion() == kvrpcpb.APIVersion_V2 {
 		ksIDStr = strconv.FormatUint(uint64(codec.GetKeyspaceID()), 10)
 	}
 	return &keyspaceCodecClient{
-		viewID:        viewID,
 		shared:        tr.rpcClient,
-		fanout:        tr.eventFanout,
 		codec:         codec,
 		keyspaceIDStr: ksIDStr,
 	}
@@ -179,6 +212,18 @@ func (tr *sharedClusterTransport) newKeyspaceRPCClient(codec tikv.Codec) *keyspa
 func (tr *sharedClusterTransport) close() {
 	if !tr.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if tr.safeTS != nil {
+		tr.safeTS.Close()
+	}
+	if tr.oracle != nil {
+		tr.oracle.Close()
+	}
+	if tr.regionCache != nil {
+		tr.regionCache.Close()
+	}
+	if tr.pdHTTPCli != nil {
+		tr.pdHTTPCli.Close()
 	}
 	if tr.rpcClient != nil {
 		if err := tr.rpcClient.Close(); err != nil {
@@ -225,51 +270,11 @@ func (c nonClosingPDClient) WithCallerComponent(comp caller.Component) pd.Client
 	return nonClosingPDClient{Client: c.Client.WithCallerComponent(comp)}
 }
 
-// fanoutClientEventListener fans out TiKV health feedback events from a single
-// shared RPCClient to all currently active keyspace RegionCaches.
-type fanoutClientEventListener struct {
-	mu        sync.RWMutex
-	listeners map[uint64]tikv.ClientEventListener
-}
-
-func newFanoutClientEventListener() *fanoutClientEventListener {
-	return &fanoutClientEventListener{
-		listeners: make(map[uint64]tikv.ClientEventListener),
-	}
-}
-
-func (f *fanoutClientEventListener) set(id uint64, l tikv.ClientEventListener) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if l == nil {
-		delete(f.listeners, id)
-		return
-	}
-	f.listeners[id] = l
-}
-
-func (f *fanoutClientEventListener) remove(id uint64) {
-	f.mu.Lock()
-	delete(f.listeners, id)
-	f.mu.Unlock()
-}
-
-func (f *fanoutClientEventListener) OnHealthFeedback(feedback *kvrpcpb.HealthFeedback) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	for _, l := range f.listeners {
-		l.OnHealthFeedback(feedback)
-	}
-}
-
 // keyspaceCodecClient wraps a shared codec-free tikv.Client with per-keyspace
 // API v2 request/response encoding and tikv-keyspace-id gRPC metadata.
-// Closing a keyspaceCodecClient detaches its event listener without closing
-// the shared underlying gRPC connections.
+// Closing a keyspaceCodecClient is a no-op on the shared underlying gRPC pool.
 type keyspaceCodecClient struct {
-	viewID        uint64
 	shared        tikv.Client
-	fanout        *fanoutClientEventListener
 	codec         tikv.Codec
 	keyspaceIDStr string
 }
@@ -329,10 +334,7 @@ func (c *keyspaceCodecClient) SendRequestAsync(
 	c.shared.SendRequestAsync(ctx, addr, encodedReq, wrappedCB)
 }
 
-func (c *keyspaceCodecClient) Close() error {
-	if c.fanout != nil {
-		c.fanout.remove(c.viewID)
-	}
+func (*keyspaceCodecClient) Close() error {
 	return nil
 }
 
@@ -340,15 +342,14 @@ func (c *keyspaceCodecClient) CloseAddr(addr string) error {
 	return c.shared.CloseAddr(addr)
 }
 
-func (c *keyspaceCodecClient) SetEventListener(listener tikv.ClientEventListener) {
-	if c.fanout != nil {
-		c.fanout.set(c.viewID, listener)
-	}
+func (*keyspaceCodecClient) SetEventListener(tikv.ClientEventListener) {
+	// Health feedback events are delivered directly from the shared RPCClient
+	// to the single cluster-wide shared RegionCache.
 }
 
 // openWithSharedTransport opens a keyspace store backed by a pooled
-// sharedClusterTransport so multiple keyspaces share one PD client and one
-// TiKV gRPC connection pool.
+// sharedClusterTransport so multiple keyspaces share one PD client, one TiKV
+// gRPC pool, one physical RegionCache/StoreCache, one Oracle, and one SafeTS cache.
 func (d *TiKVDriver) openWithSharedTransport(
 	pdAddrsInConfigPath []string,
 	disableGC bool,
@@ -400,17 +401,21 @@ func (d *TiKVDriver) openWithSharedTransport(
 	}
 
 	ksRPCClient := tr.newKeyspaceRPCClient(codec)
+	kvOpts := []tikv.Option{
+		tikv.WithSharedRegionCache(tr.regionCache),
+		tikv.WithSharedOracle(tr.oracle),
+		tikv.WithSharedSafeTS(tr.safeTS),
+		tikv.WithSharedPDHTTPClient(tr.pdHTTPCli),
+	}
+	if disableGC {
+		kvOpts = append(kvOpts, tikv.WithLazyTxnSafePoint())
+	}
 	s, err := tikv.NewKVStore(
 		uuid,
 		pdClient,
 		spkv,
 		&injectTraceClient{Client: ksRPCClient},
-		tikv.WithPDHTTPClient(
-			"tikv-driver",
-			metaServiceInfo.PDAddrs,
-			pdhttp.WithTLSConfig(tlsConfig),
-			pdhttp.WithMetrics(metrics.PDAPIRequestCounter, metrics.PDAPIExecutionHistogram),
-		),
+		kvOpts...,
 	)
 	if err != nil {
 		_ = ksRPCClient.Close()

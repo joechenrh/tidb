@@ -74,18 +74,8 @@ func (f *fakeSharedRPCClient) SetEventListener(l tikv.ClientEventListener) {
 	f.listener = l
 }
 
-type fakeEventListener struct {
-	count atomic.Int32
-}
-
-func (l *fakeEventListener) OnHealthFeedback(*kvrpcpb.HealthFeedback) {
-	l.count.Add(1)
-}
-
 func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	shared := &fakeSharedRPCClient{}
-	fanout := newFanoutClientEventListener()
-	shared.SetEventListener(fanout)
 
 	codec1, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101},
@@ -99,17 +89,11 @@ func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	require.NoError(t, err)
 
 	tr := &sharedClusterTransport{
-		rpcClient:   shared,
-		eventFanout: fanout,
+		rpcClient: shared,
 	}
 
 	cli1 := tr.newKeyspaceRPCClient(codec1)
 	cli2 := tr.newKeyspaceRPCClient(codec2)
-
-	l1 := &fakeEventListener{}
-	l2 := &fakeEventListener{}
-	cli1.SetEventListener(l1)
-	cli2.SetEventListener(l2)
 
 	// Send request on ks_101 and verify keyspace metadata + API v2 prefix encoding.
 	rawKey := []byte("hello")
@@ -133,19 +117,9 @@ func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	require.Equal(t, codec2.EncodeKey(rawKey), shared.lastReq.Get().Key)
 	require.NotEqual(t, codec1.EncodeKey(rawKey), codec2.EncodeKey(rawKey))
 
-	// Health feedback fans out to both active views.
-	fanout.OnHealthFeedback(&kvrpcpb.HealthFeedback{})
-	require.Equal(t, int32(1), l1.count.Load())
-	require.Equal(t, int32(1), l2.count.Load())
-
-	// Closing cli1 detaches its listener without closing the shared underlying RPC client.
+	// Closing per-keyspace clients leaves the shared RPC client open until transport close.
 	require.NoError(t, cli1.Close())
 	require.False(t, shared.closed.Load())
-	fanout.OnHealthFeedback(&kvrpcpb.HealthFeedback{})
-	require.Equal(t, int32(1), l1.count.Load())
-	require.Equal(t, int32(2), l2.count.Load())
-
-	// Closing cli2 still leaves shared client open until transport close.
 	require.NoError(t, cli2.Close())
 	require.False(t, shared.closed.Load())
 	tr.close()
