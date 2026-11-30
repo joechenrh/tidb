@@ -73,7 +73,7 @@ go_test(
     ],
     embed = [":infosync"],
     flaky = True,
-    shard_count = 7,
+    shard_count = 8,
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
@@ -83,6 +83,7 @@ go_test(
         "//pkg/keyspace",
         "//pkg/meta/model",
         "//pkg/parser/ast",
+        "//pkg/session/sessmgr",
         "//pkg/testkit/testsetup",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_pingcap_kvproto//pkg/keyspacepb",

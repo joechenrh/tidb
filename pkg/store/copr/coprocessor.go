@@ -1812,7 +1812,7 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		// But for tiflash, it check if rgName is empty to decide if resource control is enabled or not.
 		rgName = ""
 	}
-	req := tikvrpc.NewReplicaReadRequest(task.cmdType, &copReq, options.GetTiKVReplicaReadType(replicaRead), &worker.replicaReadSeed, kvrpcpb.Context{
+	reqCtx := kvrpcpb.Context{
 		IsolationLevel: isolationLevelToPB(worker.req.IsolationLevel),
 		Priority:       priorityToPB(worker.req.Priority),
 		NotFillCache:   worker.req.NotFillCache,
@@ -1824,7 +1824,11 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		},
 		BusyThresholdMs: uint32(task.busyThreshold.Milliseconds()),
 		BucketsVersion:  task.bucketsVer,
-	})
+	}
+	if task.storeType == kv.TiDB && worker.store != nil && worker.store.keyspaceID != 0 {
+		reqCtx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: worker.store.keyspaceID}
+	}
+	req := tikvrpc.NewReplicaReadRequest(task.cmdType, &copReq, options.GetTiKVReplicaReadType(replicaRead), &worker.replicaReadSeed, reqCtx)
 	req.InputRequestSource = task.requestSource.GetRequestSource()
 	req.PredictedReadBytes = worker.predictedReadBytes()
 	if task.firstReadType != "" {
@@ -2735,7 +2739,15 @@ func (worker *copIteratorWorker) buildCacheKey(task *copTask, copReq *coprocesso
 	// If there are many ranges, it is very likely to be a TableLookupRequest. They are not worth to cache since
 	// computing is not the main cost. Ignore requests with many ranges directly to avoid slowly building the cache key.
 	if task.cmdType == tikvrpc.CmdCop && worker.store.coprCache != nil && worker.req.Cacheable && worker.store.coprCache.CheckRequestAdmission(len(copReq.Ranges)) {
-		cKey, err := coprCacheBuildKey(copReq)
+		var (
+			cKey []byte
+			err  error
+		)
+		if worker.store.sharedCoprCache {
+			cKey, err = coprCacheBuildKeyWithKeyspace(worker.store.keyspaceID, copReq)
+		} else {
+			cKey, err = coprCacheBuildKey(copReq)
+		}
 		if err == nil {
 			cacheKey = cKey
 			cValue := worker.store.coprCache.Get(cKey)

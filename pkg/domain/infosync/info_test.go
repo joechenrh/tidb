@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -400,4 +401,50 @@ func TestSetKeyspaceConfigPropagatesPDHTTPError(t *testing.T) {
 		Config: map[string]*string{"k": nil},
 	})
 	require.ErrorIs(t, err, expectedErr)
+}
+
+type mockInternalSessionManager struct {
+	sessmgr.Manager
+	sessions map[any]struct{}
+}
+
+func (m *mockInternalSessionManager) StoreInternalSession(se any) {
+	m.sessions[se] = struct{}{}
+}
+
+func (m *mockInternalSessionManager) ContainsInternalSession(se any) bool {
+	_, ok := m.sessions[se]
+	return ok
+}
+
+func (m *mockInternalSessionManager) DeleteInternalSession(se any) {
+	delete(m.sessions, se)
+}
+
+func TestDefaultSessionManagerFallbackForMultiKS(t *testing.T) {
+	prevGlobal := globalInfoSyncer.Swap(nil)
+	defer globalInfoSyncer.Store(prevGlobal)
+
+	sm := &mockInternalSessionManager{sessions: make(map[any]struct{})}
+	SetDefaultSessionManager(sm)
+	defer ClearDefaultSessionManager(sm)
+
+	tok := new(int)
+	require.True(t, StoreInternalSession(tok))
+	require.True(t, ContainsInternalSession(tok))
+	DeleteInternalSession(tok)
+	require.False(t, ContainsInternalSession(tok))
+
+	is, err := NewKeyspaceInfoSyncer(context.Background(), "ks-syncer-1", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, true, nil)
+	require.NoError(t, err)
+	defer RemoveKeyspaceInfoSyncer("", is)
+
+	require.Equal(t, sm, is.GetSessionManager())
+	require.True(t, StoreInternalSession(tok))
+	require.True(t, ContainsInternalSession(tok))
+	DeleteInternalSession(tok)
+	require.False(t, ContainsInternalSession(tok))
+
+	ClearDefaultSessionManager(sm)
+	require.Nil(t, getDefaultSessionManager())
 }

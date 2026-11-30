@@ -278,13 +278,31 @@ func buildTiKVStore(
 	metaServiceInfo *metaservice.Info,
 	uuid string,
 ) (kv.Storage, error) {
-	coprCacheConfig := &config.GetGlobalConfig().TiKVClient.CoprCache
-	if tidbcfg.GetGlobalConfig().MultiKeyspace.Enabled {
-		// Avoid allocating an independent ristretto coprocessor cache (2 goroutines +
-		// BloomFilter/CmSketch/buffers) per co-hosted keyspace.
-		coprCacheConfig = &config.CoprocessorCache{CapacityMB: 0}
+	var (
+		coprStore *copr.Store
+		err       error
+	)
+	if mk := tidbcfg.GetGlobalConfig().MultiKeyspace; mk.Enabled {
+		if mk.SharedCoprCacheMB > 0 {
+			sharedCfg := config.GetGlobalConfig().TiKVClient.CoprCache
+			sharedCfg.CapacityMB = mk.SharedCoprCacheMB
+			if sharedCfg.AdmissionMaxResultMB <= 0 {
+				sharedCfg.AdmissionMaxResultMB = 1
+			}
+			if sharedCfg.AdmissionMaxRanges <= 0 {
+				sharedCfg.AdmissionMaxRanges = 500
+			}
+			var ksID uint32
+			if codec != nil {
+				ksID = uint32(codec.GetKeyspaceID())
+			}
+			coprStore, err = copr.NewStoreWithSharedCoprCache(s, ksID, &sharedCfg)
+		} else {
+			coprStore, err = copr.NewStore(s, &config.CoprocessorCache{CapacityMB: 0})
+		}
+	} else {
+		coprStore, err = copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)
 	}
-	coprStore, err := copr.NewStore(s, coprCacheConfig)
 	if err != nil {
 		_ = s.Close()
 		return nil, errors.Trace(err)

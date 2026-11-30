@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -339,6 +340,9 @@ func clonePlanForInstancePlanCache(ctx context.Context, sctx sessionctx.Context,
 
 func instancePlanCacheEnabled(ctx context.Context) bool {
 	if intest.InTest && ctx.Value(PlanCacheKeyEnableInstancePlanCache{}) != nil {
+		return true
+	}
+	if mk := config.GetGlobalConfig().MultiKeyspace; mk.Enabled && mk.SharedPlanCacheMB > 0 {
 		return true
 	}
 	enableInstancePlanCache := vardef.EnableInstancePlanCache.Load()

@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/rand"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -86,10 +87,45 @@ func (c *tikvClient) SetEventListener(listener tikv.ClientEventListener) {
 	c.c.SetEventListener(listener)
 }
 
+var (
+	sharedCoprCacheMu  sync.Mutex
+	sharedCoprCacheRef *coprCache
+)
+
+func acquireSharedCoprCache(cfg *config.CoprocessorCache) (*coprCache, error) {
+	if cfg == nil || cfg.CapacityMB == 0 {
+		return nil, nil
+	}
+	sharedCoprCacheMu.Lock()
+	defer sharedCoprCacheMu.Unlock()
+	if sharedCoprCacheRef == nil {
+		c, err := newCoprCache(cfg)
+		if err != nil {
+			return nil, err
+		}
+		sharedCoprCacheRef = c
+	}
+	return sharedCoprCacheRef, nil
+}
+
+// CloseSharedCoprCache closes the process-wide shared coprocessor cache if
+// initialized. Intended for clean server shutdown.
+func CloseSharedCoprCache() {
+	sharedCoprCacheMu.Lock()
+	c := sharedCoprCacheRef
+	sharedCoprCacheRef = nil
+	sharedCoprCacheMu.Unlock()
+	if c != nil && c.cache != nil {
+		c.cache.Close()
+	}
+}
+
 // Store wraps tikv.KVStore and provides coprocessor utilities.
 type Store struct {
 	*kvStore
 	coprCache       *coprCache
+	sharedCoprCache bool
+	keyspaceID      uint32
 	replicaReadSeed uint32
 	numcpu          int
 }
@@ -110,9 +146,28 @@ func NewStore(s *tikv.KVStore, coprCacheConfig *config.CoprocessorCache) (*Store
 	}, nil
 }
 
+// NewStoreWithSharedCoprCache creates a Store backed by the single process-wide
+// keyspace-isolated coprocessor cache, avoiding per-keyspace ristretto workers.
+func NewStoreWithSharedCoprCache(s *tikv.KVStore, keyspaceID uint32, coprCacheConfig *config.CoprocessorCache) (*Store, error) {
+	c, err := acquireSharedCoprCache(coprCacheConfig)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	/* #nosec G404 */
+	return &Store{
+		kvStore:         &kvStore{store: s, mppStoreCnt: &mppStoreCnt{}},
+		coprCache:       c,
+		sharedCoprCache: c != nil,
+		keyspaceID:      keyspaceID,
+		replicaReadSeed: rand.Uint32(),
+		numcpu:          runtime.GOMAXPROCS(0),
+	}, nil
+}
+
 // Close releases resources allocated for coprocessor.
 func (s *Store) Close() {
-	if s.coprCache != nil {
+	if s.coprCache != nil && !s.sharedCoprCache {
 		s.coprCache.cache.Close()
 	}
 }

@@ -2515,7 +2515,30 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	var (
 		stmt                                    *executor.ExecStmt
 		publishStatementRUOutcomeOnNormalReturn bool
+		releaseQuerySlot                        func()
 	)
+	if !s.sessionVars.InRestrictedSQL && shouldGuardThinQuery(stmtNode) {
+		if dom := domain.GetDomain(s); dom != nil {
+			var acquireErr error
+			releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlot(ctx)
+			if acquireErr != nil {
+				return nil, acquireErr
+			}
+		}
+	}
+	defer func() {
+		if releaseQuerySlot == nil {
+			return
+		}
+		if err != nil || recordSet == nil {
+			releaseQuerySlot()
+			return
+		}
+		recordSet = &thinGuardedRecordSet{
+			RecordSet: recordSet,
+			release:   releaseQuerySlot,
+		}
+	}()
 	// This is deliberately the first defer: once Compile publishes a nonnil
 	// ExecStmt, it must observe errors and panics from the remaining body and
 	// every later defer. PointGet and delayed file-transfer success are also
@@ -5343,16 +5366,31 @@ func (s *session) loadCommonGlobalVariablesIfNeeded() error {
 				}
 			}
 		}
-		// Apply lightweight defaults tuned for small OLTP/agentic queries when
-		// the tenant has not overridden them globally.
+		// Apply lightweight defaults tuned for multi-tenant Agentic workloads
+		// when the tenant has not overridden them globally:
+		// - Adaptive chunks: start at 4 rows (tiny OLTP footprint) and grow up
+		//   to 1024 rows automatically on large scans/joins.
+		// - Bounded operator concurrency & per-query memory quota to prevent a
+		//   single heavy query from starving co-hosted tenants.
+		mk := config.GetGlobalConfig().MultiKeyspace
 		if vars.BatchSize.InitChunkSize == vardef.DefInitChunkSize {
 			_ = vars.SetSystemVar(vardef.TiDBInitChunkSize, "4")
 		}
-		if vars.BatchSize.MaxChunkSize == vardef.DefMaxChunkSize {
-			_ = vars.SetSystemVar(vardef.TiDBMaxChunkSize, "256")
+		if vars.Concurrency.DistSQLScanConcurrency() == vardef.DefDistSQLScanConcurrency {
+			_ = vars.SetSystemVar(vardef.TiDBDistSQLScanConcurrency, "4")
 		}
-		vars.EnablePreparedPlanCache = false
+		if vars.Concurrency.ExecutorConcurrency == vardef.DefExecutorConcurrency {
+			_ = vars.SetSystemVar(vardef.TiDBExecutorConcurrency, "2")
+		}
+		if mk.PerQueryMemQuotaMB > 0 && vars.MemQuota.MemQuotaQuery == vardef.DefTiDBMemQuotaQuery {
+			_ = vars.SetSystemVar(vardef.TiDBMemQuotaQuery, strconv.FormatInt(mk.PerQueryMemQuotaMB<<20, 10))
+		}
+		// Keep per-session plan cache disabled when shared instance plan cache
+		// is disabled; when SharedPlanCacheMB > 0, prepared queries route to
+		// the process-wide keyspace-isolated InstancePlanCache instead.
+		vars.EnablePreparedPlanCache = mk.SharedPlanCacheMB > 0
 		vars.EnableNonPreparedPlanCache = false
+		_ = vars.SetSystemVar(vardef.TiDBStatsLoadSyncWait, "0")
 	} else {
 		// Deep copy sessionvar cache
 		sessionCache, err := domain.GetDomain(s).GetSessionCache()

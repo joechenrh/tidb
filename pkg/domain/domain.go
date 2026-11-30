@@ -132,6 +132,10 @@ import (
 var (
 	// NewInstancePlanCache creates a new instance level plan cache, this function is designed to avoid cycle-import.
 	NewInstancePlanCache func(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache
+	// NewScopedInstancePlanCache creates a keyspace-scoped view over a single
+	// process-wide shared InstancePlanCache, returning the view and a cleanup
+	// hook to purge the keyspace's cached plans upon eviction.
+	NewScopedInstancePlanCache func(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func())
 )
 
 const (
@@ -252,10 +256,16 @@ type Domain struct {
 	// thinMode runs this Domain as a lightweight tenant runtime inside a
 	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
 	// per-tenant background loops, non-clobbering infosync).
-	thinMode          bool
-	thinDDLRunEnabled bool
-	thinDDLMu         sync.Mutex
-	thinDDLStarted    atomic.Bool
+	thinMode             bool
+	thinDDLRunEnabled    bool
+	thinDDLMu            sync.Mutex
+	thinDDLStarted       atomic.Bool
+	ksMemTracker         *memory.Tracker
+	ksQuerySem           chan struct{}
+	thinStatsMu          sync.Mutex
+	thinStatsAttempted   map[int64]time.Time
+	thinStatsLoading     map[int64]chan struct{}
+	thinPlanCacheCleanup func()
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -567,6 +577,9 @@ func (do *Domain) Close() {
 	do.dxfSessionPool.Close()
 	variable.UnregisterStatistics(do.BindingHandle())
 	if do.thinMode {
+		if do.thinPlanCacheCleanup != nil {
+			do.thinPlanCacheCleanup()
+		}
 		if bh := do.BindingHandle(); bh != nil {
 			bh.Close()
 		}

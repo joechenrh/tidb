@@ -1042,6 +1042,11 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc.InitMemTracker(memory.LabelForSQLText, -1)
 	}
 	sessDom := domain.GetDomain(ctx)
+	if !isAnalyze && !vars.InRestrictedSQL && sessDom != nil {
+		if ksTracker := sessDom.KeyspaceMemTracker(); ksTracker != nil {
+			vars.MemTracker.AttachTo(ksTracker)
+		}
+	}
 	var logOnQueryExceedMemQuota func(uint64)
 	if sessDom != nil {
 		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota

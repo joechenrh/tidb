@@ -42,11 +42,13 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/fn"
 	pb "github.com/pingcap/kvproto/pkg/autoid"
+	"github.com/pingcap/kvproto/pkg/coprocessor"
 	autoid "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -710,7 +712,23 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 	grpcL := m.Match(cmux.Any())
 
 	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
-	grpcServer := NewRPCServer(s.cfg, s.dom, s)
+	var domResolver rpcDomainResolver
+	if ksDriver, ok := s.driver.(*MultiKeyspaceDriver); ok {
+		domResolver = func(req *coprocessor.Request) (*domain.Domain, func()) {
+			var ksName string
+			var ksID uint32
+			if req != nil && req.Context != nil {
+				ksName = req.Context.GetKeyspaceName()
+				ksID = req.Context.GetKeyspaceId()
+			}
+			h, ok := ksDriver.Manager().AcquireHydratedForRPC(ksName, ksID)
+			if !ok {
+				return nil, nil
+			}
+			return h.Domain(), h.Release
+		}
+	}
+	grpcServer := NewRPCServerWithDomainResolver(s.cfg, s.dom, s, domResolver)
 	service.RegisterChannelzServiceToServer(grpcServer)
 	if s.cfg.Store == config.StoreTypeTiKV {
 		s.setupAutoIDService(grpcServer)

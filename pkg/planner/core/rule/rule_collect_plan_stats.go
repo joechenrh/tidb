@@ -98,6 +98,15 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 	if len(histNeededItems) == 0 {
 		return plan, planChanged, nil
 	}
+	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.IsThinMode() {
+		// Thin multi-keyspace domains run zero per-keyspace stats sync/async
+		// background workers; table metadata and index histograms/TopN/buckets
+		// are loaded on demand by EnsureThinTableStatsLoaded. Skipping
+		// sync/async queue submission avoids a 100ms sync-wait timeout per
+		// query (which would also disable plan cache) and prevents unbounded
+		// accumulation in the process-wide AsyncLoadHistogramNeededItems set.
+		return plan, planChanged, nil
+	}
 	if syncLoadEnabled {
 		err := RequestLoadStats(plan.SCtx(), histNeededItems, syncWait)
 		return plan, planChanged, err

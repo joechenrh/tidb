@@ -16,10 +16,12 @@ package domain
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -27,7 +29,9 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
@@ -43,6 +47,10 @@ const (
 	// Fallback refresh interval for thin privilege and sysvar caches when etcd
 	// watch demultiplexing delivers live updates.
 	thinCacheFallbackInterval = 10 * time.Minute
+
+	// Negative-cache TTL for on-demand table stats lookups so un-analyzed tables
+	// are not repeatedly queried against TiKV during CBO compilation.
+	thinStatsRetryInterval = 5 * time.Minute
 )
 
 // StartThin starts only the minimal services needed to serve full client SQL
@@ -55,6 +63,8 @@ const (
 // MDLCheckLoop, and ServerInfoSyncLoop are deferred until EnsureThinDDLStarted
 // is triggered by the keyspace's first DDL statement.
 func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
+	do.initThinGuardrails()
+
 	do.thinDDLRunEnabled = runDDL
 	if !runDDL {
 		do.thinDDLStarted.Store(true)
@@ -69,6 +79,54 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	}, "loadSchemaInLoop")
 
 	return nil
+}
+
+func (do *Domain) initThinGuardrails() {
+	mk := config.GetGlobalConfig().MultiKeyspace
+	if mk.PerKeyspaceMemQuotaMB > 0 {
+		quotaBytes := mk.PerKeyspaceMemQuotaMB << 20
+		tracker := memory.NewTracker(memory.LabelForSession, quotaBytes)
+		tracker.SetActionOnExceed(&keyspaceMemExceedAction{keyspace: do.store.GetKeyspace()})
+		do.ksMemTracker = tracker
+	}
+	if mk.PerKeyspaceMaxConcurrency > 0 {
+		do.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
+	}
+}
+
+// IsThinMode reports whether this Domain is running as a lightweight co-hosted
+// keyspace runtime inside a multi-keyspace TiDB pool.
+func (do *Domain) IsThinMode() bool {
+	return do != nil && do.thinMode
+}
+
+// KeyspaceMemTracker returns the aggregate per-keyspace root memory tracker in
+// thin multi-keyspace mode, or nil when per-keyspace memory limiting is disabled.
+func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
+	if do == nil || !do.thinMode {
+		return nil
+	}
+	return do.ksMemTracker
+}
+
+// AcquireThinQuerySlot acquires a concurrency admission slot for a user SQL
+// statement on this keyspace, preventing one noisy tenant from saturating the
+// shared Go scheduler. Returns (nil, nil) when concurrency limiting is disabled.
+func (do *Domain) AcquireThinQuerySlot(ctx context.Context) (func(), error) {
+	if do == nil || !do.thinMode || do.ksQuerySem == nil {
+		return nil, nil
+	}
+	select {
+	case do.ksQuerySem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-do.ksQuerySem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // EnsureThinDDLStarted lazily activates DDL workers, DDL owner campaign,
@@ -119,13 +177,84 @@ func (do *Domain) ThinDDLStarted() bool {
 	return do.thinDDLStarted.Load()
 }
 
-// InitInstancePlanCacheThin initializes a zero-capacity, zero-goroutine
-// InstancePlanCache so callers inspecting INFORMATION_SCHEMA.TIDB_INSTANCE_PLAN_CACHE
-// never observe a nil pointer while avoiding per-keyspace eviction and metrics
-// background goroutines.
+// InitInstancePlanCacheThin attaches either a keyspace-prefixed view over the
+// single process-wide shared InstancePlanCache (when SharedPlanCacheMB > 0) or
+// a zero-capacity, zero-goroutine fallback so INFORMATION_SCHEMA queries never
+// observe a nil pointer while keeping zero per-keyspace background goroutines.
 func (do *Domain) InitInstancePlanCacheThin() {
+	mk := config.GetGlobalConfig().MultiKeyspace
+	if mk.SharedPlanCacheMB > 0 && NewScopedInstancePlanCache != nil {
+		hardLimit := mk.SharedPlanCacheMB << 20
+		softLimit := int64(float64(hardLimit) * 0.8)
+		prefix := do.store.GetKeyspace()
+		if prefix == "" {
+			prefix = do.store.UUID()
+		}
+		cache, cleanup := NewScopedInstancePlanCache(prefix+"\x00", softLimit, hardLimit)
+		do.instancePlanCache = cache
+		do.thinPlanCacheCleanup = cleanup
+		return
+	}
 	if NewInstancePlanCache != nil {
 		do.instancePlanCache = NewInstancePlanCache(0, 0)
+	}
+}
+
+// EnsureThinTableStatsLoaded performs singleflight on-demand loading of a
+// single table's statistics from mysql.stats_* into the thin keyspace's
+// mapcache when CBO compiles a non-PointGet query against an uncached table.
+// Un-analyzed tables are negatively cached for thinStatsRetryInterval so
+// subsequent queries incur zero TiKV round-trips.
+func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int64) {
+	if do == nil || !do.thinMode || physicalID <= 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
+		return
+	}
+	sh := do.StatsHandle()
+	if sh == nil {
+		return
+	}
+
+	now := time.Now()
+	do.thinStatsMu.Lock()
+	if do.thinStatsAttempted == nil {
+		do.thinStatsAttempted = make(map[int64]time.Time)
+		do.thinStatsLoading = make(map[int64]chan struct{})
+	}
+	if ts, ok := do.thinStatsAttempted[physicalID]; ok && now.Sub(ts) < thinStatsRetryInterval {
+		do.thinStatsMu.Unlock()
+		return
+	}
+	if waitCh, inFlight := do.thinStatsLoading[physicalID]; inFlight {
+		do.thinStatsMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+		}
+		return
+	}
+	doneCh := make(chan struct{})
+	do.thinStatsLoading[physicalID] = doneCh
+	do.thinStatsMu.Unlock()
+
+	defer func() {
+		do.thinStatsMu.Lock()
+		do.thinStatsAttempted[physicalID] = time.Now()
+		delete(do.thinStatsLoading, physicalID)
+		do.thinStatsMu.Unlock()
+		close(doneCh)
+	}()
+
+	parentCtx := do.ctx
+	if parentCtx == nil {
+		parentCtx = ctx
+	}
+	loadCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+	defer cancel()
+	if err := sh.InitStats(loadCtx, do.InfoSchema(), physicalID); err != nil {
+		logutil.BgLogger().Warn("lazy thin stats load failed",
+			zap.String("keyspace", do.store.GetKeyspace()),
+			zap.Int64("tableID", physicalID),
+			zap.Error(err))
 	}
 }
 
@@ -267,6 +396,26 @@ func (do *Domain) LoadStatsThin(ctx context.Context) error {
 		do.ddl.RegisterStatsHandle(statsHandle)
 	}
 	return nil
+}
+
+// keyspaceMemExceedAction cancels only the allocating query goroutine when a
+// tenant's aggregate memory across concurrent queries exceeds
+// multi-keyspace.per-keyspace-mem-quota-mb.
+type keyspaceMemExceedAction struct {
+	memory.BaseOOMAction
+	keyspace string
+}
+
+func (a *keyspaceMemExceedAction) Action(t *memory.Tracker) {
+	logutil.BgLogger().Warn("keyspace aggregate memory quota exceeded",
+		zap.String("keyspace", a.keyspace),
+		zap.Int64("consumed", t.BytesConsumed()),
+		zap.Int64("limit", t.GetBytesLimit()))
+	panic(exeerrors.ErrMemoryExceedForInstance.GenWithStackByArgs(t.SessionID.Load()))
+}
+
+func (*keyspaceMemExceedAction) GetPriority() int64 {
+	return memory.DefPanicPriority
 }
 
 // thinGlobalVarAccessor serves read-only global sysvar lookups for

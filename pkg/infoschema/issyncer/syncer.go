@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ngaut/pools"
@@ -82,7 +83,7 @@ type Syncer struct {
 	// below fields are set when running background routines
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator
 	schemaVerSyncer     schemaver.Syncer
-	minJobIDRefresher   *systable.MinJobIDRefresher
+	minJobIDRefresher   atomic.Pointer[systable.MinJobIDRefresher]
 }
 
 // New creates a new Syncer instance.
@@ -152,7 +153,7 @@ func (s *Syncer) InitRequiredFields(
 
 // SetMinJobIDRefresher sets the MinJobIDRefresher for the Syncer.
 func (s *Syncer) SetMinJobIDRefresher(minJobIDRefresher *systable.MinJobIDRefresher) {
-	s.minJobIDRefresher = minJobIDRefresher
+	s.minJobIDRefresher.Store(minJobIDRefresher)
 }
 
 func (s *Syncer) refreshMDLCheckTableInfo(ctx context.Context) {
@@ -171,9 +172,13 @@ func (s *Syncer) refreshMDLCheckTableInfo(ctx context.Context) {
 	}
 	defer s.sysSessionPool.Put(se)
 	domainSchemaVer := s.InfoSchema().SchemaMetaVersion()
+	var minJobID int64
+	if refresher := s.minJobIDRefresher.Load(); refresher != nil {
+		minJobID = refresher.GetCurrMinJobID()
+	}
 	// the job must stay inside tidb_ddl_job if we need to wait schema version for it.
 	sql := fmt.Sprintf(`select job_id, version, table_ids from mysql.tidb_mdl_info
-		where job_id >= %d and version <= %d`, s.minJobIDRefresher.GetCurrMinJobID(), domainSchemaVer)
+		where job_id >= %d and version <= %d`, minJobID, domainSchemaVer)
 	rows, err := sqlexec.ExecSQL(ctx, sctx.GetSQLExecutor(), sql)
 	if err != nil {
 		s.logger.Warn("get mdl info from tidb_mdl_info failed", zap.Error(err))

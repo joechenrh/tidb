@@ -122,9 +122,37 @@ type InfoSyncer struct {
 // Use a global variable for simply the code, use the domain.infoSyncer will have circle import problem in some pkg.
 // Use atomic.Pointer to avoid data race in the test.
 var (
-	globalInfoSyncer    atomic.Pointer[InfoSyncer]
-	keyspaceInfoSyncers sync.Map // keyspace string -> *InfoSyncer
+	globalInfoSyncer      atomic.Pointer[InfoSyncer]
+	keyspaceInfoSyncers   sync.Map // keyspace string -> *InfoSyncer
+	defaultSessionMgrMu   sync.RWMutex
+	defaultSessionManager sessmgr.Manager
 )
+
+// SetDefaultSessionManager registers a process-wide fallback SessionManager for
+// multi-keyspace pool mode, where a single server hosts dynamically hydrated
+// keyspace InfoSyncers.
+func SetDefaultSessionManager(manager sessmgr.Manager) {
+	defaultSessionMgrMu.Lock()
+	defaultSessionManager = manager
+	defaultSessionMgrMu.Unlock()
+}
+
+// ClearDefaultSessionManager clears the process-wide fallback SessionManager if
+// it still points to manager.
+func ClearDefaultSessionManager(manager sessmgr.Manager) {
+	defaultSessionMgrMu.Lock()
+	if defaultSessionManager == manager {
+		defaultSessionManager = nil
+	}
+	defaultSessionMgrMu.Unlock()
+}
+
+func getDefaultSessionManager() sessmgr.Manager {
+	defaultSessionMgrMu.RLock()
+	sm := defaultSessionManager
+	defaultSessionMgrMu.RUnlock()
+	return sm
+}
 
 // GetInfoSyncerByKeyspace returns the InfoSyncer registered for the given keyspace,
 // falling back to globalInfoSyncer if not found.
@@ -238,6 +266,9 @@ func initInfoSyncer(
 		minStartTSPath: fmt.Sprintf("%s/%s", ServerMinStartTSPath, uuid),
 		infoCache:      infoCache,
 		tikvCodec:      codec,
+	}
+	if sm := getDefaultSessionManager(); sm != nil {
+		is.SetSessionManager(sm)
 	}
 	is.svrInfoSyncer = serverinfo.NewSyncer(uuid, serverIDGetter, etcdCli, is, serverInfoOptions...)
 	err := is.init(ctx, skipRegisterToDashBoard)
@@ -1293,14 +1324,19 @@ func ConfigureTiFlashPDForPartitions(accel bool, definitions *[]model.PartitionD
 	return nil
 }
 
+func resolveSessionManager() sessmgr.Manager {
+	if is, err := getGlobalInfoSyncer(); err == nil {
+		if sm := is.GetSessionManager(); sm != nil {
+			return sm
+		}
+	}
+	return getDefaultSessionManager()
+}
+
 // StoreInternalSession is the entry function for store an internal session to Manager.
 // return whether the session is stored successfully.
 func StoreInternalSession(se any) bool {
-	is, err := getGlobalInfoSyncer()
-	if err != nil {
-		return false
-	}
-	sm := is.GetSessionManager()
+	sm := resolveSessionManager()
 	if sm == nil {
 		return false
 	}
@@ -1310,11 +1346,7 @@ func StoreInternalSession(se any) bool {
 
 // DeleteInternalSession is the entry function for delete an internal session from Manager.
 func DeleteInternalSession(se any) {
-	is, err := getGlobalInfoSyncer()
-	if err != nil {
-		return
-	}
-	sm := is.GetSessionManager()
+	sm := resolveSessionManager()
 	if sm == nil {
 		return
 	}
@@ -1324,11 +1356,7 @@ func DeleteInternalSession(se any) {
 // ContainsInternalSession is the entry function for check whether an internal session is in Manager.
 // It is only used for test.
 func ContainsInternalSession(se any) bool {
-	is, err := getGlobalInfoSyncer()
-	if err != nil {
-		return false
-	}
-	sm := is.GetSessionManager()
+	sm := resolveSessionManager()
 	if sm == nil {
 		return false
 	}

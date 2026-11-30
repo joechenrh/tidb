@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/diagnosticspb"
 	"github.com/pingcap/kvproto/pkg/mpp"
@@ -46,8 +47,16 @@ import (
 	"google.golang.org/grpc/peer"
 )
 
+type rpcDomainResolver func(req *coprocessor.Request) (*domain.Domain, func())
+
 // NewRPCServer creates a new rpc server.
 func NewRPCServer(config *config.Config, dom *domain.Domain, sm sessmgr.Manager) *grpc.Server {
+	return NewRPCServerWithDomainResolver(config, dom, sm, nil)
+}
+
+// NewRPCServerWithDomainResolver creates a new rpc server that resolves a
+// per-request Domain via resolver when dom is nil (multi-keyspace pool mode).
+func NewRPCServerWithDomainResolver(config *config.Config, dom *domain.Domain, sm sessmgr.Manager, resolver rpcDomainResolver) *grpc.Server {
 	defer func() {
 		if v := recover(); v != nil {
 			logutil.BgLogger().Error("panic in TiDB RPC server", zap.Any("r", v),
@@ -74,6 +83,7 @@ func NewRPCServer(config *config.Config, dom *domain.Domain, sm sessmgr.Manager)
 		DiagnosticsServer: sysutil.NewDiagnosticsServer(config.Log.File.Filename),
 		dom:               dom,
 		sm:                sm,
+		domResolver:       resolver,
 	}
 	diagnosticspb.RegisterDiagnosticsServer(s, rpcSrv)
 	tikvpb.RegisterTikvServer(s, rpcSrv)
@@ -88,8 +98,9 @@ func NewRPCServer(config *config.Config, dom *domain.Domain, sm sessmgr.Manager)
 type rpcServer struct {
 	*sysutil.DiagnosticsServer
 	tikvpb.UnimplementedTikvServer
-	dom *domain.Domain
-	sm  sessmgr.Manager
+	dom         *domain.Domain
+	sm          sessmgr.Manager
+	domResolver rpcDomainResolver
 }
 
 // Coprocessor implements the TiKVServer interface.
@@ -121,12 +132,17 @@ func (s *rpcServer) CoprocessorStream(in *coprocessor.Request, stream tikvpb.Tik
 		}
 	}()
 
-	se, err := s.createSession()
+	se, release, err := s.createSession(in)
 	if err != nil {
 		resp.OtherError = err.Error()
 		return stream.Send(resp)
 	}
-	defer se.Close()
+	defer func() {
+		se.Close()
+		if release != nil {
+			release()
+		}
+	}()
 
 	h := executor.NewCoprocessorDAGHandler(se)
 	return h.HandleStreamRequest(context.Background(), in, stream)
@@ -195,7 +211,7 @@ func (s *rpcServer) BatchCommands(ss tikvpb.Tikv_BatchCommandsServer) error {
 // handleCopRequest handles the cop dag request.
 func (s *rpcServer) handleCopRequest(ctx context.Context, req *coprocessor.Request) *coprocessor.Response {
 	resp := &coprocessor.Response{}
-	se, err := s.createSession()
+	se, release, err := s.createSession(req)
 	if err != nil {
 		resp.OtherError = err.Error()
 		return resp
@@ -206,6 +222,9 @@ func (s *rpcServer) handleCopRequest(ctx context.Context, req *coprocessor.Reque
 			sc.MemTracker.Detach()
 		}
 		se.Close()
+		if release != nil {
+			release()
+		}
 	}()
 
 	if p, ok := peer.FromContext(ctx); ok {
@@ -216,14 +235,32 @@ func (s *rpcServer) handleCopRequest(ctx context.Context, req *coprocessor.Reque
 	return h.HandleRequest(ctx, req)
 }
 
-func (s *rpcServer) createSession() (sessionapi.Session, error) {
-	se, err := session.CreateSessionWithDomain(s.dom.Store(), s.dom)
+func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session, func(), error) {
+	dom := s.dom
+	var release func()
+	if dom == nil && s.domResolver != nil {
+		dom, release = s.domResolver(req)
+	}
+	if dom == nil {
+		if release != nil {
+			release()
+		}
+		return nil, nil, errors.New("domain is not initialized")
+	}
+	se, err := session.CreateSessionWithDomain(dom.Store(), dom)
 	if err != nil {
-		return nil, err
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
 	}
 	extensions, err := extension.GetExtensions()
 	if err != nil {
-		return nil, err
+		se.Close()
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
 	}
 	do := domain.GetDomain(se)
 	is := do.InfoSchema()
@@ -242,11 +279,15 @@ func (s *rpcServer) createSession() (sessionapi.Session, error) {
 		vars.MemTracker.SetActionOnExceed(action)
 	}
 	if err = vars.SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
-		return nil, err
+		se.Close()
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
 	}
 	se.SetExtensions(extensions.NewSessionExtensions())
 	se.SetSessionManager(s.sm)
-	return se, nil
+	return se, release, nil
 }
 
 // ReportMPPTaskStatus implements tikv server interface

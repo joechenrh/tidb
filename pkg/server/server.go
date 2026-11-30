@@ -56,6 +56,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extension"
@@ -339,6 +340,9 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
+	if _, ok := driver.(*MultiKeyspaceDriver); ok {
+		infosync.SetDefaultSessionManager(s)
+	}
 	setSystemTimeZoneVariable()
 
 	tlsConfig, autoReload, err := util.LoadTLSCertificates(
@@ -764,6 +768,7 @@ func (s *Server) GetNeedRequestMgrFree() bool {
 
 // Close closes the server.
 func (s *Server) Close() {
+	infosync.ClearDefaultSessionManager(s)
 	s.startShutdown()
 	s.rwlock.Lock() // // prevent new connections
 	defer s.rwlock.Unlock()

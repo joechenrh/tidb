@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
@@ -302,8 +304,11 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	}
 	require.False(t, dom.ThinDDLStarted(), "SELECT must not trigger lazy DDL activation")
 	require.Equal(t, 4, se.GetSessionVars().BatchSize.InitChunkSize)
-	require.Equal(t, 256, se.GetSessionVars().BatchSize.MaxChunkSize)
-	require.False(t, se.GetSessionVars().EnablePreparedPlanCache)
+	require.Equal(t, 1024, se.GetSessionVars().BatchSize.MaxChunkSize)
+	require.Equal(t, 4, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
+	require.Equal(t, 2, se.GetSessionVars().Concurrency.ExecutorConcurrency)
+	require.Equal(t, int64(64<<20), se.GetSessionVars().MemQuota.MemQuotaQuery)
+	require.True(t, se.GetSessionVars().EnablePreparedPlanCache)
 	require.False(t, se.GetSessionVars().EnableNonPreparedPlanCache)
 
 	// First DDL statement must transparently activate DDL and succeed.
@@ -321,4 +326,105 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.Equal(t, 1, chk.NumRows())
 	require.Equal(t, "ok", chk.GetRow(0).GetString(0))
 	require.NoError(t, rss[0].Close())
+}
+
+func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
+	restore := config.RestoreFunc()
+	defer restore()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.Enabled = true
+		conf.MultiKeyspace.LazyDDL = true
+		conf.MultiKeyspace.LazyStats = true
+		conf.MultiKeyspace.PerQueryMemQuotaMB = 64
+		conf.MultiKeyspace.PerKeyspaceMemQuotaMB = 1
+		conf.MultiKeyspace.PerKeyspaceMaxConcurrency = 2
+		conf.MultiKeyspace.SharedPlanCacheMB = 16
+	})
+
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	require.NoError(t, err)
+
+	// 1. Per-keyspace concurrency admission control blocks above limit and respects ctx timeout.
+	rel1, err := dom.AcquireThinQuerySlot(context.Background())
+	require.NoError(t, err)
+	rel2, err := dom.AcquireThinQuerySlot(context.Background())
+	require.NoError(t, err)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = dom.AcquireThinQuerySlot(shortCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	rel1()
+	rel3, err := dom.AcquireThinQuerySlot(context.Background())
+	require.NoError(t, err)
+	rel2()
+	rel3()
+
+	// 2. Per-keyspace aggregate MemTracker enforces quota cleanly via ErrMemoryExceedForInstance panic.
+	ksTracker := dom.KeyspaceMemTracker()
+	require.NotNil(t, ksTracker)
+	require.Equal(t, int64(1<<20), ksTracker.GetBytesLimit())
+	require.Panics(t, func() {
+		ksTracker.Consume(2 << 20)
+	})
+	ksTracker.Consume(-(2 << 20))
+
+	// 3. Create table, seed skewed rows, run ANALYZE TABLE, then evict & re-hydrate to test Lazy Stats on cold start.
+	se, err := session.CreateSession(st)
+	require.NoError(t, err)
+	_, err = se.Execute(context.Background(), "CREATE TABLE test.orders (id INT PRIMARY KEY, cust_id INT, status VARCHAR(16), amount INT, KEY idx_cust(cust_id), KEY idx_status(status))")
+	require.NoError(t, err)
+	_, err = se.Execute(context.Background(), "INSERT INTO test.orders VALUES (1,10,'vip',100),(2,10,'vip',200),(3,20,'done',300),(4,30,'done',400),(5,30,'done',500),(6,30,'done',600),(7,30,'done',700),(8,30,'done',800)")
+	require.NoError(t, err)
+	_, err = se.Execute(context.Background(), "ANALYZE TABLE test.orders")
+	require.NoError(t, err)
+	se.Close()
+	dom.Close()
+
+	// Re-hydrate cold thin domain: stats cache starts completely empty (0 TiKV reads on cold wake).
+	dom2, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	require.NoError(t, err)
+	defer dom2.Close()
+
+	tbl, err := dom2.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("orders"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	require.True(t, dom2.StatsHandle().GetPhysicalTableStats(tblInfo.ID, tblInfo).Pseudo,
+		"stats must stay unloaded at cold-wake before CBO runs")
+
+	// Running EXPLAIN on a selective indexed predicate triggers lazy on-demand single-table stats load
+	// and produces real cardinality (estRows=2.00) instead of pseudo stats (10.00).
+	se2, err := session.CreateSession(st)
+	require.NoError(t, err)
+	defer se2.Close()
+	rss, err := se2.Execute(context.Background(), "EXPLAIN SELECT id, amount FROM test.orders WHERE status = 'vip'")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), se2.GetSessionVars().StatsLoadSyncWait.Load(), "thin sessions must not block on absent sync-load workers")
+	var explainEstRows string
+	for _, rs := range rss {
+		chk := rs.NewChunk(nil)
+		for {
+			require.NoError(t, rs.Next(context.Background(), chk))
+			if chk.NumRows() == 0 {
+				break
+			}
+			for i := range chk.NumRows() {
+				row := chk.GetRow(i)
+				if strings.Contains(row.GetString(3), "idx_status") {
+					explainEstRows = row.GetString(1)
+				}
+			}
+		}
+		require.NoError(t, rs.Close())
+	}
+
+	loadedStats := dom2.StatsHandle().GetPhysicalTableStats(tblInfo.ID, tblInfo)
+	require.False(t, loadedStats.Pseudo, "lazy stats loader must populate real stats on first CBO compile")
+	require.Equal(t, int64(8), loadedStats.RealtimeCount)
+	require.Equal(t, "2.00", explainEstRows, "cold-wake EXPLAIN must use real TopN/histogram selectivity instead of pseudo 10.00")
 }

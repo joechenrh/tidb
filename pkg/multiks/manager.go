@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
@@ -505,6 +506,49 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 	return snap
 }
 
+// AcquireHydratedForRPC pins an already-hydrated keyspace runtime matching
+// keyspaceName or keyspaceID (falling back to any currently hydrated runtime
+// when unspecified) so TiDB's internal gRPC Coprocessor service (e.g. cluster
+// system-table queries during ANALYZE TABLE) can serve requests safely without
+// racing against idle eviction. Callers must call Release() on the returned
+// Handle when done.
+func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) (*Handle, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false
+	}
+
+	var chosen *runtimeEntry
+	if keyspaceName != "" {
+		if e, ok := m.entries[keyspaceName]; ok && !e.evicting && e.dom != nil {
+			chosen = e
+		}
+	}
+	if chosen == nil {
+		for _, e := range m.entries {
+			if e.evicting || e.dom == nil {
+				continue
+			}
+			if keyspaceID != 0 && e.store != nil {
+				if codec := e.store.GetCodec(); codec != nil && uint32(codec.GetKeyspaceID()) == keyspaceID {
+					chosen = e
+					break
+				}
+			}
+			if chosen == nil {
+				chosen = e
+			}
+		}
+	}
+	if chosen == nil {
+		return nil, false
+	}
+	chosen.activeConns++
+	chosen.lastActiveAt = time.Now()
+	return &Handle{mgr: m, entry: chosen}, true
+}
+
 // Close stops background sweeping, closes all hydrated keyspace runtimes, and
 // releases shared cluster transports when using the production hydrator.
 func (m *Manager) Close() {
@@ -529,6 +573,7 @@ func (m *Manager) Close() {
 		m.closeRuntimeFn(e.store, e.dom)
 	}
 	if !m.customHydrator {
+		copr.CloseSharedCoprCache()
 		kvstore.CloseSharedEtcdClients()
 		driver.CloseSharedTransports()
 	}

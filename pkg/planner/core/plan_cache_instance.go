@@ -17,6 +17,7 @@ package core
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,21 @@ import (
 func init() {
 	domain.NewInstancePlanCache = func(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache {
 		return NewInstancePlanCache(softMemLimit, hardMemLimit)
+	}
+	domain.NewScopedInstancePlanCache = func(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func()) {
+		shared := acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit)
+		scoped := &scopedInstancePlanCache{
+			prefix: prefix,
+			shared: shared,
+		}
+		var once sync.Once
+		cleanup := func() {
+			once.Do(func() {
+				shared.EvictByPrefix(prefix)
+				releaseSharedMultiKSPlanCache()
+			})
+		}
+		return scoped, cleanup
 	}
 }
 
@@ -266,4 +282,147 @@ func (pc *instancePlanCache) GetLimits() (softLimit, hardLimit int64) {
 func (pc *instancePlanCache) SetLimits(softLimit, hardLimit int64) {
 	pc.softMemLimit.Store(softLimit)
 	pc.hardMemLimit.Store(hardLimit)
+}
+
+// AllWithPrefix returns cached values whose keys start with prefix.
+func (pc *instancePlanCache) AllWithPrefix(prefix string) (values []any) {
+	keys, headNodes := pc.headNodes()
+	for i, headNode := range headNodes {
+		if !strings.HasPrefix(keys[i], prefix) {
+			continue
+		}
+		for node := headNode.next.Load(); node != nil; node = node.next.Load() {
+			values = append(values, node.value)
+		}
+	}
+	return values
+}
+
+// EvictByPrefix removes all cached entries whose keys start with prefix.
+func (pc *instancePlanCache) EvictByPrefix(prefix string) (numEvicted int) {
+	pc.evictMutex.Lock()
+	defer pc.evictMutex.Unlock()
+	pc.inEvict.Store(true)
+	defer pc.inEvict.Store(false)
+
+	keys, headNodes := pc.headNodes()
+	for i, headNode := range headNodes {
+		if !strings.HasPrefix(keys[i], prefix) {
+			continue
+		}
+		for prev, this := headNode, headNode.next.Load(); this != nil; {
+			if prev.next.CompareAndSwap(this, this.next.Load()) {
+				pc.totCost.Sub(this.value.MemoryUsage())
+				pc.totPlan.Sub(1)
+				numEvicted++
+				this = this.next.Load()
+			} else {
+				prev, this = this, this.next.Load()
+			}
+		}
+		if headNode.next.Load() == nil {
+			pc.heads.Delete(keys[i])
+		}
+	}
+	return numEvicted
+}
+
+var (
+	sharedMultiKSPlanCacheMu   sync.Mutex
+	sharedMultiKSPlanCache     *instancePlanCache
+	sharedMultiKSPlanCacheRefs int
+	sharedMultiKSPlanCacheStop chan struct{}
+	sharedMultiKSPlanCacheDone chan struct{}
+)
+
+func acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit int64) *instancePlanCache {
+	sharedMultiKSPlanCacheMu.Lock()
+	defer sharedMultiKSPlanCacheMu.Unlock()
+	if sharedMultiKSPlanCache == nil {
+		sharedMultiKSPlanCache = NewInstancePlanCache(softMemLimit, hardMemLimit).(*instancePlanCache)
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		sharedMultiKSPlanCacheStop = stopCh
+		sharedMultiKSPlanCacheDone = doneCh
+		go func(pc *instancePlanCache, stop, done chan struct{}) {
+			defer close(done)
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					if pc.MemUsage() > pc.softMemLimit.Load() {
+						pc.Evict(false)
+					}
+				}
+			}
+		}(sharedMultiKSPlanCache, stopCh, doneCh)
+	}
+	sharedMultiKSPlanCacheRefs++
+	return sharedMultiKSPlanCache
+}
+
+func releaseSharedMultiKSPlanCache() {
+	sharedMultiKSPlanCacheMu.Lock()
+	if sharedMultiKSPlanCacheRefs > 0 {
+		sharedMultiKSPlanCacheRefs--
+	}
+	var stopCh, doneCh chan struct{}
+	if sharedMultiKSPlanCacheRefs == 0 && sharedMultiKSPlanCache != nil {
+		stopCh = sharedMultiKSPlanCacheStop
+		doneCh = sharedMultiKSPlanCacheDone
+		sharedMultiKSPlanCache = nil
+		sharedMultiKSPlanCacheStop = nil
+		sharedMultiKSPlanCacheDone = nil
+	}
+	sharedMultiKSPlanCacheMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+		<-doneCh
+	}
+}
+
+// scopedInstancePlanCache isolates one keyspace's plans inside a single
+// process-wide shared instancePlanCache via key prefixing.
+type scopedInstancePlanCache struct {
+	prefix string
+	shared *instancePlanCache
+}
+
+func (s *scopedInstancePlanCache) Get(key string, paramTypes any) (any, bool) {
+	return s.shared.Get(s.prefix+key, paramTypes)
+}
+
+func (s *scopedInstancePlanCache) Put(key string, value, paramTypes any) bool {
+	return s.shared.Put(s.prefix+key, value, paramTypes)
+}
+
+func (s *scopedInstancePlanCache) All() []any {
+	return s.shared.AllWithPrefix(s.prefix)
+}
+
+func (s *scopedInstancePlanCache) Evict(evictAll bool) (string, int) {
+	if evictAll {
+		n := s.shared.EvictByPrefix(s.prefix)
+		return fmt.Sprintf("evicted keyspace prefix %q", s.prefix), n
+	}
+	return s.shared.Evict(false)
+}
+
+func (s *scopedInstancePlanCache) Size() int64 {
+	return int64(len(s.All()))
+}
+
+func (s *scopedInstancePlanCache) MemUsage() int64 {
+	return s.shared.MemUsage()
+}
+
+func (s *scopedInstancePlanCache) GetLimits() (int64, int64) {
+	return s.shared.GetLimits()
+}
+
+func (s *scopedInstancePlanCache) SetLimits(softLimit, hardLimit int64) {
+	s.shared.SetLimits(softLimit, hardLimit)
 }

@@ -1130,6 +1130,24 @@ type MultiKeyspace struct {
 	// LazyDDL defers starting per-keyspace DDL workers, owner election, and MDL
 	// loops until the keyspace executes its first DDL statement.
 	LazyDDL bool `toml:"lazy-ddl" json:"lazy-ddl"`
+	// PerQueryMemQuotaMB caps default per-query memory (in MiB) for sessions in
+	// multi-keyspace pool mode when the tenant has not overridden tidb_mem_quota_query.
+	PerQueryMemQuotaMB int64 `toml:"per-query-mem-quota-mb" json:"per-query-mem-quota-mb"`
+	// PerKeyspaceMemQuotaMB caps aggregate concurrent query memory (in MiB) per
+	// co-hosted keyspace to contain OOM blast radius across tenants (0 disables).
+	PerKeyspaceMemQuotaMB int64 `toml:"per-keyspace-mem-quota-mb" json:"per-keyspace-mem-quota-mb"`
+	// PerKeyspaceMaxConcurrency limits concurrent active user queries per
+	// keyspace to prevent noisy-neighbor CPU starvation (0 disables).
+	PerKeyspaceMaxConcurrency int `toml:"per-keyspace-max-concurrency" json:"per-keyspace-max-concurrency"`
+	// SharedCoprCacheMB sizes the single process-wide keyspace-isolated
+	// coprocessor cache shared across all keyspaces (0 disables).
+	SharedCoprCacheMB float64 `toml:"shared-copr-cache-mb" json:"shared-copr-cache-mb"`
+	// SharedPlanCacheMB sizes the single process-wide keyspace-isolated
+	// instance plan cache shared across all keyspaces (0 disables).
+	SharedPlanCacheMB int64 `toml:"shared-plan-cache-mb" json:"shared-plan-cache-mb"`
+	// LazyStats enables on-demand per-table statistics loading when CBO compiles
+	// non-PointGet queries on an uncached user table in multi-keyspace mode.
+	LazyStats bool `toml:"lazy-stats" json:"lazy-stats"`
 }
 
 // StarterParams contains Starter-only extension parameters.
@@ -1361,12 +1379,18 @@ var defaultConf = Config{
 		ColumnarCollectTimeout: 5 * time.Second,
 	},
 	MultiKeyspace: MultiKeyspace{
-		Enabled:            false,
-		IdleTimeout:        "5m",
-		MaxActiveKeyspaces: 1000,
-		SharedTransport:    true,
-		RunDDL:             true,
-		LazyDDL:            true,
+		Enabled:                   false,
+		IdleTimeout:               "5m",
+		MaxActiveKeyspaces:        1000,
+		SharedTransport:           true,
+		RunDDL:                    true,
+		LazyDDL:                   true,
+		PerQueryMemQuotaMB:        64,
+		PerKeyspaceMemQuotaMB:     256,
+		PerKeyspaceMaxConcurrency: 8,
+		SharedCoprCacheMB:         64,
+		SharedPlanCacheMB:         64,
+		LazyStats:                 true,
 	},
 }
 

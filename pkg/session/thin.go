@@ -22,7 +22,9 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
 )
 
@@ -129,4 +131,27 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	}
 	dom.InitInstancePlanCacheThin()
 	return dom, nil
+}
+
+// shouldGuardThinQuery reports whether stmtNode should consume a per-keyspace
+// concurrency slot. Transaction lifecycle and lightweight session-control
+// statements bypass the limiter so active transactions can always commit or
+// roll back without deadlocking on saturated query slots.
+func shouldGuardThinQuery(stmtNode ast.StmtNode) bool {
+	switch stmtNode.(type) {
+	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt:
+		return false
+	default:
+		return true
+	}
+}
+
+type thinGuardedRecordSet struct {
+	sqlexec.RecordSet
+	release func()
+}
+
+func (r *thinGuardedRecordSet) Close() error {
+	defer r.release()
+	return r.RecordSet.Close()
 }

@@ -15,6 +15,7 @@
 package stats
 
 import (
+	"context"
 	"strconv"
 
 	"github.com/pingcap/tidb/pkg/domain"
@@ -70,10 +71,15 @@ func GetStatsTable(ctx base.PlanContext, tblInfo *model.TableInfo, pid int64) *s
 		return statistics.PseudoTable(tblInfo, false, true)
 	}
 
+	targetID := pid
 	if pid == tblInfo.ID || ctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
-		statsTbl = statsHandle.GetPhysicalTableStats(tblInfo.ID, tblInfo)
-	} else {
-		statsTbl = statsHandle.GetPhysicalTableStats(pid, tblInfo)
+		targetID = tblInfo.ID
+	}
+	statsTbl = statsHandle.GetPhysicalTableStats(targetID, tblInfo)
+	if dom != nil && dom.IsThinMode() && !ctx.GetSessionVars().InRestrictedSQL && targetID > 0 && !tblInfo.IsView() && !tblInfo.IsSequence() &&
+		(statsTbl == nil || statsTbl.Pseudo || !statsTbl.IsInitialized()) {
+		dom.EnsureThinTableStatsLoaded(context.Background(), targetID)
+		statsTbl = statsHandle.GetPhysicalTableStats(targetID, tblInfo)
 	}
 	intest.Assert(statsTbl.ColAndIdxExistenceMap != nil, "The existence checking map must not be nil.")
 

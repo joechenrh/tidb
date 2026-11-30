@@ -161,6 +161,21 @@ func coprCacheBuildKey(copReq *coprocessor.Request) ([]byte, error) {
 	return key, nil
 }
 
+// coprCacheBuildKeyWithKeyspace namespaces a coprocessor cache key with a
+// 5-byte keyspace tag so multiple TiKV API-v2 keyspaces can safely share one
+// process-wide coprCache without cross-tenant collisions.
+func coprCacheBuildKeyWithKeyspace(keyspaceID uint32, copReq *coprocessor.Request) ([]byte, error) {
+	baseKey, err := coprCacheBuildKey(copReq)
+	if err != nil {
+		return nil, err
+	}
+	key := make([]byte, 5+len(baseKey))
+	key[0] = 0xFF
+	binary.LittleEndian.PutUint32(key[1:5], keyspaceID)
+	copy(key[5:], baseKey)
+	return key, nil
+}
+
 // Get gets a cache item according to cache key.
 func (c *coprCache) Get(key []byte) *coprCacheValue {
 	if c == nil {

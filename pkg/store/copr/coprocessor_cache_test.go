@@ -257,3 +257,22 @@ func TestIssue24118(t *testing.T) {
 	_, err := newCoprCache(&config.CoprocessorCache{AdmissionMinProcessMs: 5, AdmissionMaxResultMB: 1, CapacityMB: -1})
 	require.EqualError(t, err, "Capacity must be > 0 to enable the cache")
 }
+
+func TestCoprCacheBuildKeyWithKeyspaceIsolation(t *testing.T) {
+	req := coprocessor.Request{
+		Tp:   0xab,
+		Data: []byte{0x18, 0x00, 0x20, 0x00},
+		Ranges: []*coprocessor.KeyRange{
+			{Start: kv.Key{0x01}, End: kv.Key{0x02}},
+		},
+	}
+	k1, err := coprCacheBuildKeyWithKeyspace(1, &req)
+	require.NoError(t, err)
+	k2, err := coprCacheBuildKeyWithKeyspace(2, &req)
+	require.NoError(t, err)
+	require.NotEqual(t, k1, k2, "identical cop requests on different keyspaces must not share cache keys")
+
+	k1Again, err := coprCacheBuildKeyWithKeyspace(1, &req)
+	require.NoError(t, err)
+	require.Equal(t, k1, k1Again)
+}
