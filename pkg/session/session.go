@@ -1471,6 +1471,15 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	if sv == nil {
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
+	if !s.sessionVars.InRestrictedSQL {
+		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
+			if sv.SetGlobal != nil || sv.GlobalConfigName != "" || sv.HasInstanceScope() {
+				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
+					"SUPER or SYSTEM_VARIABLES_ADMIN (process-global variable cannot be modified in multi-keyspace pool mode)",
+				)
+			}
+		}
+	}
 	if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeGlobal); err != nil {
 		return err
 	}
@@ -1509,6 +1518,13 @@ func (s *session) SetInstanceSysVar(ctx context.Context, name string, value stri
 	sv := variable.GetSysVar(name)
 	if sv == nil {
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
+	}
+	if !s.sessionVars.InRestrictedSQL {
+		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
+				"INSTANCE_ADMIN (SET INSTANCE is disabled in multi-keyspace pool mode)",
+			)
+		}
 	}
 	if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeInstance); err != nil {
 		return err
@@ -2517,12 +2533,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		publishStatementRUOutcomeOnNormalReturn bool
 		releaseQuerySlot                        func()
 	)
-	if !s.sessionVars.InRestrictedSQL && shouldGuardThinQuery(stmtNode) {
-		if dom := domain.GetDomain(s); dom != nil {
-			var acquireErr error
-			releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlot(ctx)
-			if acquireErr != nil {
-				return nil, acquireErr
+	if !s.sessionVars.InRestrictedSQL {
+		if guard, heavy := classifyThinQuery(stmtNode); guard {
+			if dom := domain.GetDomain(s); dom != nil {
+				var acquireErr error
+				releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlotForClass(ctx, heavy)
+				if acquireErr != nil {
+					return nil, acquireErr
+				}
 			}
 		}
 	}

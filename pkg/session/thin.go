@@ -115,12 +115,7 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	}
 
 	cfg := config.GetGlobalConfig()
-	if !cfg.Security.SkipGrantTable {
-		if err = dom.LoadPrivilegeThin(); err != nil {
-			return nil, err
-		}
-	}
-	if err = dom.LoadSysVarCacheThin(); err != nil {
+	if err = dom.LoadPrivilegeAndSysVarThin(!cfg.Security.SkipGrantTable); err != nil {
 		return nil, err
 	}
 	if err = dom.LoadBindingHandle(); err != nil {
@@ -133,17 +128,82 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	return dom, nil
 }
 
-// shouldGuardThinQuery reports whether stmtNode should consume a per-keyspace
-// concurrency slot. Transaction lifecycle and lightweight session-control
-// statements bypass the limiter so active transactions can always commit or
-// roll back without deadlocking on saturated query slots.
-func shouldGuardThinQuery(stmtNode ast.StmtNode) bool {
-	switch stmtNode.(type) {
-	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt:
-		return false
+// classifyThinQuery classifies a user SQL statement for per-keyspace
+// concurrency admission:
+//   - guard=false: transaction/session lifecycle statements bypass limiting so
+//     active transactions can always commit or roll back without deadlocking.
+//   - guard=true, heavy=false: fast single-table OLTP lookups, SHOW, EXPLAIN,
+//     and simple DML use reserved fast slots so heavy analytical queries within
+//     the same tenant cannot starve its own online point queries.
+//   - guard=true, heavy=true: joins, aggregations, sorting, unions, subqueries,
+//     and batch operations compete for the bounded heavy-query semaphore.
+func classifyThinQuery(stmtNode ast.StmtNode) (guard bool, heavy bool) {
+	switch st := stmtNode.(type) {
+	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt, *ast.PrepareStmt:
+		return false, false
+	case *ast.ShowStmt, *ast.ExplainStmt:
+		return true, false
+	case *ast.SelectStmt:
+		if st.From == nil || st.From.TableRefs == nil {
+			return true, false
+		}
+		if st.From.TableRefs.Right != nil || st.GroupBy != nil || st.Having != nil || st.OrderBy != nil || st.Distinct || len(st.WindowSpecs) > 0 {
+			return true, true
+		}
+		// Subquery in FROM (derived table) or non-simple table source -> heavy.
+		if ts, ok := st.From.TableRefs.Left.(*ast.TableSource); ok {
+			if _, isTable := ts.Source.(*ast.TableName); !isTable {
+				return true, true
+			}
+		}
+		// Any subquery in WHERE -> heavy.
+		if st.Where != nil && containsSubquery(st.Where) {
+			return true, true
+		}
+		return true, false
+	case *ast.InsertStmt:
+		return true, st.Select != nil
+	case *ast.UpdateStmt:
+		if st.MultipleTable || st.Order != nil {
+			return true, true
+		}
+		if st.Where != nil && containsSubquery(st.Where) {
+			return true, true
+		}
+		return true, false
+	case *ast.DeleteStmt:
+		if st.IsMultiTable || st.Order != nil {
+			return true, true
+		}
+		if st.Where != nil && containsSubquery(st.Where) {
+			return true, true
+		}
+		return true, false
 	default:
-		return true
+		return true, true
 	}
+}
+
+type subqueryFinder struct {
+	found bool
+}
+
+func (f *subqueryFinder) Enter(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.SubqueryExpr); ok {
+		f.found = true
+		return n, true
+	}
+	return n, f.found
+}
+
+func (f *subqueryFinder) Leave(n ast.Node) (ast.Node, bool) {
+	return n, !f.found
+}
+
+func containsSubquery(expr ast.ExprNode) bool {
+	var f subqueryFinder
+	expr.Accept(&f)
+	return f.found
 }
 
 type thinGuardedRecordSet struct {

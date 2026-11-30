@@ -935,7 +935,11 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 			return err
 		}
 	}
-	cc.ctx.SetSessionManager(cc.server)
+	if cc.keyspaceName != "" {
+		cc.ctx.SetSessionManager(cc.server.newKeyspaceSessionManager(cc.keyspaceName, cc.ctx.Session))
+	} else {
+		cc.ctx.SetSessionManager(cc.server)
+	}
 	return nil
 }
 
@@ -2915,7 +2919,11 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 			return err
 		}
 	}
-	cc.ctx.SetSessionManager(cc.server)
+	if cc.keyspaceName != "" {
+		cc.ctx.SetSessionManager(cc.server.newKeyspaceSessionManager(cc.keyspaceName, cc.ctx.Session))
+	} else {
+		cc.ctx.SetSessionManager(cc.server)
+	}
 
 	return cc.handleCommonConnectionReset(ctx)
 }

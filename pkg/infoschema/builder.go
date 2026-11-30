@@ -21,6 +21,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
@@ -1185,25 +1186,78 @@ func (b *Builder) getSchemaAndCopyIfNecessary(dbName string) *model.DBInfo {
 	return b.infoSchema.schemaMap[dbName].dbInfo
 }
 
-func (b *Builder) initVirtualTables(schemaVersion int64) error {
-	if b.crossKS {
-		// cross keyspace sessions are not allowed to access virtual tables.
-		return nil
+type sharedVirtualSchemaKey struct {
+	driverCount        int
+	enableStorageClass bool
+}
+
+var (
+	sharedVirtualSchemasMu sync.RWMutex
+	sharedVirtualSchemas   = make(map[sharedVirtualSchemaKey][]*schemaTables)
+)
+
+func getOrBuildSharedVirtualSchemas(enableStorageClass bool) ([]*schemaTables, error) {
+	key := sharedVirtualSchemaKey{
+		driverCount:        len(drivers),
+		enableStorageClass: enableStorageClass,
 	}
-	// Initialize virtual tables.
+	sharedVirtualSchemasMu.RLock()
+	if cached, ok := sharedVirtualSchemas[key]; ok {
+		sharedVirtualSchemasMu.RUnlock()
+		return cached, nil
+	}
+	sharedVirtualSchemasMu.RUnlock()
+
+	built := make([]*schemaTables, 0, len(drivers))
 	for _, driver := range drivers {
 		dbInfo := driver.DBInfo
-		if dbInfo.ID == autoid.InformationSchemaDBID && !config.GetGlobalConfig().EnableStorageClass {
+		if dbInfo.ID == autoid.InformationSchemaDBID && !enableStorageClass {
 			// Filter after startup configuration is loaded, without changing the shared driver.
 			dbInfo = dbInfo.Copy()
 			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
 				return tbl.Name.O == TableStorageClassTransitions
 			})
 		}
-		err := b.createSchemaTablesForDB(dbInfo, driver.TableFromMeta, schemaVersion)
-		if err != nil {
-			return errors.Trace(err)
+		schTbls := &schemaTables{
+			dbInfo: dbInfo,
+			tables: make(map[string]table.Table, len(dbInfo.Deprecated.Tables)),
 		}
+		for _, t := range dbInfo.Deprecated.Tables {
+			tbl, err := driver.TableFromMeta(autoid.Allocators{}, nil, t)
+			if err != nil {
+				return nil, errors.Wrap(err, fmt.Sprintf("Build table `%s`.`%s` schema failed", dbInfo.Name.O, t.Name.O))
+			}
+			schTbls.tables[t.Name.L] = tbl
+		}
+		built = append(built, schTbls)
+	}
+
+	sharedVirtualSchemasMu.Lock()
+	sharedVirtualSchemas[key] = built
+	sharedVirtualSchemasMu.Unlock()
+	return built, nil
+}
+
+func (b *Builder) initVirtualTables(schemaVersion int64) error {
+	if b.crossKS {
+		// cross keyspace sessions are not allowed to access virtual tables.
+		return nil
+	}
+	enableStorageClass := config.GetGlobalConfig().EnableStorageClass
+	// Reuse immutable built-in virtual schemas (INFORMATION_SCHEMA,
+	// PERFORMANCE_SCHEMA, METRICS_SCHEMA) across schema reloads and co-hosted
+	// keyspaces instead of reconstructing ~350 virtual table.Table objects each time.
+	virtualDBs, err := getOrBuildSharedVirtualSchemas(enableStorageClass)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	for _, schTbls := range virtualDBs {
+		di := schTbls.dbInfo
+		for _, t := range di.Deprecated.Tables {
+			tbl := schTbls.tables[t.Name.L]
+			b.addTable(schemaVersion, di, t, tbl)
+		}
+		b.addDB(schemaVersion, di, schTbls)
 	}
 	return nil
 }

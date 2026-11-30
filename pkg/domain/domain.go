@@ -259,12 +259,20 @@ type Domain struct {
 	thinMode             bool
 	thinDDLRunEnabled    bool
 	thinDDLMu            sync.Mutex
+	thinDDLClosing       atomic.Bool
 	thinDDLStarted       atomic.Bool
+	thinDDLSleeping      atomic.Bool
+	thinDDLActiveOps     atomic.Int64
+	thinDDLLastUsed      atomic.Int64
 	ksMemTracker         *memory.Tracker
 	ksQuerySem           chan struct{}
+	ksHeavyQuerySem      chan struct{}
+	ksActiveQueries      atomic.Int64
+	ksRejectedQueries    atomic.Int64
 	thinStatsMu          sync.Mutex
 	thinStatsAttempted   map[int64]time.Time
 	thinStatsLoading     map[int64]chan struct{}
+	thinStatsItemAttempt map[string]time.Time
 	thinPlanCacheCleanup func()
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
@@ -512,6 +520,13 @@ func (do *Domain) Close() {
 		return
 	}
 	startTime := time.Now()
+	if do.thinMode {
+		// Prevent concurrent AcquireThinDDL / SleepThinDDLIfIdle from racing
+		// against do.ddl.Stop() on OwnerManager state.
+		do.thinDDLMu.Lock()
+		do.thinDDLClosing.Store(true)
+		do.thinDDLMu.Unlock()
+	}
 	if do.ddl != nil {
 		terror.Log(do.ddl.Stop())
 	}

@@ -139,6 +139,32 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	require.Equal(t, 2, snap.ActiveKeyspaces)
 	require.Equal(t, int64(2), snap.TotalHydrations)
 
+	// Verify strict per-keyspace SHOW PROCESSLIST / INFORMATION_SCHEMA.PROCESSLIST
+	// and cross-keyspace KILL isolation over real MySQL protocol connections.
+	var alphaConnID, betaConnID uint64
+	require.NoError(t, dbAlpha.QueryRow("SELECT CONNECTION_ID()").Scan(&alphaConnID))
+	require.NoError(t, dbBeta.QueryRow("SELECT CONNECTION_ID()").Scan(&betaConnID))
+	require.NotEqual(t, alphaConnID, betaConnID)
+
+	rows, err := dbAlpha.Query("SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST")
+	require.NoError(t, err)
+	var alphaVisibleIDs []uint64
+	for rows.Next() {
+		var id uint64
+		require.NoError(t, rows.Scan(&id))
+		alphaVisibleIDs = append(alphaVisibleIDs, id)
+	}
+	require.NoError(t, rows.Close())
+	require.Contains(t, alphaVisibleIDs, alphaConnID)
+	require.NotContains(t, alphaVisibleIDs, betaConnID, "ks_alpha must not see ks_beta connections in PROCESSLIST")
+
+	// Cross-keyspace KILL must be silently blocked and leave ks_beta unaffected.
+	_, err = dbAlpha.Exec(fmt.Sprintf("KILL %d", betaConnID))
+	require.NoError(t, err)
+	var pingBeta int
+	require.NoError(t, dbBeta.QueryRow("SELECT 1").Scan(&pingBeta))
+	require.Equal(t, 1, pingBeta, "ks_beta connection must survive cross-keyspace KILL from ks_alpha")
+
 	// Closing both pools releases handles so eviction reclaims both runtimes.
 	require.NoError(t, dbAlpha.Close())
 	require.NoError(t, dbBeta.Close())

@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -48,8 +49,8 @@ const (
 	// watch demultiplexing delivers live updates.
 	thinCacheFallbackInterval = 10 * time.Minute
 
-	// Negative-cache TTL for on-demand table stats lookups so un-analyzed tables
-	// are not repeatedly queried against TiKV during CBO compilation.
+	// Negative-cache TTL for on-demand table/column stats lookups so un-analyzed
+	// tables are not repeatedly queried against TiKV during CBO compilation.
 	thinStatsRetryInterval = 5 * time.Minute
 )
 
@@ -61,7 +62,7 @@ const (
 //
 // When runDDL and lazyDDL are both true, DDL workers, DDL owner election,
 // MDLCheckLoop, and ServerInfoSyncLoop are deferred until EnsureThinDDLStarted
-// is triggered by the keyspace's first DDL statement.
+// or AcquireThinDDL is triggered by the keyspace's first DDL statement.
 func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	do.initThinGuardrails()
 
@@ -90,7 +91,12 @@ func (do *Domain) initThinGuardrails() {
 		do.ksMemTracker = tracker
 	}
 	if mk.PerKeyspaceMaxConcurrency > 0 {
-		do.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
+		// Reserve dedicated fast-query headroom above the heavy-query cap so
+		// analytical JOINs/aggregations within a tenant cannot starve that same
+		// tenant's fast primary-key point lookups or SHOW statements.
+		fastReserve := max(2, mk.PerKeyspaceMaxConcurrency)
+		do.ksHeavyQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
+		do.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency+fastReserve)
 	}
 }
 
@@ -110,43 +116,112 @@ func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
 }
 
 // AcquireThinQuerySlot acquires a concurrency admission slot for a user SQL
-// statement on this keyspace, preventing one noisy tenant from saturating the
-// shared Go scheduler. Returns (nil, nil) when concurrency limiting is disabled.
+// statement on this keyspace (defaulting to heavy class for backward
+// compatibility). Returns (nil, nil) when concurrency limiting is disabled.
 func (do *Domain) AcquireThinQuerySlot(ctx context.Context) (func(), error) {
+	return do.AcquireThinQuerySlotForClass(ctx, true)
+}
+
+// AcquireThinQuerySlotForClass acquires a per-keyspace concurrency slot with
+// intra-tenant fast/heavy separation: heavy analytical queries (joins, group-by,
+// aggregations, scans) are capped at PerKeyspaceMaxConcurrency, while fast OLTP
+// queries (single-table point lookups, SHOW, simple DML) use reserved fast
+// slots so heavy queries cannot starve the same tenant's online point queries.
+func (do *Domain) AcquireThinQuerySlotForClass(ctx context.Context, heavy bool) (func(), error) {
 	if do == nil || !do.thinMode || do.ksQuerySem == nil {
 		return nil, nil
 	}
+	if heavy && do.ksHeavyQuerySem != nil {
+		select {
+		case do.ksHeavyQuerySem <- struct{}{}:
+		case <-ctx.Done():
+			do.ksRejectedQueries.Add(1)
+			return nil, ctx.Err()
+		}
+	}
 	select {
 	case do.ksQuerySem <- struct{}{}:
+		do.ksActiveQueries.Add(1)
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				do.ksActiveQueries.Add(-1)
 				<-do.ksQuerySem
+				if heavy && do.ksHeavyQuerySem != nil {
+					<-do.ksHeavyQuerySem
+				}
 			})
 		}, nil
 	case <-ctx.Done():
+		if heavy && do.ksHeavyQuerySem != nil {
+			<-do.ksHeavyQuerySem
+		}
+		do.ksRejectedQueries.Add(1)
 		return nil, ctx.Err()
 	}
 }
 
-// EnsureThinDDLStarted lazily activates DDL workers, DDL owner campaign,
-// MDLCheckLoop, and ServerInfoSyncLoop for a thin multi-keyspace Domain on its
-// first DDL statement. On non-thin domains or once started, it is a lock-free
-// no-op.
-func (do *Domain) EnsureThinDDLStarted() error {
-	if !do.thinMode || !do.thinDDLRunEnabled || do.thinDDLStarted.Load() {
-		return nil
+// ThinMetrics returns lightweight per-keyspace observability counters for
+// /multi-keyspace/status.
+func (do *Domain) ThinMetrics() (activeQueries, rejectedQueries, memConsumed int64) {
+	if do == nil {
+		return 0, 0, 0
+	}
+	activeQueries = do.ksActiveQueries.Load()
+	rejectedQueries = do.ksRejectedQueries.Load()
+	if do.ksMemTracker != nil {
+		memConsumed = do.ksMemTracker.BytesConsumed()
+	}
+	return activeQueries, rejectedQueries, memConsumed
+}
+
+// AcquireThinDDL lazily activates (or wakes from idle sleep) the keyspace's DDL
+// runtime and pins an in-flight DDL reference so SleepThinDDLIfIdle will not
+// retire the DDL owner while a DDL statement is executing.
+func (do *Domain) AcquireThinDDL() (func(), error) {
+	if do == nil || !do.thinMode || !do.thinDDLRunEnabled {
+		return nil, nil
 	}
 
 	do.thinDDLMu.Lock()
-	defer do.thinDDLMu.Unlock()
-	if do.thinDDLStarted.Load() {
-		return nil
+	if do.thinDDLClosing.Load() {
+		do.thinDDLMu.Unlock()
+		return nil, context.Canceled
 	}
 	if err := do.ctx.Err(); err != nil {
-		return err
+		do.thinDDLMu.Unlock()
+		return nil, err
 	}
+	if !do.thinDDLStarted.Load() {
+		if err := do.startThinDDLLocked(); err != nil {
+			do.thinDDLMu.Unlock()
+			return nil, err
+		}
+	} else if do.thinDDLSleeping.Load() {
+		if om := do.ddl.OwnerManager(); om != nil {
+			if err := om.CampaignOwner(); err != nil {
+				do.thinDDLMu.Unlock()
+				return nil, err
+			}
+		}
+		do.thinDDLSleeping.Store(false)
+		logutil.BgLogger().Info("woke sleeping thin keyspace DDL runtime",
+			zap.String("keyspace", do.store.GetKeyspace()))
+	}
+	do.thinDDLActiveOps.Add(1)
+	do.thinDDLLastUsed.Store(time.Now().UnixNano())
+	do.thinDDLMu.Unlock()
 
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			do.thinDDLLastUsed.Store(time.Now().UnixNano())
+			do.thinDDLActiveOps.Add(-1)
+		})
+	}, nil
+}
+
+func (do *Domain) startThinDDLLocked() error {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
@@ -166,15 +241,80 @@ func (do *Domain) EnsureThinDDLStarted() error {
 	}, "infoSyncerKeeper")
 
 	do.thinDDLStarted.Store(true)
+	do.thinDDLSleeping.Store(false)
+	do.thinDDLLastUsed.Store(time.Now().UnixNano())
 	logutil.BgLogger().Info("lazily activated thin keyspace DDL runtime",
 		zap.String("keyspace", do.store.GetKeyspace()))
 	return nil
+}
+
+// EnsureThinDDLStarted lazily activates DDL workers, DDL owner campaign,
+// MDLCheckLoop, and ServerInfoSyncLoop for a thin multi-keyspace Domain on its
+// first DDL statement (or wakes it if sleeping).
+func (do *Domain) EnsureThinDDLStarted() error {
+	release, err := do.AcquireThinDDL()
+	if err != nil {
+		return err
+	}
+	if release != nil {
+		release()
+	}
+	return nil
+}
+
+// SleepThinDDLIfIdle retires the DDL owner and shuts down the heavy DDL worker
+// pool (~60+ goroutines and etcd owner lease) when a keyspace has executed no
+// DDL for at least idleTimeout. Subsequent DDL statements seamlessly re-campaign
+// and restart the worker pool via AcquireThinDDL.
+func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
+	if do == nil || !do.thinMode || !do.thinDDLRunEnabled || idleTimeout <= 0 {
+		return false
+	}
+	if !do.thinDDLStarted.Load() || do.thinDDLSleeping.Load() || do.thinDDLActiveOps.Load() > 0 {
+		return false
+	}
+	lastUsed := do.thinDDLLastUsed.Load()
+	if lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
+		return false
+	}
+
+	do.thinDDLMu.Lock()
+	defer do.thinDDLMu.Unlock()
+	if do.thinDDLClosing.Load() || do.ctx.Err() != nil || !do.thinDDLStarted.Load() || do.thinDDLSleeping.Load() || do.thinDDLActiveOps.Load() > 0 {
+		return false
+	}
+	if lastUsed = do.thinDDLLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
+		return false
+	}
+	if om := do.ddl.OwnerManager(); om != nil {
+		om.CampaignCancel()
+	}
+	do.thinDDLSleeping.Store(true)
+	logutil.BgLogger().Info("put idle thin keyspace DDL runtime to sleep",
+		zap.String("keyspace", do.store.GetKeyspace()),
+		zap.Duration("idleTimeout", idleTimeout))
+	return true
 }
 
 // ThinDDLStarted reports whether DDL workers have been started on this thin
 // Domain.
 func (do *Domain) ThinDDLStarted() bool {
 	return do.thinDDLStarted.Load()
+}
+
+// ThinDDLState returns a human-readable lifecycle state for this keyspace's DDL
+// runtime: "disabled", "dormant", "sleeping", or "active".
+func (do *Domain) ThinDDLState() string {
+	if do == nil || !do.thinDDLRunEnabled {
+		return "disabled"
+	}
+	if !do.thinDDLStarted.Load() {
+		return "dormant"
+	}
+	if do.thinDDLSleeping.Load() {
+		return "sleeping"
+	}
+	return "active"
 }
 
 // InitInstancePlanCacheThin attaches either a keyspace-prefixed view over the
@@ -256,6 +396,179 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 			zap.Int64("tableID", physicalID),
 			zap.Error(err))
 	}
+}
+
+type inlineStatsItemLoader interface {
+	LoadItemsInline(items []model.StatsLoadItem) error
+}
+
+// EnsureThinStatsItemsLoaded synchronously loads missing non-indexed column (or
+// index) histograms on demand without running background SubLoadWorker
+// goroutines. Failed or un-analyzed items are negatively cached for
+// thinStatsRetryInterval so repeated queries incur zero extra TiKV round-trips.
+func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.StatsLoadItem) {
+	if do == nil || !do.thinMode || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	sh := do.StatsHandle()
+	if sh == nil || sh.StatsSyncLoad == nil {
+		return
+	}
+	loader, ok := sh.StatsSyncLoad.(inlineStatsItemLoader)
+	if !ok {
+		return
+	}
+
+	now := time.Now()
+	var toLoad []model.StatsLoadItem
+	do.thinStatsMu.Lock()
+	if do.thinStatsItemAttempt == nil {
+		do.thinStatsItemAttempt = make(map[string]time.Time)
+	}
+	for _, item := range items {
+		k := item.Key()
+		if ts, attempted := do.thinStatsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
+			continue
+		}
+		toLoad = append(toLoad, item)
+	}
+	do.thinStatsMu.Unlock()
+
+	if len(toLoad) == 0 {
+		return
+	}
+	// CollectPredicateColumnsPoint runs before DataSource.initStats, so ensure
+	// each target table's base stats metadata is loaded before reading column
+	// histograms inline.
+	seenTables := make(map[int64]struct{}, len(toLoad))
+	for _, item := range toLoad {
+		if item.TableID <= 0 {
+			continue
+		}
+		if _, ok := seenTables[item.TableID]; !ok {
+			seenTables[item.TableID] = struct{}{}
+			do.EnsureThinTableStatsLoaded(ctx, item.TableID)
+		}
+	}
+	if err := loader.LoadItemsInline(toLoad); err != nil {
+		logutil.BgLogger().Warn("lazy thin column stats load failed",
+			zap.String("keyspace", do.store.GetKeyspace()),
+			zap.Int("itemCount", len(toLoad)),
+			zap.Error(err))
+	}
+	doneAt := time.Now()
+	do.thinStatsMu.Lock()
+	for _, item := range toLoad {
+		do.thinStatsItemAttempt[item.Key()] = doneAt
+	}
+	do.thinStatsMu.Unlock()
+}
+
+// LoadPrivilegeAndSysVarThin initializes privilege handling (when loadPriv is
+// true) and populates the sysvar cache using transient sessions, then runs a
+// single combined watch/fallback loop goroutine instead of two separate loops.
+func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
+	if loadPriv {
+		do.privHandle = privileges.NewHandle(do.SysSessionPool(), &thinGlobalVarAccessor{do: do})
+	}
+	if err := do.rebuildSysVarCache(nil); err != nil {
+		return err
+	}
+
+	var (
+		privWatchCh   clientv3.WatchChan
+		sysVarWatchCh clientv3.WatchChan
+		duration      = 30 * time.Second
+	)
+	if do.etcdClient != nil {
+		if loadPriv {
+			privWatchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
+		}
+		sysVarWatchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
+		duration = thinCacheFallbackInterval
+	}
+
+	do.wg.Run(func() {
+		defer func() {
+			logutil.BgLogger().Info("thinCacheWatchLoop exited.")
+		}()
+		defer util.Recover(metrics.LabelDomain, "thinCacheWatchLoop", nil, false)
+
+		ticker := time.NewTicker(duration)
+		defer ticker.Stop()
+		var privErrCnt, sysVarErrCnt int
+
+		for {
+			select {
+			case <-do.exit:
+				return
+			case resp, ok := <-privWatchCh:
+				if !ok {
+					if do.ctx.Err() != nil {
+						return
+					}
+					logutil.BgLogger().Warn("thin privilege watch channel closed")
+					privWatchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
+					privErrCnt++
+					if privErrCnt > 10 {
+						time.Sleep(time.Duration(privErrCnt) * time.Second)
+					}
+					continue
+				}
+				privErrCnt = 0
+				event := do.decodePrivilegeEvent(resp)
+				event = do.batchReadMoreData(privWatchCh, event)
+				if !event.All && len(event.UserList) == 0 {
+					continue
+				}
+				err := privReloadEvent(do.privHandle, &event)
+				metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
+				if err != nil {
+					logutil.BgLogger().Error("load privilege failed", zap.Error(err))
+				}
+			case _, ok := <-sysVarWatchCh:
+				if !ok {
+					if do.ctx.Err() != nil {
+						return
+					}
+					logutil.BgLogger().Warn("thin sysvar watch channel closed")
+					sysVarWatchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
+					sysVarErrCnt++
+					if sysVarErrCnt > 10 {
+						time.Sleep(time.Duration(sysVarErrCnt) * time.Second)
+					}
+					continue
+				}
+				sysVarErrCnt = 0
+				err := do.rebuildSysVarCache(nil)
+				metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
+				if err != nil {
+					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
+				}
+			case <-ticker.C:
+				if loadPriv && do.privHandle != nil {
+					event := PrivilegeEvent{All: true}
+					if privWatchCh != nil {
+						event = do.batchReadMoreData(privWatchCh, event)
+					}
+					err := privReloadEvent(do.privHandle, &event)
+					metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
+					if err != nil {
+						logutil.BgLogger().Error("load privilege failed", zap.Error(err))
+					}
+				}
+				err := do.rebuildSysVarCache(nil)
+				metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
+				if err != nil {
+					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
+				}
+			}
+		}
+	}, "thinCacheWatchLoop")
+	return nil
 }
 
 // LoadPrivilegeThin initializes privilege handling for a thin keyspace Domain

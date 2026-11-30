@@ -1130,6 +1130,10 @@ type MultiKeyspace struct {
 	// LazyDDL defers starting per-keyspace DDL workers, owner election, and MDL
 	// loops until the keyspace executes its first DDL statement.
 	LazyDDL bool `toml:"lazy-ddl" json:"lazy-ddl"`
+	// DDLIdleTimeout puts a keyspace's lazily-started DDL worker pool and owner
+	// election back to sleep after no DDL executes for this duration (e.g. "30s").
+	// Empty or "0s" disables DDL idle sleep.
+	DDLIdleTimeout string `toml:"ddl-idle-timeout" json:"ddl-idle-timeout"`
 	// PerQueryMemQuotaMB caps default per-query memory (in MiB) for sessions in
 	// multi-keyspace pool mode when the tenant has not overridden tidb_mem_quota_query.
 	PerQueryMemQuotaMB int64 `toml:"per-query-mem-quota-mb" json:"per-query-mem-quota-mb"`
@@ -1385,6 +1389,7 @@ var defaultConf = Config{
 		SharedTransport:           true,
 		RunDDL:                    true,
 		LazyDDL:                   true,
+		DDLIdleTimeout:            "30s",
 		PerQueryMemQuotaMB:        64,
 		PerKeyspaceMemQuotaMB:     256,
 		PerKeyspaceMaxConcurrency: 8,

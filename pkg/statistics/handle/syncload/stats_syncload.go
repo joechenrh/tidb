@@ -89,10 +89,9 @@ type statsSyncLoad struct {
 	// This mutex protects the statsCache from concurrent modifications by multiple workers.
 	// Since multiple workers may update the statsCache for the same table simultaneously,
 	// the mutex ensures thread-safety during these updates.
-	mutexForStatsCache sync.Mutex
+	mutexForStatsCache   sync.Mutex
+	syncLoadSingleFlight singleflight.Group
 }
-
-var globalStatsSyncLoadSingleFlight singleflight.Group
 
 // NewStatsSyncLoad creates a new StatsSyncLoad.
 func NewStatsSyncLoad(statsHandle statstypes.StatsHandle) statstypes.StatsSyncLoad {
@@ -122,7 +121,7 @@ func (s *statsSyncLoad) SendLoadRequests(sc *stmtctx.StatementContext, neededHis
 	sc.StatsLoad.ResultCh = make([]<-chan singleflight.Result, 0, len(remainedItems))
 	for _, item := range remainedItems {
 		localItem := item
-		resultCh := globalStatsSyncLoadSingleFlight.DoChan(localItem.Key(), func() (any, error) {
+		resultCh := s.syncLoadSingleFlight.DoChan(localItem.Key(), func() (any, error) {
 			timer := time.NewTimer(timeout)
 			defer timer.Stop()
 			task := &statstypes.NeededItemTask{
@@ -148,6 +147,32 @@ func (s *statsSyncLoad) SendLoadRequests(sc *stmtctx.StatementContext, neededHis
 	}
 	sc.StatsLoad.LoadStartTime = time.Now()
 	return nil
+}
+
+// LoadItemsInline synchronously loads any missing column/index histograms in
+// items without requiring background SubLoadWorker goroutines. Concurrent
+// callers for the same item coalesce via the per-handle singleflight group.
+func (s *statsSyncLoad) LoadItemsInline(items []model.StatsLoadItem) error {
+	remained := s.removeHistLoadedColumns(items)
+	if len(remained) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, item := range remained {
+		localItem := item
+		_, err, _ := s.syncLoadSingleFlight.Do(localItem.Key(), func() (any, error) {
+			return nil, s.handleOneItemTask(&statstypes.NeededItemTask{
+				Item: localItem,
+			})
+		})
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		s.statsHandle.WaitForAsyncUpdates()
+	}
+	return firstErr
 }
 
 // SyncWaitStatsLoad sync waits loading of neededColumns and return false if timeout

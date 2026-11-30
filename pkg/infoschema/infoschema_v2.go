@@ -196,7 +196,12 @@ func (isd *Data) SetCacheCapacity(capacity uint64) {
 func (isd *Data) add(item tableItem, tbl table.Table) {
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
-	isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
+	// Virtual/special system tables (INFORMATION_SCHEMA, PERFORMANCE_SCHEMA,
+	// METRICS_SCHEMA) are always served from isd.specials and never read from
+	// tableCache; skipping Sieve insertion saves ~350 entries per keyspace.
+	if !autoid.IsMemSchemaID(item.tableID) {
+		isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
+	}
 	ti := tbl.Meta()
 	if pi := ti.GetPartitionInfo(); pi != nil {
 		for _, def := range pi.Definitions {

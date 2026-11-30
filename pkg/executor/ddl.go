@@ -149,8 +149,12 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	}
 
 	if dom := domain.GetDomain(e.Ctx()); dom != nil {
-		if err = dom.EnsureThinDDLStarted(); err != nil {
+		releaseDDL, err := dom.AcquireThinDDL()
+		if err != nil {
 			return err
+		}
+		if releaseDDL != nil {
+			defer releaseDDL()
 		}
 	}
 
