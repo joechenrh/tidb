@@ -16,6 +16,7 @@ package staleread
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -154,6 +155,9 @@ func IsStmtStaleness(sctx sessionctx.Context) bool {
 func GetExternalTimestamp(ctx context.Context, sc *stmtctx.StatementContext) (uint64, error) {
 	// Try to get from the stmt cache to make sure this function is deterministic.
 	externalTimestamp, err := sc.GetOrEvaluateStmtCache(stmtctx.StmtExternalTSCacheKey, func() (any, error) {
+		if variable.GetExternalTimestamp == nil {
+			return uint64(0), errors.New("external timestamp provider is not initialized")
+		}
 		return variable.GetExternalTimestamp(ctx)
 	})
 

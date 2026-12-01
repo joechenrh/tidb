@@ -18,13 +18,19 @@ import (
 	"context"
 	"sync"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
 )
 
@@ -32,6 +38,14 @@ var (
 	thinProcessInitMu   sync.Mutex
 	thinProcessInitDone bool
 )
+
+// ResetThinPodBaselineForTest resets the one-time system timezone initialization
+// flag for unit tests exercising multiple independent Pod baselines.
+func ResetThinPodBaselineForTest() {
+	thinProcessInitMu.Lock()
+	thinProcessInitDone = false
+	thinProcessInitMu.Unlock()
+}
 
 // BootstrapThinKeyspaceSession hydrates a lightweight Domain for a single
 // keyspace inside a multi-keyspace TiDB pool using the global LazyDDL setting.
@@ -78,23 +92,8 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		}
 	}
 
-	if _, err = initMDLVariable(store, mdlInitEnableOnNull); err != nil {
+	if err = checkAndInitThinMDL(store); err != nil {
 		return nil, err
-	}
-
-	// Process-wide timezone and collation flags only need to be initialized once
-	// across co-hosted keyspaces, avoiding a throwaway temporary Domain on every
-	// cold-wake hydration.
-	thinProcessInitMu.Lock()
-	needGlobalInit := !thinProcessInitDone
-	thinProcessInitMu.Unlock()
-	if needGlobalInit {
-		if err = initGlobalVarFromSystemDB(ctx, store); err != nil {
-			return nil, err
-		}
-		thinProcessInitMu.Lock()
-		thinProcessInitDone = true
-		thinProcessInitMu.Unlock()
 	}
 
 	dom, err := domap.getWithEtcdClient(store, nil, nil, domainCreateOptions{thinMode: true})
@@ -109,6 +108,10 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 			dom.Close()
 		}
 	}()
+
+	if err = validateAndInitThinSystemDBBaseline(ctx, store, dom); err != nil {
+		return nil, err
+	}
 
 	if err = dom.StartThin(runDDL, lazyDDL); err != nil {
 		return nil, err
@@ -231,4 +234,80 @@ type thinGuardedRecordSet struct {
 func (r *thinGuardedRecordSet) Close() error {
 	defer r.release()
 	return r.RecordSet.Close()
+}
+
+// checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted
+// keyspaces in a multi-keyspace TiDB pool. Uninitialized keyspaces persist
+// MDL=ON; legacy keyspaces with persisted MDL=OFF are rejected (Fail-Closed)
+// without mutating the process-wide vardef.IsMDLEnabled() state.
+func checkAndInitThinMDL(store kv.Storage) error {
+	enable := false
+	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
+		t := meta.NewMutator(txn)
+		var isNull bool
+		var getErr error
+		enable, isNull, getErr = t.GetMetadataLock()
+		if getErr != nil {
+			return getErr
+		}
+		if isNull {
+			enable = true
+			logutil.BgLogger().Info("metadata lock is null, set to enabled",
+				zap.String("keyspace", store.GetKeyspace()))
+			return t.SetMetadataLock(true)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !enable {
+		return errors.Errorf(
+			"cannot hydrate keyspace %q in shared multi-keyspace pool: persisted tidb_enable_metadata_lock is OFF (route heterogeneous keyspace to a dedicated TiDB instance)",
+			store.GetKeyspace(),
+		)
+	}
+	vardef.SetEnableMDL(true)
+	return nil
+}
+
+// validateAndInitThinSystemDBBaseline verifies that the hydrating keyspace's
+// persisted new_collation_enabled matches the Pod baseline (Fail-Closed without
+// mutating collate.NewCollationEnabled()), and initializes process-wide
+// system_time_zone once without creating a throwaway temporary Domain.
+func validateAndInitThinSystemDBBaseline(ctx context.Context, store kv.Storage, dom *domain.Domain) error {
+	sess, err := createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+
+	ksNewCollation, err := loadCollationParameter(ctx, sess)
+	if err != nil {
+		return err
+	}
+	podNewCollation := collate.NewCollationEnabled()
+	if ksNewCollation != podNewCollation {
+		return errors.Errorf(
+			"cannot hydrate keyspace %q in shared multi-keyspace pool: persisted new_collation_enabled=%v mismatches pod baseline %v (route heterogeneous keyspace to a dedicated TiDB instance)",
+			store.GetKeyspace(), ksNewCollation, podNewCollation,
+		)
+	}
+
+	thinProcessInitMu.Lock()
+	needTZInit := !thinProcessInitDone
+	thinProcessInitMu.Unlock()
+	if needTZInit {
+		tz, err := sess.getTableValue(ctx, mysql.TiDBTable, tidbSystemTZ)
+		if err != nil {
+			return err
+		}
+		thinProcessInitMu.Lock()
+		if !thinProcessInitDone {
+			timeutil.SetSystemTZ(tz)
+			thinProcessInitDone = true
+		}
+		thinProcessInitMu.Unlock()
+	}
+	return nil
 }

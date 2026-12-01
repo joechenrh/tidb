@@ -579,7 +579,7 @@ func warnLockedTableMsg(sessionVars *variable.SessionVars, needAnalyzeTableCnt u
 // because none has more than tidb_analyze_sampled_ndv_threshold rows.
 func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) {
 	// Zero turns sampled NDV off, so skip the warning.
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
+	threshold := sessionVars.GetKeyspaceVars().AnalyzeSampledNDVThreshold.Load()
 	if threshold == 0 {
 		return
 	}
@@ -640,7 +640,7 @@ func writeSavedAnalyzeOption(sql *strings.Builder, rawOpts map[ast.AnalyzeOption
 }
 
 func (e *AnalyzeExec) saveAnalyzeOptions() error {
-	if !vardef.PersistAnalyzeOptions.Load() || len(e.OptionsMap) == 0 {
+	if !e.Ctx().GetSessionVars().GetKeyspaceVars().PersistAnalyzeOptions.Load() || len(e.OptionsMap) == 0 {
 		return nil
 	}
 	// only to save table options if dynamic prune mode

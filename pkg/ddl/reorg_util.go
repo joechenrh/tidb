@@ -128,7 +128,7 @@ func initJobReorgMetaFromVariables(ctx context.Context, job *model.Job, tbl tabl
 		if sv, ok := sessVars.GetSystemVar(vardef.TiDBDDLReorgBatchSize); ok {
 			m.SetBatchSize(variable.TidbOptInt(sv, 0))
 		}
-		m.SetMaxWriteSpeed(int(vardef.DDLReorgMaxWriteSpeed.Load()))
+		m.SetMaxWriteSpeed(int(sessVars.GetKeyspaceVars().DDLReorgMaxWriteSpeed.Load()))
 	}
 
 	if setDistTaskParam {

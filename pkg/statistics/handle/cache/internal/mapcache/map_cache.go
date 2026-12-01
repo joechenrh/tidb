@@ -15,6 +15,8 @@
 package mapcache
 
 import (
+	"sync"
+
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache/internal"
 )
@@ -33,8 +35,9 @@ func (c cacheItem) copy() cacheItem {
 	}
 }
 
-// MapCache is a cache based on map.
+// MapCache is a thread-safe cache based on map.
 type MapCache struct {
+	mu       sync.RWMutex
 	tables   map[int64]cacheItem
 	memUsage int64
 }
@@ -49,35 +52,39 @@ func NewMapCache() *MapCache {
 
 // Get implements StatsCacheInner
 func (m *MapCache) Get(k int64) (*statistics.Table, bool) {
+	m.mu.RLock()
 	v, ok := m.tables[k]
+	m.mu.RUnlock()
 	return v.value, ok
 }
 
 // Put implements StatsCacheInner
 func (m *MapCache) Put(k int64, v *statistics.Table) bool {
+	cost := v.MemoryUsage().TotalMemUsage
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	item, ok := m.tables[k]
 	if ok {
 		oldCost := item.cost
-		newCost := v.MemoryUsage().TotalMemUsage
 		item.value = v
-		item.cost = newCost
+		item.cost = cost
 		m.tables[k] = item
-		m.memUsage += newCost - oldCost
+		m.memUsage += cost - oldCost
 		return true
 	}
-	cost := v.MemoryUsage().TotalMemUsage
-	item = cacheItem{
+	m.tables[k] = cacheItem{
 		key:   k,
 		value: v,
 		cost:  cost,
 	}
-	m.tables[k] = item
 	m.memUsage += cost
 	return true
 }
 
 // Del implements StatsCacheInner
 func (m *MapCache) Del(k int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	item, ok := m.tables[k]
 	if !ok {
 		return
@@ -88,11 +95,15 @@ func (m *MapCache) Del(k int64) {
 
 // Cost implements StatsCacheInner
 func (m *MapCache) Cost() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.memUsage
 }
 
 // Keys implements StatsCacheInner
 func (m *MapCache) Keys() []int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	ks := make([]int64, 0, len(m.tables))
 	for k := range m.tables {
 		ks = append(ks, k)
@@ -102,6 +113,8 @@ func (m *MapCache) Keys() []int64 {
 
 // Values implements StatsCacheInner
 func (m *MapCache) Values() []*statistics.Table {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	vs := make([]*statistics.Table, 0, len(m.tables))
 	for _, v := range m.tables {
 		vs = append(vs, v.value)
@@ -111,11 +124,15 @@ func (m *MapCache) Values() []*statistics.Table {
 
 // Len implements StatsCacheInner
 func (m *MapCache) Len() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return len(m.tables)
 }
 
 // Copy implements StatsCacheInner
 func (m *MapCache) Copy() internal.StatsCacheInner {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	newM := &MapCache{
 		tables:   make(map[int64]cacheItem, len(m.tables)),
 		memUsage: m.memUsage,

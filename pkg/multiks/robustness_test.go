@@ -344,10 +344,16 @@ func TestThinSetGlobalAndSetInstanceGuard(t *testing.T) {
 	defer se.Close()
 
 	origChunkSize := vardef.DefMaxChunkSize
-	// Process-global SET GLOBAL (variable with SetGlobal hook) must be rejected.
-	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_ddl_reorg_worker_cnt = 1")
+	// Process-global / Pod-scoped SET GLOBAL must be strictly rejected.
+	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_mem_oom_action = 'LOG'")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "multi-keyspace pool mode")
+
+	// Tenant-scoped dual-scope and KeyspaceVars SET GLOBAL succeed safely.
+	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_ddl_reorg_worker_cnt = 4")
+	require.NoError(t, err)
+	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_super_read_only = OFF")
+	require.NoError(t, err)
 
 	// SET INSTANCE must be rejected.
 	_, err = se.Execute(context.Background(), "SET INSTANCE tidb_slow_log_threshold = 123")

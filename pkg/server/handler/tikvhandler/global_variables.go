@@ -60,9 +60,10 @@ func (h GlobalVariablesHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 	defer s.Close()
 
 	sysVars := variable.GetSysVars()
+	enableNoop := s.GetSessionVars().GetKeyspaceVars().EnableNoopVariables.Load()
 	values := make(map[string]string, len(sysVars))
 	for _, sv := range sysVars {
-		if sv.Scope == vardef.ScopeSession || sv.IsNoop && !vardef.EnableNoopVariables.Load() {
+		if sv.Scope == vardef.ScopeSession || sv.IsNoop && !enableNoop {
 			continue
 		}
 		// tidb_cloud_storage_uri's getter already applies ast.RedactURL, preserving

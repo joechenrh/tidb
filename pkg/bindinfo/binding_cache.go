@@ -143,7 +143,16 @@ func (u *bindingCacheUpdater) UpdateBindingUsageInfoToStorage() error {
 			bindingLogger().Warn("panic when update usage info for binding", zap.Any("recover", r))
 		}
 	}()
-	if !vardef.EnableBindingUsage.Load() {
+	enableUsage := vardef.EnableBindingUsage.Load()
+	if u.sPool != nil {
+		if r, err := u.sPool.Get(); err == nil {
+			if sctx, ok := r.(sessionctx.Context); ok {
+				enableUsage = sctx.GetSessionVars().GetKeyspaceVars().EnableBindingUsage.Load()
+			}
+			u.sPool.Put(r)
+		}
+	}
+	if !enableUsage {
 		return nil
 	}
 	bindings := u.GetAllBindings()

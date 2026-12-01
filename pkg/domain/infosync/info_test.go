@@ -435,7 +435,7 @@ func TestDefaultSessionManagerFallbackForMultiKS(t *testing.T) {
 	DeleteInternalSession(tok)
 	require.False(t, ContainsInternalSession(tok))
 
-	is, err := NewKeyspaceInfoSyncer(context.Background(), "ks-syncer-1", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, true, nil)
+	is, err := NewKeyspaceInfoSyncer(context.Background(), "", "ks-syncer-1", func() uint64 { return 1 }, nil, nil, nil, nil, keyspace.CodecV1, true, nil)
 	require.NoError(t, err)
 	defer RemoveKeyspaceInfoSyncer("", is)
 

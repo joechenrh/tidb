@@ -802,20 +802,23 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	}
 	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
 
-	taskexecutor.RegisterTaskType(proto.Backfill,
-		func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
-			return newBackfillDistExecutor(ctx, task, param, d)
-		},
-	)
+	// Register global DXF factories and DDL variable callbacks only in classic
+	// single-tenant mode. In thin multi-keyspace pool mode, registering closures
+	// capturing d (*ddl) into package-level globals would both clobber co-hosted
+	// tenants and pin evicted Domains in memory.
+	if !opt.ThinMode && !config.GetGlobalConfig().MultiKeyspace.Enabled {
+		taskexecutor.RegisterTaskType(proto.Backfill,
+			func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
+				return newBackfillDistExecutor(ctx, task, param, d)
+			},
+		)
 
-	scheduler.RegisterSchedulerFactory(proto.Backfill,
-		func(ctx context.Context, task *proto.Task, param scheduler.Param) scheduler.Scheduler {
-			return newLitBackfillScheduler(ctx, d, task, param)
-		})
-	scheduler.RegisterCleanerFactory(proto.Backfill, newBackfillCleaner)
-	// Register functions for enable/disable ddl when changing system variable `tidb_enable_ddl`.
-	// Skip in multi-keyspace mode to avoid concurrent writes across co-hosted keyspaces.
-	if !config.GetGlobalConfig().MultiKeyspace.Enabled {
+		scheduler.RegisterSchedulerFactory(proto.Backfill,
+			func(ctx context.Context, task *proto.Task, param scheduler.Param) scheduler.Scheduler {
+				return newLitBackfillScheduler(ctx, d, task, param)
+			})
+		scheduler.RegisterCleanerFactory(proto.Backfill, newBackfillCleaner)
+
 		variable.EnableDDL = d.EnableDDL
 		variable.DisableDDL = d.DisableDDL
 		variable.SwitchMDL = d.SwitchMDL
@@ -824,6 +827,11 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	ddlJobDoneChMap := generic.NewSyncMap[int64, chan struct{}](10)
 	limitJobCh := make(chan *JobWrapper, batchAddingJobs)
 
+	ksVars := opt.KeyspaceVars
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
+
 	submitter := &JobSubmitter{
 		ctx:               d.ctx,
 		etcdCli:           d.etcdCli,
@@ -831,6 +839,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		store:             d.store,
 		serverStateSyncer: d.serverStateSyncer,
 		ddlJobDoneChMap:   &ddlJobDoneChMap,
+		ksVars:            ksVars,
 
 		limitJobCh:     limitJobCh,
 		ddlJobNotifyCh: make(chan struct{}, 100),

@@ -2011,7 +2011,7 @@ func (er *expressionRewriter) rewriteSystemVariable(planCtx *exprRewriterPlanCtx
 		}
 		return
 	}
-	if sysVar.IsNoop && !vardef.EnableNoopVariables.Load() {
+	if sysVar.IsNoop && !sessionVars.GetKeyspaceVars().EnableNoopVariables.Load() {
 		// The variable does nothing, append a warning to the statement output.
 		sessionVars.StmtCtx.AppendWarning(plannererrors.ErrGettingNoopVariable.FastGenByArgs(sysVar.Name))
 	}

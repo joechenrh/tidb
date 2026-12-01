@@ -554,8 +554,9 @@ func (s *session) doCommit(ctx context.Context) error {
 	if s.txn.IsReadOnly() {
 		return nil
 	}
-	// check if the cluster is read-only
-	if !s.sessionVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
+	// check if the cluster/keyspace is read-only
+	ksVars := s.sessionVars.GetKeyspaceVars()
+	if !s.sessionVars.InRestrictedSQL && (ksVars.RestrictedReadOnly.Load() || ksVars.SuperReadOnly.Load()) {
 		// It is not internal SQL, and the cluster has one of RestrictedReadOnly or SuperReadOnly
 		// We need to privilege check again: a privilege check occurred during planning, but we need
 		// to prevent the case that a long running auto-commit statement is now trying to commit.
@@ -1473,7 +1474,7 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	}
 	if !s.sessionVars.InRestrictedSQL {
 		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
-			if sv.SetGlobal != nil || sv.GlobalConfigName != "" || sv.HasInstanceScope() {
+			if !sv.AllowThinGlobalWrite() {
 				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
 					"SUPER or SYSTEM_VARIABLES_ADMIN (process-global variable cannot be modified in multi-keyspace pool mode)",
 				)
@@ -3696,8 +3697,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 				ruConsumptionReporter = rgCtl
 			}
 		}
-		// Capture the latest global budget for this context; existing requests keep their budget.
-		pagingSizeBytes := int(vardef.PagingSizeBytes.Load())
+		// Capture the latest global/keyspace budget for this context; existing requests keep their budget.
+		pagingSizeBytes := int(vars.GetKeyspaceVars().PagingSizeBytes.Load())
 		if pagingSizeBytes > 0 && (!vardef.EnableResourceControl.Load() || !resourceGroupAllowsPagingSizeBytes(dom, sc.ResourceGroupName)) {
 			pagingSizeBytes = 0
 		}
@@ -5181,6 +5182,11 @@ func createSessionWithOpt(
 		sessionStatesHandlers: make(map[sessionstates.SessionStateType]sessionctx.SessionStatesHandler),
 	}
 	s.sessionVars = variable.NewSessionVars(s)
+	if dom != nil {
+		s.sessionVars.InMultiKSThinMode = dom.IsThinMode()
+		s.sessionVars.KeyspaceVars = dom.KeyspaceVars()
+		s.sessionVars.StatsLoadSyncWait.Store(s.sessionVars.KeyspaceVars.StatsLoadSyncWait.Load())
+	}
 	s.exprctx = sessionexpr.NewExprContext(s)
 	s.pctx = newPlanContextImpl(s)
 	s.tblctx = tblsession.NewMutateContext(s)
@@ -6219,7 +6225,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 		)
 		return false
 	}
-	if (vars.BatchCommit || vars.BatchInsert || vars.BatchDelete) && vars.DMLBatchSize > 0 && vardef.EnableBatchDML.Load() {
+	if (vars.BatchCommit || vars.BatchInsert || vars.BatchDelete) && vars.DMLBatchSize > 0 && vars.GetKeyspaceVars().EnableBatchDML.Load() {
 		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
 		return false
 	}

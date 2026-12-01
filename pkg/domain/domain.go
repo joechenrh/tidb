@@ -257,6 +257,7 @@ type Domain struct {
 	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
 	// per-tenant background loops, non-clobbering infosync).
 	thinMode             bool
+	ksVars               *vardef.KeyspaceVars
 	thinDDLRunEnabled    bool
 	thinDDLMu            sync.Mutex
 	thinDDLClosing       atomic.Bool
@@ -670,7 +671,11 @@ func newDomainImpl(
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
 	sysPoolSize := systemSessionPoolSize
 	dxfPoolSize := dxfSessionPoolSize
-	infoCacheLimit := int(vardef.SchemaVersionCacheLimit.Load())
+	ksVars := vardef.DefaultKeyspaceVars()
+	if thinMode {
+		ksVars = vardef.NewKeyspaceVars()
+	}
+	infoCacheLimit := int(ksVars.SchemaVersionCacheLimit.Load())
 	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
 	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
 	if thinMode {
@@ -690,6 +695,7 @@ func newDomainImpl(
 		slowQuery:         newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
 		dumpFileGcChecker: &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}},
 		thinMode:          thinMode,
+		ksVars:            ksVars,
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
 		serverInfoSyncerOptions:  serverInfoSyncerOptions,
@@ -725,7 +731,9 @@ func newDomainImpl(
 		isvalidator.New(do.schemaLease),
 		schemaFilter,
 	)
-	do.initDomainSysVars()
+	if !thinMode {
+		do.initDomainSysVars()
+	}
 
 	do.crossKSSessMgr = crossks.NewManager(do.store)
 	return do
@@ -842,6 +850,8 @@ func (do *Domain) Init(
 		ddl.WithSchemaLoader(do.isSyncer),
 		ddl.WithEventPublishStore(ddlNotifierStore),
 		ddl.WithExternalWorkloadManager(do.extWorkloadMgr),
+		ddl.WithThinMode(do.thinMode),
+		ddl.WithKeyspaceVars(do.KeyspaceVars()),
 	)
 
 	failpoint.Inject("MockReplaceDDL", func(val failpoint.Value) {
@@ -862,7 +872,7 @@ func (do *Domain) Init(
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
 	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.thinMode
 	if do.thinMode {
-		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, do.ddl.GetID(), do.ServerID,
+		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, do.store.GetKeyspace(), do.ddl.GetID(), do.ServerID,
 			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
 			do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
 	} else {
@@ -1616,7 +1626,7 @@ func (do *Domain) LoadPrivilegeLoop(sctx sessionctx.Context) error {
 				continue
 			}
 
-			err := privReloadEvent(do.privHandle, &event)
+			err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
 			metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 			if err != nil {
 				logutil.BgLogger().Error("load privilege failed", zap.Error(err))
@@ -1626,9 +1636,12 @@ func (do *Domain) LoadPrivilegeLoop(sctx sessionctx.Context) error {
 	return nil
 }
 
-func privReloadEvent(h *privileges.Handle, event *PrivilegeEvent) (err error) {
+func privReloadEvent(h *privileges.Handle, event *PrivilegeEvent, ksVars *vardef.KeyspaceVars) (err error) {
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
 	switch {
-	case !vardef.AccelerateUserCreationUpdate.Load():
+	case !ksVars.AccelerateUserCreationUpdate.Load():
 		err = h.UpdateAll()
 	case event.All:
 		err = h.UpdateAllActive()
@@ -2684,7 +2697,7 @@ func (do *Domain) notifyUpdatePrivilege(event PrivilegeEvent) error {
 		return nil
 	}
 
-	return privReloadEvent(do.PrivilegeHandle(), &event)
+	return privReloadEvent(do.PrivilegeHandle(), &event, do.KeyspaceVars())
 }
 
 // NotifyUpdateSysVarCache updates the sysvar cache key in etcd, which other TiDB

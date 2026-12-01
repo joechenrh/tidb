@@ -103,6 +103,9 @@ func (dm *domainMap) getWithEtcdClient(
 	defer dm.mu.Unlock()
 
 	if store == nil {
+		if config.GetGlobalConfig().MultiKeyspace.Enabled {
+			return nil, errors.New("cannot resolve domain with nil store in multi-keyspace pool mode")
+		}
 		for _, d := range dm.domains {
 			// return available domain if any
 			return d, nil

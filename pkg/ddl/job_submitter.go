@@ -51,6 +51,7 @@ type JobSubmitter struct {
 	store             kv.Storage
 	serverStateSyncer serverstate.Syncer
 	ddlJobDoneChMap   *generic.SyncMap[int64, chan struct{}]
+	ksVars            *vardef.KeyspaceVars
 
 	// init at ddl start.
 	sessPool          *sess.Pool
@@ -92,7 +93,11 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		err   error
 		newWs []*JobWrapper
 	)
-	fastCreate := vardef.EnableFastCreateTable.Load()
+	ksVars := s.ksVars
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
+	fastCreate := ksVars.EnableFastCreateTable.Load()
 	if fastCreate {
 		newWs, err = mergeCreateTableJobs(jobWs)
 		if err != nil {

@@ -1009,9 +1009,10 @@ func (e *ShowExec) fetchShowVariables(ctx context.Context) (err error) {
 		// 1. Exclude the variables of ScopeSession in variable.SysVars;
 		// 2. If the variable is ScopeNone, it's a read-only variable, return the default value of it,
 		// 		otherwise, fetch the value from table `mysql.Global_Variables`.
+		enableNoop := sessionVars.GetKeyspaceVars().EnableNoopVariables.Load()
 		for _, v := range variable.GetSysVars() {
 			if v.Scope != vardef.ScopeSession {
-				if v.IsNoop && !vardef.EnableNoopVariables.Load() {
+				if v.IsNoop && !enableNoop {
 					continue
 				}
 				if fieldFilter != "" && v.Name != fieldFilter {
@@ -1035,8 +1036,9 @@ func (e *ShowExec) fetchShowVariables(ctx context.Context) (err error) {
 	// Collect session scope variables,
 	// If it is a session only variable, use the default value defined in code,
 	//   otherwise, fetch the value from table `mysql.Global_Variables`.
+	enableNoop := sessionVars.GetKeyspaceVars().EnableNoopVariables.Load()
 	for _, v := range variable.GetSysVars() {
-		if v.IsNoop && !vardef.EnableNoopVariables.Load() {
+		if v.IsNoop && !enableNoop {
 			continue
 		}
 		if fieldFilter != "" && v.Name != fieldFilter {

@@ -45,7 +45,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
@@ -483,9 +482,10 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, binding...)
 	hash = append(hash, connCharset...)
 	hash = append(hash, connCollation...)
+	ksVars := vars.GetKeyspaceVars()
 	hash = append(hash, bool2Byte(vars.InRestrictedSQL))
-	hash = append(hash, bool2Byte(vardef.RestrictedReadOnly.Load()))
-	hash = append(hash, bool2Byte(vardef.VarTiDBSuperReadOnly.Load()))
+	hash = append(hash, bool2Byte(ksVars.RestrictedReadOnly.Load()))
+	hash = append(hash, bool2Byte(ksVars.SuperReadOnly.Load()))
 	// expr-pushdown-blacklist can affect query optimization, so we need to consider it in plan cache.
 	hash = codec.EncodeInt(hash, expression.ExprPushDownBlackListReloadTimeStamp.Load())
 

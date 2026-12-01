@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/sessionctx/slowlogrule"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/paging"
 	"github.com/pingcap/tidb/pkg/util/size"
@@ -2028,7 +2027,7 @@ var (
 	//    the value of `tidb_analyze_column_options` determines the behavior of the analyze operation.
 	// 2. If `tidb_persist_analyze_options` is disabled, `tidb_analyze_column_options` is used directly to decide
 	//    whether to analyze all columns or just the predicate columns.
-	AnalyzeColumnOptions = atomic.NewString(DefTiDBAnalyzeColumnOptions)
+	AnalyzeColumnOptions = &defaultKeyspaceVars.AnalyzeColumnOptions
 	// AnalyzeDefaultNumBuckets is the global default number of histogram buckets for analyze operations.
 	AnalyzeDefaultNumBuckets = atomic.NewUint64(DefTiDBAnalyzeDefaultNumBuckets)
 	// AnalyzeDefaultNumTopN is the global default number of TopN entries for analyze operations.
@@ -2037,20 +2036,19 @@ var (
 	GlobalLogMaxDays               = atomic.NewInt32(int32(config.GetGlobalConfig().Log.File.MaxDays))
 	QueryLogMaxLen                 = atomic.NewInt32(DefTiDBQueryLogMaxLen)
 	EnablePProfSQLCPU              = atomic.NewBool(false)
-	EnableBatchDML                 = atomic.NewBool(false)
+	EnableBatchDML                 = &defaultKeyspaceVars.EnableBatchDML
 	EnableTmpStorageOnOOM          = atomic.NewBool(DefTiDBEnableTmpStorageOnOOM)
 	DDLReorgWorkerCounter    int32 = DefTiDBDDLReorgWorkerCount
 	DDLReorgBatchSize        int32 = DefTiDBDDLReorgBatchSize
 	DDLFlashbackConcurrency  int32 = DefTiDBDDLFlashbackConcurrency
 	DDLErrorCountLimit       int64 = DefTiDBDDLErrorCountLimit
 	DDLReorgRowFormat        int64 = DefTiDBRowFormatV2
-	DDLReorgMaxWriteSpeed          = atomic.NewInt64(DefTiDBDDLReorgMaxWriteSpeed)
+	DDLReorgMaxWriteSpeed          = &defaultKeyspaceVars.DDLReorgMaxWriteSpeed
 	MaxDeltaSchemaCount      int64 = DefTiDBMaxDeltaSchemaCount
 	GlobalSlowLogRateLimiter       = rate.NewLimiter(rate.Inf, 1)
 	// DDLSlowOprThreshold is the threshold for ddl slow operations, uint is millisecond.
 	DDLSlowOprThreshold = config.GetGlobalConfig().Instance.DDLSlowOprThreshold
-	GlobalSlowLogRules  = atomic.NewPointer[slowlogrule.GlobalSlowLogRules](
-		&slowlogrule.GlobalSlowLogRules{RulesMap: make(map[int64]*slowlogrule.SlowLogRules)})
+	GlobalSlowLogRules  = &defaultKeyspaceVars.GlobalSlowLogRules
 	ForcePriority                        = int32(DefTiDBForcePriority)
 	MaxOfMaxAllowedPacket         uint64 = 1073741824
 	ExpensiveQueryTimeThreshold   uint64 = DefTiDBExpensiveQueryTimeThreshold
@@ -2062,13 +2060,13 @@ var (
 	EnableTSOFollowerProxy               = atomic.NewBool(DefTiDBEnableTSOFollowerProxy)
 	EnablePDFollowerHandleRegion         = atomic.NewBool(DefPDEnableFollowerHandleRegion)
 	EnableBatchQueryRegion               = atomic.NewBool(DefTiDBEnableBatchQueryRegion)
-	RestrictedReadOnly                   = atomic.NewBool(DefTiDBRestrictedReadOnly)
-	VarTiDBSuperReadOnly                 = atomic.NewBool(DefTiDBSuperReadOnly)
-	PersistAnalyzeOptions                = atomic.NewBool(DefTiDBPersistAnalyzeOptions)
-	AnalyzeSampledNDVThreshold           = atomic.NewInt64(DefTiDBAnalyzeSampledNDVThreshold)
-	TableCacheLease                      = atomic.NewInt64(DefTiDBTableCacheLease)
-	StatsLoadSyncWait                    = atomic.NewInt64(DefTiDBStatsLoadSyncWait)
-	StatsLoadPseudoTimeout               = atomic.NewBool(DefTiDBStatsLoadPseudoTimeout)
+	RestrictedReadOnly                   = &defaultKeyspaceVars.RestrictedReadOnly
+	VarTiDBSuperReadOnly                 = &defaultKeyspaceVars.SuperReadOnly
+	PersistAnalyzeOptions                = &defaultKeyspaceVars.PersistAnalyzeOptions
+	AnalyzeSampledNDVThreshold           = &defaultKeyspaceVars.AnalyzeSampledNDVThreshold
+	TableCacheLease                      = &defaultKeyspaceVars.TableCacheLease
+	StatsLoadSyncWait                    = &defaultKeyspaceVars.StatsLoadSyncWait
+	StatsLoadPseudoTimeout               = &defaultKeyspaceVars.StatsLoadPseudoTimeout
 	MemQuotaBindingCache                 = atomic.NewInt64(DefTiDBMemQuotaBindingCache)
 	GCMaxWaitTime                        = atomic.NewInt64(DefTiDBGCMaxWaitTime)
 	StatsCacheMemQuota                   = atomic.NewInt64(DefTiDBStatsCacheMemQuota)
@@ -2080,8 +2078,8 @@ var (
 	InstancePlanCacheReservedPercentage = atomic.NewFloat64(0.1)
 	InstancePlanCacheMaxMemSize         = atomic.NewInt64(int64(DefTiDBInstancePlanCacheMaxMemSize))
 	EnableDistTask                      = atomic.NewBool(DefTiDBEnableDistTask)
-	EnableFastCreateTable               = atomic.NewBool(DefTiDBEnableFastCreateTable)
-	EnableNoopVariables                 = atomic.NewBool(DefTiDBEnableNoopVariables)
+	EnableFastCreateTable               = &defaultKeyspaceVars.EnableFastCreateTable
+	EnableNoopVariables                 = &defaultKeyspaceVars.EnableNoopVariables
 	enableMDL                           = atomic.NewBool(false)
 	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
 	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
@@ -2103,10 +2101,10 @@ var (
 	// It should be a const and shouldn't be modified after tidb is started.
 	DefTiDBServerMemoryLimit           = serverMemoryLimitDefaultValue()
 	GOGCTunerThreshold                 = atomic.NewFloat64(DefTiDBGOGCTunerThreshold)
-	PasswordValidationLength           = atomic.NewInt32(8)
-	PasswordValidationMixedCaseCount   = atomic.NewInt32(1)
-	PasswordValidtaionNumberCount      = atomic.NewInt32(1)
-	PasswordValidationSpecialCharCount = atomic.NewInt32(1)
+	PasswordValidationLength           = &defaultKeyspaceVars.PasswordValidationLength
+	PasswordValidationMixedCaseCount   = &defaultKeyspaceVars.PasswordValidationMixedCaseCount
+	PasswordValidtaionNumberCount      = &defaultKeyspaceVars.PasswordValidationNumberCount
+	PasswordValidationSpecialCharCount = &defaultKeyspaceVars.PasswordValidationSpecialCharCount
 	EnableTTLJob                       = atomic.NewBool(DefTiDBTTLJobEnable)
 	TTLEnableIndexScan                 = atomic.NewBool(DefTiDBTTLEnableIndexScan)
 	TTLScanBatchSize                   = atomic.NewInt64(DefTiDBTTLScanBatchSize)
@@ -2126,23 +2124,23 @@ var (
 	)
 	TTLScanWorkerCount        = atomic.NewInt32(DefTiDBTTLScanWorkerCount)
 	TTLDeleteWorkerCount      = atomic.NewInt32(DefTiDBTTLDeleteWorkerCount)
-	PasswordHistory           = atomic.NewInt64(DefPasswordReuseHistory)
-	PasswordReuseInterval     = atomic.NewInt64(DefPasswordReuseTime)
+	PasswordHistory           = &defaultKeyspaceVars.PasswordHistory
+	PasswordReuseInterval     = &defaultKeyspaceVars.PasswordReuseInterval
 	IsSandBoxModeEnabled      = atomic.NewBool(false)
 	MaxUserConnectionsValue   = atomic.NewUint32(DefMaxUserConnections)
-	MaxPreparedStmtCountValue = atomic.NewInt64(DefMaxPreparedStmtCount)
+	MaxPreparedStmtCountValue = &defaultKeyspaceVars.MaxPreparedStmtCountValue
 	TTLRunningTasks           = atomic.NewInt32(DefTiDBTTLRunningTasks)
 	// always set the default value to false because the resource control in kv-client is not inited
 	// It will be initialized to the right value after the first call of `rebuildSysVarCache`
 	EnableResourceControl           = atomic.NewBool(false)
 	EnableResourceControlStrictMode = atomic.NewBool(true)
-	PagingSizeBytes                 = atomic.NewInt64(DefPagingSizeBytes)
+	PagingSizeBytes                 = &defaultKeyspaceVars.PagingSizeBytes
 	EnableCheckConstraint           = atomic.NewBool(DefTiDBEnableCheckConstraint)
 	SkipMissingPartitionStats       = atomic.NewBool(DefTiDBSkipMissingPartitionStats)
 	TiFlashEnablePipelineMode       = atomic.NewBool(DefTiDBEnableTiFlashPipelineMode)
 	MLogLogSlowPurge                = atomic.NewBool(DefTiDBMLogLogSlowPurge)
 	ServiceScope                    = atomic.NewString("")
-	SchemaVersionCacheLimit         = atomic.NewInt64(DefTiDBSchemaVersionCacheLimit)
+	SchemaVersionCacheLimit         = &defaultKeyspaceVars.SchemaVersionCacheLimit
 	CloudStorageURI                 = atomic.NewString("")
 	EmbedJinaAPIKey                 = atomic.NewString("")
 	EmbedOpenAIAPIKey               = atomic.NewString("")
@@ -2154,17 +2152,17 @@ var (
 	// EmbeddingConfigVersion invalidates cached embeddings when a dynamic
 	// provider credential or endpoint changes without putting secrets in cache keys.
 	EmbeddingConfigVersion = atomic.NewUint64(0)
-	IgnoreInlistPlanDigest = atomic.NewBool(DefTiDBIgnoreInlistPlanDigest)
+	IgnoreInlistPlanDigest = &defaultKeyspaceVars.IgnoreInlistPlanDigest
 	TxnEntrySizeLimit      = atomic.NewUint64(DefTiDBTxnEntrySizeLimit)
 
 	SchemaCacheSize              = atomic.NewUint64(DefTiDBSchemaCacheSize)
 	SchemaCacheSizeOriginText    = atomic.NewString(strconv.Itoa(DefTiDBSchemaCacheSize))
-	AccelerateUserCreationUpdate = atomic.NewBool(DefTiDBAccelerateUserCreationUpdate)
+	AccelerateUserCreationUpdate = &defaultKeyspaceVars.AccelerateUserCreationUpdate
 
 	CircuitBreakerPDMetadataErrorRateThresholdRatio = atomic.NewFloat64(0.0)
 
 	AdvancerCheckPointLagLimit = atomic.NewDuration(DefTiDBAdvancerCheckPointLagLimit)
-	EnableBindingUsage         = atomic.NewBool(DefTiDBEnableBindingUsage)
+	EnableBindingUsage         = &defaultKeyspaceVars.EnableBindingUsage
 
 	// ConnectAttrsSize is the max aggregate byte size of connection attributes allowed per connection.
 	// Corresponds to performance_schema_session_connect_attrs_size. Default 4096.

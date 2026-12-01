@@ -2404,7 +2404,7 @@ func (b *PlanBuilder) getFullAnalyzeColumnsInfo(
 
 	switch columnChoice {
 	case ast.DefaultChoice:
-		columnOptions := vardef.AnalyzeColumnOptions.Load()
+		columnOptions := b.ctx.GetSessionVars().GetKeyspaceVars().AnalyzeColumnOptions.Load()
 		switch columnOptions {
 		case ast.AllColumns.String():
 			return tbl.TableInfo.Columns, nil, nil
@@ -3088,7 +3088,7 @@ func (b *PlanBuilder) appendAnalyzeVersionOverwriteWarning() {
 func (b *PlanBuilder) buildAnalyzeTable(as *ast.AnalyzeTableStmt, opts map[ast.AnalyzeOptionType]uint64, version int) (base.Plan, error) {
 	p := Analyze{Opts: opts}.Init(b.ctx, b.getSelectOffset())
 	p.OptionsMap = make(map[int64]V2AnalyzeOptions)
-	usePersistedOptions := vardef.PersistAnalyzeOptions.Load()
+	usePersistedOptions := b.ctx.GetSessionVars().GetKeyspaceVars().PersistAnalyzeOptions.Load()
 
 	// Construct tasks for each table.
 	for _, tbl := range as.TableNames {
@@ -3310,7 +3310,7 @@ func (b *PlanBuilder) buildAnalyze(as *ast.AnalyzeTableStmt) (base.Plan, error) 
 	if err != nil {
 		return nil, err
 	}
-	if bits, explicit := stmtOpts[ast.AnalyzeOptNDVRate]; explicit && math.Float64frombits(bits) < 1 && vardef.AnalyzeSampledNDVThreshold.Load() == 0 {
+	if bits, explicit := stmtOpts[ast.AnalyzeOptNDVRate]; explicit && math.Float64frombits(bits) < 1 && b.ctx.GetSessionVars().GetKeyspaceVars().AnalyzeSampledNDVThreshold.Load() == 0 {
 		return nil, errors.Errorf("sampled NDV is disabled because %s is 0", vardef.TiDBAnalyzeSampledNDVThreshold)
 	}
 	// These options are the fallback used when tidb_persist_analyze_options is

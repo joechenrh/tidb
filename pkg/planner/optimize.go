@@ -150,7 +150,8 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 	sessVars := sctx.GetSessionVars()
 	pctx := sctx.GetPlanCtx()
 
-	if !sessVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
+	ksVars := sessVars.GetKeyspaceVars()
+	if !sessVars.InRestrictedSQL && (ksVars.RestrictedReadOnly.Load() || ksVars.SuperReadOnly.Load()) {
 		allowed, err := allowInReadOnlyMode(pctx, node.Node)
 		if err != nil {
 			return nil, nil, err

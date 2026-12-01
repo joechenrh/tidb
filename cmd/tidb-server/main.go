@@ -1303,11 +1303,11 @@ func printInfo() {
 
 func runMultiKeyspaceServer() {
 	cfg := config.GetGlobalConfig()
-	ksMgr := multiks.NewManager(multiks.ConfigFromGlobal())
-	mkDriver := server.NewMultiKeyspaceDriver(ksMgr)
+	podRuntime := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
+	mkDriver := server.NewMultiKeyspaceDriver(podRuntime.Manager())
 	svr, err := server.NewServer(cfg, mkDriver)
 	if err != nil {
-		ksMgr.Close()
+		podRuntime.Close()
 		log.Fatal("failed to create multi-keyspace server", zap.Error(err), zap.Stack("stack"))
 	}
 
@@ -1318,7 +1318,7 @@ func runMultiKeyspaceServer() {
 		resourcemanager.InstanceResourceManager.Stop()
 		drainClientWait := time.Duration(cfg.GracefulCloseConnectionsTimeout) * time.Second
 		svr.DrainClients(drainClientWait, time.Second)
-		ksMgr.Close()
+		podRuntime.Close()
 		disk.CleanUp()
 		closeStmtSummary()
 		cgmon.StopCgroupMonitor()

@@ -318,6 +318,7 @@ func TestAuditScopedInstancePlanCacheLimitsAndKeyspaceIncarnations(t *testing.T)
 	// Incarnation 1 of "sandbox_ks" (KeyspaceID=10) vs Incarnation 2 of "sandbox_ks" (KeyspaceID=11)
 	st1, err := mockstore.NewMockStore(
 		mockstore.WithStoreType(mockstore.MockTiKV),
+		mockstore.WithPath(t.TempDir()),
 		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
 			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 10},
 			Name:     "sandbox_ks",
@@ -328,6 +329,7 @@ func TestAuditScopedInstancePlanCacheLimitsAndKeyspaceIncarnations(t *testing.T)
 	defer func() { _ = st1.Close() }()
 	st2, err := mockstore.NewMockStore(
 		mockstore.WithStoreType(mockstore.MockTiKV),
+		mockstore.WithPath(t.TempDir()),
 		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
 			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 11},
 			Name:     "sandbox_ks",

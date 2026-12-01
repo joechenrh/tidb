@@ -124,6 +124,7 @@ type InfoSyncer struct {
 var (
 	globalInfoSyncer      atomic.Pointer[InfoSyncer]
 	keyspaceInfoSyncers   sync.Map // keyspace string -> *InfoSyncer
+	affinityInitOnce      sync.Once
 	defaultSessionMgrMu   sync.RWMutex
 	defaultSessionManager sessmgr.Manager
 )
@@ -135,6 +136,9 @@ func SetDefaultSessionManager(manager sessmgr.Manager) {
 	defaultSessionMgrMu.Lock()
 	defaultSessionManager = manager
 	defaultSessionMgrMu.Unlock()
+	if g := globalInfoSyncer.Load(); g != nil {
+		g.SetSessionManager(manager)
+	}
 }
 
 // ClearDefaultSessionManager clears the process-wide fallback SessionManager if
@@ -145,6 +149,9 @@ func ClearDefaultSessionManager(manager sessmgr.Manager) {
 		defaultSessionManager = nil
 	}
 	defaultSessionMgrMu.Unlock()
+	if g := globalInfoSyncer.Load(); g != nil && g.GetSessionManager() == manager {
+		g.SetSessionManager(nil)
+	}
 }
 
 func getDefaultSessionManager() sessmgr.Manager {
@@ -154,32 +161,29 @@ func getDefaultSessionManager() sessmgr.Manager {
 	return sm
 }
 
-// GetInfoSyncerByKeyspace returns the InfoSyncer registered for the given keyspace,
-// falling back to globalInfoSyncer if not found.
+// GetInfoSyncerByKeyspace returns the InfoSyncer registered for the given keyspace.
+// In multi-keyspace pool mode, missing or unhydrated named keyspace lookups
+// Fail-Closed instead of falling back to another tenant's globalInfoSyncer.
 func GetInfoSyncerByKeyspace(ks string) (*InfoSyncer, error) {
 	if ks != "" {
 		if v, ok := keyspaceInfoSyncers.Load(ks); ok {
 			return v.(*InfoSyncer), nil
+		}
+		if config.GetGlobalConfig().MultiKeyspace.Enabled {
+			return nil, errors.Errorf("infoSyncer for keyspace %q is not hydrated", ks)
 		}
 	}
 	return getGlobalInfoSyncer()
 }
 
 // RemoveKeyspaceInfoSyncer unregisters a keyspace's InfoSyncer on runtime eviction
-// and rotates globalInfoSyncer away from it if it was the fallback global entry.
+// and clears globalInfoSyncer if it pointed to this instance.
 func RemoveKeyspaceInfoSyncer(ks string, is *InfoSyncer) {
 	if ks != "" {
 		keyspaceInfoSyncers.CompareAndDelete(ks, is)
 	}
-	if is != nil && globalInfoSyncer.CompareAndSwap(is, nil) {
-		keyspaceInfoSyncers.Range(func(_, v any) bool {
-			if candidate, ok := v.(*InfoSyncer); ok && candidate != nil && candidate != is {
-				if globalInfoSyncer.CompareAndSwap(nil, candidate) {
-					return false
-				}
-			}
-			return true
-		})
+	if is != nil {
+		globalInfoSyncer.CompareAndSwap(is, nil)
 	}
 }
 
@@ -214,6 +218,7 @@ type infoschemaMinTS interface {
 // multi-keyspace pool mode without overwriting an existing globalInfoSyncer.
 func NewKeyspaceInfoSyncer(
 	ctx context.Context,
+	keyspaceName string,
 	uuid string,
 	serverIDGetter func() uint64,
 	etcdCli, unprefixedEtcdCli *clientv3.Client,
@@ -223,7 +228,7 @@ func NewKeyspaceInfoSyncer(
 	infoCache infoschemaMinTS,
 	serverInfoOptions ...serverinfo.SyncerOption,
 ) (*InfoSyncer, error) {
-	return initInfoSyncer(ctx, uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, false, serverInfoOptions...)
+	return initInfoSyncer(ctx, keyspaceName, uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, false, serverInfoOptions...)
 }
 
 // GlobalInfoSyncerInit return a new InfoSyncer. It is exported for testing.
@@ -238,11 +243,12 @@ func GlobalInfoSyncerInit(
 	infoCache infoschemaMinTS,
 	serverInfoOptions ...serverinfo.SyncerOption,
 ) (*InfoSyncer, error) {
-	return initInfoSyncer(ctx, uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, true, serverInfoOptions...)
+	return initInfoSyncer(ctx, "", uuid, serverIDGetter, etcdCli, unprefixedEtcdCli, pdCli, pdHTTPCli, codec, skipRegisterToDashBoard, infoCache, true, serverInfoOptions...)
 }
 
 func initInfoSyncer(
 	ctx context.Context,
+	keyspaceName string,
 	uuid string,
 	serverIDGetter func() uint64,
 	etcdCli, unprefixedEtcdCli *clientv3.Client,
@@ -280,18 +286,56 @@ func initInfoSyncer(
 	is.initScheduleManager()
 	is.initTiFlashReplicaManager(codec)
 	is.initResourceManagerClient(pdCli)
-	if codec != nil && len(codec.GetKeyspace()) > 0 {
-		keyspaceInfoSyncers.Store(string(codec.GetKeyspace()), is)
+	if keyspaceName == "" && codec != nil && len(codec.GetKeyspace()) > 0 {
+		keyspaceName = string(codec.GetKeyspace())
+	}
+	hasKeyspace := keyspaceName != ""
+	if hasKeyspace {
+		keyspaceInfoSyncers.Store(keyspaceName, is)
 	}
 	if overwriteGlobal {
 		setGlobalInfoSyncer(is)
 		// Initialize affinity package
 		affinity.InitManager(is.pdHTTPCli)
-	} else if globalInfoSyncer.CompareAndSwap(nil, is) {
-		affinity.InitManager(is.pdHTTPCli)
+	} else {
+		if hasKeyspace {
+			if globalInfoSyncer.Load() == nil {
+				globalInfoSyncer.CompareAndSwap(nil, newPodSharedInfoSyncer(unprefixedEtcdCli, pdCli, pdHTTPCli))
+			}
+		} else {
+			globalInfoSyncer.CompareAndSwap(nil, is)
+		}
+		affinityInitOnce.Do(func() {
+			affinity.InitManager(is.pdHTTPCli)
+		})
 	}
 
 	return is, nil
+}
+
+// newPodSharedInfoSyncer creates a tenant-free Pod-level InfoSyncer backed only by
+// shared cluster transport clients (unprefixedEtcdCli, pdCli, pdHTTPCli). It holds
+// zero references to any tenant Domain, InfoCache, or keyspace-prefixed etcd client,
+// allowing cluster-wide PD HTTP / PlacementRule helpers to function while evicted
+// TenantRuntimes are garbage collected cleanly.
+func newPodSharedInfoSyncer(unprefixedEtcdCli *clientv3.Client, pdCli pd.Client, pdHTTPCli pdhttp.Client) *InfoSyncer {
+	podIS := &InfoSyncer{
+		etcdCli:           unprefixedEtcdCli,
+		unprefixedEtcdCli: unprefixedEtcdCli,
+		pdHTTPCli:         pdHTTPCli,
+		minStartTSPath:    fmt.Sprintf("%s/pod-shared", ServerMinStartTSPath),
+		tikvCodec:         tikv.NewCodecV1(tikv.ModeTxn),
+	}
+	if sm := getDefaultSessionManager(); sm != nil {
+		podIS.SetSessionManager(sm)
+	}
+	podIS.svrInfoSyncer = serverinfo.NewSyncer("pod-shared", func() uint64 { return 0 }, unprefixedEtcdCli, podIS)
+	podIS.initLabelRuleManager()
+	podIS.initPlacementManager()
+	podIS.initScheduleManager()
+	podIS.initTiFlashReplicaManager(podIS.tikvCodec)
+	podIS.initResourceManagerClient(pdCli)
+	return podIS
 }
 
 // Init creates a new etcd session and stores server info to etcd.

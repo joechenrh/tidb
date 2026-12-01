@@ -451,7 +451,7 @@ func updatePasswordValidationLength(s *SessionVars, length int32) error {
 	if err != nil {
 		return err
 	}
-	vardef.PasswordValidationLength.Store(length)
+	s.GetKeyspaceVars().PasswordValidationLength.Store(length)
 	return nil
 }
 

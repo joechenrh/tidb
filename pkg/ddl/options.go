@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -38,6 +39,8 @@ type Options struct {
 	SchemaLoader      SchemaLoader
 	EventPublishStore notifier.Store
 	ExtWorkloadMgr    extworkload.Manager
+	ThinMode          bool
+	KeyspaceVars      *vardef.KeyspaceVars
 }
 
 // WithEtcdClient specifies the `clientv3.Client` of DDL used to request the etcd service
@@ -93,5 +96,20 @@ func WithEventPublishStore(store notifier.Store) Option {
 func WithExternalWorkloadManager(manager extworkload.Manager) Option {
 	return func(options *Options) {
 		options.ExtWorkloadMgr = manager
+	}
+}
+
+// WithThinMode configures DDL for a lightweight tenant Domain inside a
+// multi-keyspace pool (avoiding global DXF/variable callback registrations).
+func WithThinMode(thin bool) Option {
+	return func(options *Options) {
+		options.ThinMode = thin
+	}
+}
+
+// WithKeyspaceVars binds tenant-isolated KeyspaceVars to the DDL subsystem.
+func WithKeyspaceVars(ksVars *vardef.KeyspaceVars) Option {
+	return func(options *Options) {
+		options.KeyspaceVars = ksVars
 	}
 }

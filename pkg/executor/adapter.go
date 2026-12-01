@@ -554,7 +554,7 @@ func (a *ExecStmt) getMaxExecutionTime() uint64 {
 	if stmtCtx.InInsertStmt || stmtCtx.InUpdateStmt || stmtCtx.InDeleteStmt {
 		// Non-transactional and batch DML can commit incrementally.
 		// Autocommit EXPLAIN ANALYZE DML commits before its result set is consumed.
-		batchDML := vars.BatchCommit || vardef.EnableBatchDML.Load() && vars.DMLBatchSize > 0 && !vars.InTxn() &&
+		batchDML := vars.BatchCommit || vars.GetKeyspaceVars().EnableBatchDML.Load() && vars.DMLBatchSize > 0 && !vars.InTxn() &&
 			((stmtCtx.InInsertStmt && vars.BatchInsert) ||
 				(stmtCtx.InDeleteStmt && vars.BatchDelete))
 		if vars.InNonTransactionalDML || batchDML || stmtCtx.InExplainStmt {
@@ -2102,7 +2102,7 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 		}
 
 		sessVars.StmtCtx.ExecSuccess = succ
-		globalRules := vardef.GlobalSlowLogRules.Load()
+		globalRules := sessVars.GetKeyspaceVars().GlobalSlowLogRules.Load()
 		slowItems = PrepareSlowLogItemsForRules(a.GoCtx, globalRules, sessVars)
 		// EffectiveFields is not empty (unique fields for this session including global rules),
 		// so we use these rules to decide whether to write the slow log.

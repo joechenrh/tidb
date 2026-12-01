@@ -1929,6 +1929,23 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// InMultiKSThinMode reports whether this session belongs to a lightweight
+	// tenant Domain inside a multi-keyspace TiDB pool.
+	InMultiKSThinMode bool
+
+	// KeyspaceVars points to the owning tenant Domain's isolated KeyspaceVars
+	// (or vardef.DefaultKeyspaceVars() in classic single-tenant mode).
+	KeyspaceVars *vardef.KeyspaceVars
+}
+
+// GetKeyspaceVars returns the tenant-scoped KeyspaceVars bound to this session,
+// falling back to vardef.DefaultKeyspaceVars() when unbound (e.g. unit tests).
+func (s *SessionVars) GetKeyspaceVars() *vardef.KeyspaceVars {
+	if s != nil && s.KeyspaceVars != nil {
+		return s.KeyspaceVars
+	}
+	return vardef.DefaultKeyspaceVars()
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.
@@ -2575,7 +2592,8 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 	vars.MemTracker = memory.NewTracker(memory.LabelForSession, vars.MemQuotaQuery)
 	vars.MemTracker.IsRootTrackerOfSess = true
 	vars.MemTracker.Killer = &vars.SQLKiller
-	vars.StatsLoadSyncWait.Store(vardef.StatsLoadSyncWait.Load())
+	vars.KeyspaceVars = vardef.DefaultKeyspaceVars()
+	vars.StatsLoadSyncWait.Store(vars.KeyspaceVars.StatsLoadSyncWait.Load())
 	vars.UseHashJoinV2 = joinversion.IsOptimizedVersion(vardef.DefTiDBHashJoinVersion)
 	vars.SlowLogRules = slowlogrule.NewSessionSlowLogRules(nil)
 
@@ -3010,15 +3028,23 @@ func (s *SessionVars) SetPrepareStmtDedupCache(key string, val any) {
 	s.prepareStmtDedupCache.Put(planCacheStmtKey(key), val)
 }
 
-// AddPreparedStmt adds prepareStmt to current session and count in global.
+// AddPreparedStmt adds prepareStmt to current session and count in global/keyspace.
 func (s *SessionVars) AddPreparedStmt(stmtID uint32, stmt any) error {
 	if s.PreparedStmts == nil {
 		s.PreparedStmts = make(map[uint32]any)
 	}
 	if _, exists := s.PreparedStmts[stmtID]; !exists {
-		maxPreparedStmtCount := vardef.MaxPreparedStmtCountValue.Load()
+		ksVars := s.GetKeyspaceVars()
+		maxPreparedStmtCount := ksVars.MaxPreparedStmtCountValue.Load()
+		if s.InMultiKSThinMode {
+			ksCount := ksVars.PreparedStmtCount.Add(1)
+			if maxPreparedStmtCount >= 0 && ksCount > maxPreparedStmtCount {
+				ksVars.PreparedStmtCount.Add(-1)
+				return ErrMaxPreparedStmtCountReached.GenWithStackByArgs(maxPreparedStmtCount)
+			}
+		}
 		newPreparedStmtCount := atomic.AddInt64(&PreparedStmtCount, 1)
-		if maxPreparedStmtCount >= 0 && newPreparedStmtCount > maxPreparedStmtCount {
+		if !s.InMultiKSThinMode && maxPreparedStmtCount >= 0 && newPreparedStmtCount > maxPreparedStmtCount {
 			atomic.AddInt64(&PreparedStmtCount, -1)
 			return ErrMaxPreparedStmtCountReached.GenWithStackByArgs(maxPreparedStmtCount)
 		}
@@ -3028,22 +3054,28 @@ func (s *SessionVars) AddPreparedStmt(stmtID uint32, stmt any) error {
 	return nil
 }
 
-// RemovePreparedStmt removes preparedStmt from current session and decrease count in global.
+// RemovePreparedStmt removes preparedStmt from current session and decrease count in global/keyspace.
 func (s *SessionVars) RemovePreparedStmt(stmtID uint32) {
 	_, exists := s.PreparedStmts[stmtID]
 	if !exists {
 		return
 	}
 	delete(s.PreparedStmts, stmtID)
+	if s.InMultiKSThinMode {
+		s.GetKeyspaceVars().PreparedStmtCount.Add(-1)
+	}
 	afterMinus := atomic.AddInt64(&PreparedStmtCount, -1)
 	metrics.PreparedStmtGauge.Set(float64(afterMinus))
 }
 
-// WithdrawAllPreparedStmt remove all preparedStmt in current session and decrease count in global.
+// WithdrawAllPreparedStmt remove all preparedStmt in current session and decrease count in global/keyspace.
 func (s *SessionVars) WithdrawAllPreparedStmt() {
 	psCount := len(s.PreparedStmts)
 	if psCount == 0 {
 		return
+	}
+	if s.InMultiKSThinMode {
+		s.GetKeyspaceVars().PreparedStmtCount.Add(-int64(psCount))
 	}
 	afterMinus := atomic.AddInt64(&PreparedStmtCount, -int64(psCount))
 	metrics.PreparedStmtGauge.Set(float64(afterMinus))

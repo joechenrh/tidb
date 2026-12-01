@@ -367,12 +367,39 @@ type SysVar struct {
 	// If the global variable has the global config name,
 	// it should store the global config into PD(etcd) too when set global variable.
 	GlobalConfigName string
+	// KeyspaceScopedHook marks a SysVar whose SetGlobal/GetGlobal hooks operate
+	// exclusively on tenant-isolated state (such as SessionVars.KeyspaceVars or
+	// SessionVars itself) rather than process-wide singletons, making it safe to
+	// execute in multi-keyspace pool (thin) mode.
+	KeyspaceScopedHook bool
 	// RequireDynamicPrivileges is a function to return a dynamic privilege list to check the set sysvar privilege
 	RequireDynamicPrivileges func(isGlobal bool, sem bool) []string
 }
 
+// AllowThinGlobalWrite reports whether SET GLOBAL is safe and permitted for
+// this system variable inside a multi-keyspace shared pool (thin mode).
+// Physical Pod / instance-scoped variables, PD GlobalConfig variables, and
+// unmigrated process-global hooks are strictly rejected (Fail-Closed).
+func (sv *SysVar) AllowThinGlobalWrite() bool {
+	if sv == nil || !sv.HasGlobalScope() || sv.HasInstanceScope() || sv.GlobalConfigName != "" {
+		return false
+	}
+	if sv.SetGlobal == nil || sv.KeyspaceScopedHook {
+		return true
+	}
+	// Dual-scope (GLOBAL | SESSION) variables persist into the tenant's
+	// mysql.global_variables and propagate to new tenant sessions via
+	// Domain.sysVarCache without invoking process-wide SetGlobal hooks.
+	return sv.HasSessionScope()
+}
+
 // GetGlobalFromHook calls the GetSession func if it exists.
 func (sv *SysVar) GetGlobalFromHook(ctx context.Context, s *SessionVars) (string, error) {
+	if s != nil && s.InMultiKSThinMode && sv.HasGlobalScope() && !sv.HasInstanceScope() && sv.GlobalConfigName == "" && sv.SetGlobal != nil && !sv.KeyspaceScopedHook && sv.HasSessionScope() {
+		if s.GlobalVarsAccessor != nil {
+			return s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name)
+		}
+	}
 	// Call the Getter if there is one defined.
 	if sv.GetGlobal != nil {
 		val, err := sv.GetGlobal(ctx, s)
@@ -445,7 +472,12 @@ func (sv *SysVar) SetSessionFromHook(s *SessionVars, val string) error {
 // SetGlobalFromHook calls the SetGlobal func if it exists.
 func (sv *SysVar) SetGlobalFromHook(ctx context.Context, s *SessionVars, val string, skipAliases bool) error {
 	if sv.SetGlobal != nil {
-		return sv.SetGlobal(ctx, s, val)
+		if s == nil || !s.InMultiKSThinMode || sv.KeyspaceScopedHook {
+			return sv.SetGlobal(ctx, s, val)
+		}
+		if sv.Name == vardef.TiDBRedactLog {
+			s.EnableRedactLog = val
+		}
 	}
 
 	// Call the SetGlobalSysVarOnly function on all the aliases for this sysVar

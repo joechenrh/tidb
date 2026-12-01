@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/util"
@@ -105,6 +106,15 @@ func (do *Domain) initThinGuardrails() {
 // keyspace runtime inside a multi-keyspace TiDB pool.
 func (do *Domain) IsThinMode() bool {
 	return do != nil && do.thinMode
+}
+
+// KeyspaceVars returns the tenant-scoped KeyspaceVars owned by this Domain, or
+// vardef.DefaultKeyspaceVars() when unset.
+func (do *Domain) KeyspaceVars() *vardef.KeyspaceVars {
+	if do != nil && do.ksVars != nil {
+		return do.ksVars
+	}
+	return vardef.DefaultKeyspaceVars()
 }
 
 // KeyspaceMemTracker returns the aggregate per-keyspace root memory tracker in
@@ -526,7 +536,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 				if !event.All && len(event.UserList) == 0 {
 					continue
 				}
-				err := privReloadEvent(do.privHandle, &event)
+				err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
 				metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 				if err != nil {
 					logutil.BgLogger().Error("load privilege failed", zap.Error(err))
@@ -556,7 +566,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					if privWatchCh != nil {
 						event = do.batchReadMoreData(privWatchCh, event)
 					}
-					err := privReloadEvent(do.privHandle, &event)
+					err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
 					metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 					if err != nil {
 						logutil.BgLogger().Error("load privilege failed", zap.Error(err))
@@ -625,7 +635,7 @@ func (do *Domain) LoadPrivilegeThin() error {
 				continue
 			}
 
-			err := privReloadEvent(do.privHandle, &event)
+			err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
 			metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 			if err != nil {
 				logutil.BgLogger().Error("load privilege failed", zap.Error(err))

@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/asyncload"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -368,7 +367,7 @@ func RequestLoadStats(ctx base.PlanContext, neededHistItems []model.StatsLoadIte
 	err := domain.GetDomain(ctx).StatsHandle().SendLoadRequests(stmtCtx, neededHistItems, timeout)
 	if err != nil {
 		stmtCtx.IsSyncStatsFailed = true
-		if vardef.StatsLoadPseudoTimeout.Load() {
+		if ctx.GetSessionVars().GetKeyspaceVars().StatsLoadPseudoTimeout.Load() {
 			stmtCtx.SetSkipPlanCache(skipPlanCacheReasonSyncLoadFallback)
 			logutil.ErrVerboseLogger().Warn("RequestLoadStats failed", zap.Error(err))
 			stmtCtx.AppendWarning(err)
@@ -393,7 +392,7 @@ func SyncWaitStatsLoad(plan base.LogicalPlan) error {
 	err := domain.GetDomain(plan.SCtx()).StatsHandle().SyncWaitStatsLoad(stmtCtx)
 	if err != nil {
 		stmtCtx.IsSyncStatsFailed = true
-		if vardef.StatsLoadPseudoTimeout.Load() {
+		if plan.SCtx().GetSessionVars().GetKeyspaceVars().StatsLoadPseudoTimeout.Load() {
 			stmtCtx.SetSkipPlanCache(skipPlanCacheReasonSyncLoadFallback)
 			logutil.ErrVerboseLogger().Warn("SyncWaitStatsLoad failed", zap.Error(err))
 			stmtCtx.AppendWarning(err)

@@ -849,18 +849,21 @@ func (info *resourceOptionsInfo) loadResourceOptions(userResource []*ast.Resourc
 	return nil
 }
 
-func whetherSavePasswordHistory(plOptions *passwordOrLockOptionsInfo) bool {
+func whetherSavePasswordHistory(plOptions *passwordOrLockOptionsInfo, ksVars *vardef.KeyspaceVars) bool {
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
 	var passwdSaveNum, passwdSaveTime int64
 	// If the user specifies a default, read the global variable.
 	if plOptions.passwordHistoryChange && plOptions.passwordHistory != notSpecified {
 		passwdSaveNum = plOptions.passwordHistory
 	} else {
-		passwdSaveNum = vardef.PasswordHistory.Load()
+		passwdSaveNum = ksVars.PasswordHistory.Load()
 	}
 	if plOptions.passwordReuseIntervalChange && plOptions.passwordReuseInterval != notSpecified {
 		passwdSaveTime = plOptions.passwordReuseInterval
 	} else {
-		passwdSaveTime = vardef.PasswordReuseInterval.Load()
+		passwdSaveTime = ksVars.PasswordReuseInterval.Load()
 	}
 	return passwdSaveTime > 0 || passwdSaveNum > 0
 }
@@ -1163,7 +1166,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 	sqlPasswordHistory := new(strings.Builder)
 	passwordInit := true
 	// Get changed user password reuse info.
-	savePasswdHistory := whetherSavePasswordHistory(plOptions)
+	savePasswdHistory := whetherSavePasswordHistory(plOptions, e.Ctx().GetSessionVars().GetKeyspaceVars())
 	sqlTemplate := "INSERT INTO %n.%n (Host, User, authentication_string, plugin, user_attributes, Account_locked, Token_issuer, Password_expired, Password_lifetime, Max_user_connections, Password_reuse_time, Password_reuse_history) VALUES "
 	valueTemplate := "(%?, %?, %?, %?, %?, %?, %?, %?, %?, %?"
 
@@ -1352,7 +1355,10 @@ func isRole(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name, host str
 	return len(rows) > 0, nil
 }
 
-func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name string, host string, plOptions *passwordOrLockOptionsInfo) (pRI *passwordReuseInfo, err error) {
+func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name string, host string, plOptions *passwordOrLockOptionsInfo, ksVars *vardef.KeyspaceVars) (pRI *passwordReuseInfo, err error) {
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
 	res := &passwordReuseInfo{notSpecified, notSpecified}
 	sql := new(strings.Builder)
 	sqlescape.MustFormatSQL(sql, `SELECT Password_reuse_history,Password_reuse_time FROM %n.%n WHERE User=%? AND Host=%?;`,
@@ -1370,12 +1376,12 @@ func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, 
 		if !row.IsNull(0) {
 			res.passwordHistory = int64(row.GetUint64(0))
 		} else {
-			res.passwordHistory = vardef.PasswordHistory.Load()
+			res.passwordHistory = ksVars.PasswordHistory.Load()
 		}
 		if !row.IsNull(1) {
 			res.passwordReuseInterval = int64(row.GetUint64(1))
 		} else {
-			res.passwordReuseInterval = vardef.PasswordReuseInterval.Load()
+			res.passwordReuseInterval = ksVars.PasswordReuseInterval.Load()
 		}
 	}
 	if plOptions.passwordHistoryChange {
@@ -1383,7 +1389,7 @@ func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, 
 		if plOptions.passwordHistory != notSpecified {
 			res.passwordHistory = plOptions.passwordHistory
 		} else {
-			res.passwordHistory = vardef.PasswordHistory.Load()
+			res.passwordHistory = ksVars.PasswordHistory.Load()
 		}
 	}
 	if plOptions.passwordReuseIntervalChange {
@@ -1391,7 +1397,7 @@ func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, 
 		if plOptions.passwordReuseInterval != notSpecified {
 			res.passwordReuseInterval = plOptions.passwordReuseInterval
 		} else {
-			res.passwordReuseInterval = vardef.PasswordReuseInterval.Load()
+			res.passwordReuseInterval = ksVars.PasswordReuseInterval.Load()
 		}
 	}
 	return res, nil
@@ -1648,7 +1654,7 @@ func checkPasswordReusePolicy(ctx context.Context, sqlExecutor sqlexec.SQLExecut
 		return nil
 	}
 	// read password reuse info from mysql.user and global variables.
-	passwdReuseInfo, err := getUserPasswordLimit(ctx, sqlExecutor, userDetail.user, userDetail.host, userDetail.pLI)
+	passwdReuseInfo, err := getUserPasswordLimit(ctx, sqlExecutor, userDetail.user, userDetail.host, userDetail.pLI, sctx.GetSessionVars().GetKeyspaceVars())
 	if err != nil {
 		return err
 	}

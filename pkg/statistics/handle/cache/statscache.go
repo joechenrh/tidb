@@ -300,7 +300,9 @@ func (s *StatsCacheImpl) replace(newCache *StatsCache) {
 
 // UpdateStatsCache updates the cache with the new cache.
 func (s *StatsCacheImpl) UpdateStatsCache(cacheUpdate types.CacheUpdate) {
-	if enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota; enableQuota {
+	enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota &&
+		!config.GetGlobalConfig().MultiKeyspace.Enabled
+	if enableQuota {
 		s.Load().Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
 	} else {
 		// TODO: remove this branch because we will always enable quota.

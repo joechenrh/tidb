@@ -1517,7 +1517,7 @@ func initMaterializedViewReorgMetaFromVariables(job *model.Job, sctx sessionctx.
 	if sv, ok := sessionVars.GetSystemVar(vardef.TiDBDDLReorgBatchSize); ok {
 		m.SetBatchSize(variable.TidbOptInt(sv, 0))
 	}
-	m.SetMaxWriteSpeed(int(vardef.DDLReorgMaxWriteSpeed.Load()))
+	m.SetMaxWriteSpeed(int(sessionVars.GetKeyspaceVars().DDLReorgMaxWriteSpeed.Load()))
 	job.ReorgMeta = m
 	return nil
 }

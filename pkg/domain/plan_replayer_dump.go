@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/util"
@@ -589,8 +588,9 @@ func dumpSQLs(execStmts []ast.StmtNode, zw *zip.Writer) error {
 
 func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, zw *zip.Writer) error {
 	varMap := make(map[string]string)
+	enableNoop := sessionVars.GetKeyspaceVars().EnableNoopVariables.Load()
 	for _, v := range variable.GetSysVars() {
-		if v.IsNoop && !vardef.EnableNoopVariables.Load() {
+		if v.IsNoop && !enableNoop {
 			continue
 		}
 		if infoschema.SysVarHiddenForSem(sctx, v.Name) {

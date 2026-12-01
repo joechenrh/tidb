@@ -415,7 +415,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 			}
 			for i := range chk.NumRows() {
 				row := chk.GetRow(i)
-				if strings.Contains(row.GetString(3), "idx_status") {
+				if strings.Contains(row.GetString(3), "idx_status") || strings.Contains(row.GetString(0), "Selection") {
 					explainEstRows = row.GetString(1)
 				}
 			}

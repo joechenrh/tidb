@@ -152,7 +152,7 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		}
 	}
 
-	if sysVar.IsNoop && !vardef.EnableNoopVariables.Load() {
+	if sysVar.IsNoop && !sessionVars.GetKeyspaceVars().EnableNoopVariables.Load() {
 		// The variable is a noop. For compatibility we allow it to still
 		// be changed, but we append a warning since users might be expecting
 		// something that's not going to happen.

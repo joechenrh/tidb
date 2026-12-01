@@ -71,7 +71,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
 	"github.com/pingcap/tidb/pkg/planner/util/partitionpruning"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
@@ -1912,7 +1911,7 @@ func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourc
 	if tbl.Meta().TableCacheStatusType == model.TableCacheStatusEnable {
 		cachedTable := tbl.(table.CachedTable)
 		// Determine whether the cache can be used.
-		leaseDuration := time.Duration(vardef.TableCacheLease.Load()) * time.Second
+		leaseDuration := time.Duration(vars.GetKeyspaceVars().TableCacheLease.Load()) * time.Second
 		cacheData, loading := cachedTable.TryReadFromCache(startTS, leaseDuration)
 		if cacheData != nil {
 			vars.StmtCtx.ReadFromTableCache = true
@@ -3639,7 +3638,7 @@ const minNDVRate = 0.05
 // rows from the rows selected for NDV, so the rate covers sampleRate, or with
 // a fixed sample size that many rows. It also reports whether it raised the rate.
 func (b *executorBuilder) chooseNDVRate(task plannercore.AnalyzeColumnsTask, opts map[ast.AnalyzeOptionType]uint64, count int64, sampleRate float64) (float64, bool) {
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
+	threshold := b.sctx.GetSessionVars().GetKeyspaceVars().AnalyzeSampledNDVThreshold.Load()
 	rate := math.Float64frombits(opts[ast.AnalyzeOptNDVRate])
 	// 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
 	if threshold == 0 || rate >= 1 {
@@ -6678,7 +6677,7 @@ func (b *executorBuilder) getCacheTable(tblInfo *model.TableInfo, startTS uint64
 		return nil
 	}
 	sessVars := b.sctx.GetSessionVars()
-	leaseDuration := time.Duration(vardef.TableCacheLease.Load()) * time.Second
+	leaseDuration := time.Duration(sessVars.GetKeyspaceVars().TableCacheLease.Load()) * time.Second
 	cacheData, loading := tbl.(table.CachedTable).TryReadFromCache(startTS, leaseDuration)
 	if cacheData != nil {
 		sessVars.StmtCtx.ReadFromTableCache = true

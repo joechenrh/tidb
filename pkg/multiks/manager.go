@@ -30,8 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
 	kvstore "github.com/pingcap/tidb/pkg/store"
-	"github.com/pingcap/tidb/pkg/store/copr"
-	"github.com/pingcap/tidb/pkg/store/driver"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -131,8 +130,7 @@ type StatusSnapshot struct {
 
 type runtimeEntry struct {
 	keyspace        string
-	store           kv.Storage
-	dom             *domain.Domain
+	tenant          *TenantRuntime
 	activeConns     int64
 	hydratedAt      time.Time
 	hydrateDuration time.Duration
@@ -160,14 +158,19 @@ func (h *Handle) Keyspace() string {
 	return h.entry.keyspace
 }
 
+// TenantRuntime returns the cohesive TenantRuntime container for this keyspace.
+func (h *Handle) TenantRuntime() *TenantRuntime {
+	return h.entry.tenant
+}
+
 // Store returns the keyspace's kv.Storage.
 func (h *Handle) Store() kv.Storage {
-	return h.entry.store
+	return h.entry.tenant.Store()
 }
 
 // Domain returns the keyspace's thin *domain.Domain.
 func (h *Handle) Domain() *domain.Domain {
-	return h.entry.dom
+	return h.entry.tenant.Domain()
 }
 
 // Release decrements the keyspace's active connection count.
@@ -196,8 +199,9 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 }
 
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
-// co-hosted keyspace runtimes inside a single TiDB server process.
+// co-hosted TenantRuntimes inside a single PodRuntime.
 type Manager struct {
+	pod            *PodRuntime
 	cfg            Config
 	hydrateFn      HydrateFunc
 	closeRuntimeFn CloseRuntimeFunc
@@ -248,11 +252,24 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	for _, opt := range opts {
 		opt(m)
 	}
+	if m.pod == nil {
+		m.pod = &PodRuntime{
+			cfg:                 cfg,
+			newCollationEnabled: collate.NewCollationEnabled(),
+			mdlEnabled:          true,
+			mgr:                 m,
+		}
+	}
 	if m.cfg.IdleTimeout > 0 || m.cfg.DDLIdleTimeout > 0 {
 		m.wg.Add(1)
 		go m.sweepLoop()
 	}
 	return m
+}
+
+// PodRuntime returns the owning PodRuntime container for this Manager.
+func (m *Manager) PodRuntime() *PodRuntime {
+	return m.pod
 }
 
 func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
@@ -420,8 +437,7 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			now := time.Now()
 			entry := &runtimeEntry{
 				keyspace:        keyspaceName,
-				store:           store,
-				dom:             dom,
+				tenant:          newTenantRuntime(m.pod, keyspaceName, store, dom, now, elapsed),
 				activeConns:     0,
 				hydratedAt:      now,
 				hydrateDuration: elapsed,
@@ -510,10 +526,12 @@ func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) int {
 	m.mu.Lock()
 	doms := make([]*domain.Domain, 0, len(m.entries))
 	for _, entry := range m.entries {
-		if entry.evicting || entry.dom == nil {
+		if entry.evicting || entry.tenant == nil {
 			continue
 		}
-		doms = append(doms, entry.dom)
+		if dom := entry.tenant.Domain(); dom != nil {
+			doms = append(doms, dom)
+		}
 	}
 	m.mu.Unlock()
 
@@ -574,7 +592,9 @@ func (m *Manager) closeEvicted(entry *runtimeEntry, reason string, done chan str
 		}
 	}()
 	start := time.Now()
-	m.closeRuntimeFn(entry.store, entry.dom)
+	if entry.tenant != nil {
+		entry.tenant.close(m.closeRuntimeFn)
+	}
 	m.totalEvictions.Add(1)
 	logutil.BgLogger().Info("evicted thin keyspace runtime",
 		zap.String("keyspace", entry.keyspace),
@@ -601,9 +621,11 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 			ddlState                 string
 			activeQ, rejectedQ, memB int64
 		)
-		if e.dom != nil {
-			ddlState = e.dom.ThinDDLState()
-			activeQ, rejectedQ, memB = e.dom.ThinMetrics()
+		if e.tenant != nil {
+			if dom := e.tenant.Domain(); dom != nil {
+				ddlState = dom.ThinDDLState()
+				activeQ, rejectedQ, memB = dom.ThinMetrics()
+			}
 		}
 		st := RuntimeStatus{
 			Keyspace:         e.keyspace,
@@ -646,8 +668,10 @@ func (m *Manager) SetOnHydrateHook(fn func(keyspace string, dom *domain.Domain))
 	var existing []pair
 	if fn != nil {
 		for ks, e := range m.entries {
-			if !e.evicting && e.dom != nil {
-				existing = append(existing, pair{ks: ks, dom: e.dom})
+			if !e.evicting && e.tenant != nil {
+				if dom := e.tenant.Domain(); dom != nil {
+					existing = append(existing, pair{ks: ks, dom: dom})
+				}
 			}
 		}
 	}
@@ -673,22 +697,22 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	var chosen *runtimeEntry
 	switch {
 	case keyspaceName != "":
-		if e, ok := m.entries[keyspaceName]; ok && !e.evicting && e.dom != nil {
+		if e, ok := m.entries[keyspaceName]; ok && !e.evicting && e.tenant != nil && e.tenant.Domain() != nil {
 			chosen = e
 		}
 	case keyspaceID != 0:
 		for _, e := range m.entries {
-			if e.evicting || e.dom == nil || e.store == nil {
+			if e.evicting || e.tenant == nil || e.tenant.Domain() == nil {
 				continue
 			}
-			if codec := e.store.GetCodec(); codec != nil && uint32(codec.GetKeyspaceID()) == keyspaceID {
+			if e.tenant.KeyspaceID() == keyspaceID {
 				chosen = e
 				break
 			}
 		}
 	default:
 		for _, e := range m.entries {
-			if !e.evicting && e.dom != nil {
+			if !e.evicting && e.tenant != nil && e.tenant.Domain() != nil {
 				chosen = e
 				break
 			}
@@ -702,9 +726,17 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	return &Handle{mgr: m, entry: chosen}, true
 }
 
-// Close stops background sweeping, closes all hydrated keyspace runtimes, and
-// releases shared cluster transports when using the production hydrator.
+// Close stops background sweeping, closes all hydrated TenantRuntimes, and
+// releases Pod-level shared infrastructure when using the production hydrator.
 func (m *Manager) Close() {
+	if m.pod != nil {
+		m.pod.Close()
+		return
+	}
+	m.closeFromPod()
+}
+
+func (m *Manager) closeFromPod() {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -723,11 +755,11 @@ func (m *Manager) Close() {
 	m.wg.Wait()
 
 	for _, e := range toClose {
-		m.closeRuntimeFn(e.store, e.dom)
+		if e.tenant != nil {
+			e.tenant.close(m.closeRuntimeFn)
+		}
 	}
-	if !m.customHydrator {
-		copr.CloseSharedCoprCache()
-		kvstore.CloseSharedEtcdClients()
-		driver.CloseSharedTransports()
+	if m.pod != nil {
+		m.pod.releaseSharedInfra(m.customHydrator)
 	}
 }
