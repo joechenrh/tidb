@@ -132,10 +132,6 @@ import (
 var (
 	// NewInstancePlanCache creates a new instance level plan cache, this function is designed to avoid cycle-import.
 	NewInstancePlanCache func(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache
-	// NewScopedInstancePlanCache creates a keyspace-scoped view over a single
-	// process-wide shared InstancePlanCache, returning the view and a cleanup
-	// hook to purge the keyspace's cached plans upon eviction.
-	NewScopedInstancePlanCache func(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func())
 )
 
 const (
@@ -591,7 +587,9 @@ func (do *Domain) Close() {
 
 	do.sysSessionPool.Close()
 	do.dxfSessionPool.Close()
-	variable.UnregisterStatistics(do.BindingHandle())
+	if !do.thinMode {
+		variable.UnregisterStatistics(do.BindingHandle())
+	}
 	if do.thinMode {
 		if do.thinPlanCacheCleanup != nil {
 			do.thinPlanCacheCleanup()
@@ -1804,8 +1802,25 @@ func (do *Domain) InitBindingHandle() error {
 
 // LoadBindingHandle loads existing bindings without starting binding maintenance.
 func (do *Domain) LoadBindingHandle() error {
-	do.bindHandle.Store(bindinfo.NewBindingHandle(do.sysSessionPool))
+	do.bindHandle.Store(bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.thinMode))
 	return do.BindingHandle().LoadFromStorageToCache(true, false)
+}
+
+// ThinStatistics returns the tenant-scoped SHOW STATUS providers owned by this
+// thin Domain so status queries read per-keyspace values without touching the
+// process-wide variable.statisticsList slice.
+func (do *Domain) ThinStatistics() []variable.Statistics {
+	if do == nil || !do.thinMode {
+		return nil
+	}
+	var out []variable.Statistics
+	if bh := do.BindingHandle(); bh != nil {
+		out = append(out, bh)
+	}
+	if d := do.DDL(); d != nil {
+		out = append(out, d)
+	}
+	return out
 }
 
 // LoadBindingLoop loads bindings and periodically refreshes the cache. It only

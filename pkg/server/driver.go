@@ -30,24 +30,6 @@ type IDriver interface {
 	OpenCtx(connID uint64, capability uint32, collation uint8, dbname string, tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error)
 }
 
-// KeyspaceAwareDriver is an optional interface implemented by IDriver
-// implementations that route client connections to multiple keyspaces inside a
-// single TiDB server process.
-type KeyspaceAwareDriver interface {
-	IDriver
-	// OpenCtxForKeyspace opens a TiDBContext bound to the specified keyspace.
-	OpenCtxForKeyspace(
-		ctx context.Context,
-		keyspaceName string,
-		connID uint64,
-		capability uint32,
-		collation uint8,
-		dbname string,
-		tlsState *tls.ConnectionState,
-		extensions *extension.SessionExtensions,
-	) (*TiDBContext, error)
-}
-
 // PreparedStatement is the interface to use a prepared statement.
 type PreparedStatement interface {
 	// ID returns statement ID

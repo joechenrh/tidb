@@ -49,14 +49,14 @@ import (
 
 const keyspaceConnectAttr = "keyspace"
 
-// MultiKeyspaceDriver implements KeyspaceAwareDriver by lazily acquiring a thin
-// keyspace runtime from multiks.Manager for each incoming MySQL connection and
-// releasing it automatically when TiDBContext.Close runs.
+// MultiKeyspaceDriver implements IDriver by lazily acquiring a thin keyspace
+// runtime from multiks.Manager for each incoming MySQL connection and releasing
+// it automatically when TiDBContext.Close runs.
 type MultiKeyspaceDriver struct {
 	mgr *multiks.Manager
 }
 
-var _ KeyspaceAwareDriver = (*MultiKeyspaceDriver)(nil)
+var _ IDriver = (*MultiKeyspaceDriver)(nil)
 
 // NewMultiKeyspaceDriver creates a new MultiKeyspaceDriver backed by mgr.
 func NewMultiKeyspaceDriver(mgr *multiks.Manager) *MultiKeyspaceDriver {
@@ -76,7 +76,7 @@ func (d *MultiKeyspaceDriver) AttachServer(s *Server) {
 		return
 	}
 	d.mgr.SetOnHydrateHook(func(keyspace string, dom *domain.Domain) {
-		s.ensureDomainKeyspaceSessionManager(keyspace, dom)
+		s.attachDomainKeyspaceSessionManager(keyspace, dom)
 	})
 }
 
@@ -169,12 +169,7 @@ var (
 	_ sessmgr.NormalCloseKiller = (*keyspaceSessionManager)(nil)
 )
 
-func (s *Server) ensureDomainKeyspaceSessionManager(keyspace string, dom *domain.Domain) *keyspaceSessionManager {
-	if dom != nil && dom.InfoSyncer() != nil {
-		if existing, ok := dom.InfoSyncer().GetSessionManager().(*keyspaceSessionManager); ok && existing.server == s && existing.keyspace == keyspace && existing.dom == dom {
-			return existing
-		}
-	}
+func (s *Server) attachDomainKeyspaceSessionManager(keyspace string, dom *domain.Domain) sessmgr.Manager {
 	ksm := &keyspaceSessionManager{
 		server:   s,
 		keyspace: keyspace,
@@ -192,7 +187,12 @@ func (s *Server) newKeyspaceSessionManager(keyspace string, se sessionctx.Contex
 	if se != nil {
 		dom = domain.GetDomain(se)
 	}
-	return s.ensureDomainKeyspaceSessionManager(keyspace, dom)
+	if dom != nil && dom.InfoSyncer() != nil {
+		if sm := dom.InfoSyncer().GetSessionManager(); sm != nil && sm != s {
+			return sm
+		}
+	}
+	return s.attachDomainKeyspaceSessionManager(keyspace, dom)
 }
 
 func (m *keyspaceSessionManager) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {

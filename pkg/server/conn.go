@@ -522,7 +522,7 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	data = append(data, cc.salt[8:]...)
 	data = append(data, 0)
 	// auth-plugin name
-	if _, isMultiKS := cc.server.driver.(KeyspaceAwareDriver); isMultiKS {
+	if cc.server.multiKSDriver != nil {
 		// In multi-keyspace mode the target keyspace is only known after the client
 		// sends HandshakeResponse41 (username/connect-attrs). Advertise the default
 		// auth plugin without hydrating any keyspace; checkAuthPlugin will issue an
@@ -872,14 +872,14 @@ func (cc *clientConn) openSession() error {
 		ctx *TiDBContext
 		err error
 	)
-	if ksDriver, ok := cc.server.driver.(KeyspaceAwareDriver); ok {
+	if cc.server.multiKSDriver != nil {
 		ksName, bareUser := ExtractKeyspaceAndUser(cc.user, cc.attrs)
 		if ksName == "" {
 			return errors.New("keyspace is required in multi-keyspace mode: specify username as '<keyspace>.<user>' or connection attribute 'keyspace'")
 		}
 		cc.keyspaceName = ksName
 		cc.bareUser = bareUser
-		ctx, err = ksDriver.OpenCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+		ctx, err = cc.server.multiKSDriver.OpenCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	} else {
 		ctx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	}
@@ -2900,8 +2900,8 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
 	var tidbCtx *TiDBContext
-	if ksDriver, ok := cc.server.driver.(KeyspaceAwareDriver); ok && cc.keyspaceName != "" {
-		tidbCtx, err = ksDriver.OpenCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	if cc.server.multiKSDriver != nil && cc.keyspaceName != "" {
+		tidbCtx, err = cc.server.multiKSDriver.OpenCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	} else {
 		tidbCtx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	}

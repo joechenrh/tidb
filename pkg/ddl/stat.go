@@ -15,7 +15,11 @@
 package ddl
 
 import (
+	"context"
+
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 )
@@ -33,6 +37,21 @@ func (*ddl) GetScope(_ string) vardef.ScopeFlag {
 
 // Stats returns the DDL statistics.
 func (d *ddl) Stats(_ *variable.SessionVars) (map[string]any, error) {
+	if d.sessPool == nil {
+		var schemaVer int64
+		err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), d.store, false, func(_ context.Context, txn kv.Transaction) error {
+			var getErr error
+			schemaVer, getErr = meta.NewReader(txn).GetSchemaVersion()
+			return getErr
+		})
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		return map[string]any{
+			serverID:         d.uuid,
+			ddlSchemaVersion: schemaVer,
+		}, nil
+	}
 	s, err := d.sessPool.Get()
 	if err != nil {
 		return nil, errors.Trace(err)

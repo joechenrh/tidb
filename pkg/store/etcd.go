@@ -307,13 +307,11 @@ type sharedEtcdPoolEntry struct {
 	demux *sharedEtcdWatchDemux
 }
 
-var sharedEtcdClients struct {
+var sharedEtcdClients = struct {
 	sync.Mutex
 	byKey map[string]*sharedEtcdPoolEntry
-}
-
-func init() {
-	sharedEtcdClients.byKey = make(map[string]*sharedEtcdPoolEntry)
+}{
+	byKey: make(map[string]*sharedEtcdPoolEntry),
 }
 
 func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsPrefix string) *clientv3.Client {

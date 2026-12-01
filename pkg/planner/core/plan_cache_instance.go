@@ -30,29 +30,37 @@ func init() {
 	domain.NewInstancePlanCache = func(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache {
 		return NewInstancePlanCache(softMemLimit, hardMemLimit)
 	}
-	domain.NewScopedInstancePlanCache = func(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func()) {
-		shared := acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit)
-		scoped := &scopedInstancePlanCache{
-			prefix: prefix,
-			shared: shared,
-		}
-		var once sync.Once
-		cleanup := func() {
-			once.Do(func() {
-				shared.EvictByPrefix(prefix)
-				releaseSharedMultiKSPlanCache()
-			})
-		}
-		return scoped, cleanup
-	}
 }
 
-// NewInstancePlanCache creates a new instance level plan cache.
-func NewInstancePlanCache(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache {
+func newInstancePlanCache(softMemLimit, hardMemLimit int64) *instancePlanCache {
 	planCache := new(instancePlanCache)
 	planCache.softMemLimit.Store(softMemLimit)
 	planCache.hardMemLimit.Store(hardMemLimit)
 	return planCache
+}
+
+// NewInstancePlanCache creates a new instance level plan cache.
+func NewInstancePlanCache(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache {
+	return newInstancePlanCache(softMemLimit, hardMemLimit)
+}
+
+// NewScopedInstancePlanCache creates a keyspace-scoped view over a single
+// process-wide shared InstancePlanCache, returning the view and a cleanup
+// function to purge the keyspace's cached plans upon eviction.
+func NewScopedInstancePlanCache(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func()) {
+	shared := acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit)
+	scoped := &scopedInstancePlanCache{
+		prefix: prefix,
+		shared: shared,
+	}
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			shared.EvictByPrefix(prefix)
+			releaseSharedMultiKSPlanCache()
+		})
+	}
+	return scoped, cleanup
 }
 
 type instancePCNode struct {
@@ -339,7 +347,7 @@ func acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit int64) *instancePl
 	sharedMultiKSPlanCacheMu.Lock()
 	defer sharedMultiKSPlanCacheMu.Unlock()
 	if sharedMultiKSPlanCache == nil {
-		sharedMultiKSPlanCache = NewInstancePlanCache(softMemLimit, hardMemLimit).(*instancePlanCache)
+		sharedMultiKSPlanCache = newInstancePlanCache(softMemLimit, hardMemLimit)
 		stopCh := make(chan struct{})
 		doneCh := make(chan struct{})
 		sharedMultiKSPlanCacheStop = stopCh

@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -67,7 +68,10 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		return nil, err
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
-	ver := getStoreBootstrapVersionWithCache(store)
+	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		return nil, err
+	}
 	if kerneltype.IsNextGen() {
 		if err = bootstrapSchemas(store); err != nil {
 			return nil, err
@@ -127,7 +131,14 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	if err = dom.LoadStatsThin(ctx); err != nil {
 		return nil, err
 	}
-	dom.InitInstancePlanCacheThin()
+	if cfg.MultiKeyspace.SharedPlanCacheMB > 0 {
+		hardLimit := cfg.MultiKeyspace.SharedPlanCacheMB << 20
+		softLimit := int64(float64(hardLimit) * 0.8)
+		cache, cleanup := plannercore.NewScopedInstancePlanCache(dom.ThinPlanCachePrefix(), softLimit, hardLimit)
+		dom.SetInstancePlanCacheThin(cache, cleanup)
+	} else {
+		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
+	}
 	return dom, nil
 }
 

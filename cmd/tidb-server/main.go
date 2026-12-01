@@ -1305,7 +1305,7 @@ func runMultiKeyspaceServer() {
 	cfg := config.GetGlobalConfig()
 	podRuntime := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
 	mkDriver := server.NewMultiKeyspaceDriver(podRuntime.Manager())
-	svr, err := server.NewServer(cfg, mkDriver)
+	svr, err := server.NewMultiKeyspaceServer(cfg, mkDriver)
 	if err != nil {
 		podRuntime.Close()
 		log.Fatal("failed to create multi-keyspace server", zap.Error(err), zap.Stack("stack"))

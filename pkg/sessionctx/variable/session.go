@@ -1937,6 +1937,11 @@ type SessionVars struct {
 	// KeyspaceVars points to the owning tenant Domain's isolated KeyspaceVars
 	// (or vardef.DefaultKeyspaceVars() in classic single-tenant mode).
 	KeyspaceVars *vardef.KeyspaceVars
+
+	// TenantStats holds per-tenant Statistics providers (such as BindingHandle
+	// and DDL) in multi-keyspace thin mode so SHOW STATUS stays tenant-isolated
+	// without registering into the process-wide statisticsList.
+	TenantStats []Statistics
 }
 
 // GetKeyspaceVars returns the tenant-scoped KeyspaceVars bound to this session,

@@ -54,11 +54,19 @@ type BindingCacheUpdater interface {
 type bindingCacheUpdater struct {
 	BindingCache
 
-	sPool util.DestroyableSessionPool
+	sPool  util.DestroyableSessionPool
+	ksVars *vardef.KeyspaceVars
 
 	// lastTaskTime records the last update time for the global sql bind cache.
 	// This value is used to avoid reload duplicated bindings from storage.
 	lastUpdateTime atomic.Value
+}
+
+func (u *bindingCacheUpdater) keyspaceVars() *vardef.KeyspaceVars {
+	if u.ksVars != nil {
+		return u.ksVars
+	}
+	return vardef.DefaultKeyspaceVars()
 }
 
 // LoadFromStorageToCache loads bindings from the storage into the cache.
@@ -143,16 +151,7 @@ func (u *bindingCacheUpdater) UpdateBindingUsageInfoToStorage() error {
 			bindingLogger().Warn("panic when update usage info for binding", zap.Any("recover", r))
 		}
 	}()
-	enableUsage := vardef.EnableBindingUsage.Load()
-	if u.sPool != nil {
-		if r, err := u.sPool.Get(); err == nil {
-			if sctx, ok := r.(sessionctx.Context); ok {
-				enableUsage = sctx.GetSessionVars().GetKeyspaceVars().EnableBindingUsage.Load()
-			}
-			u.sPool.Put(r)
-		}
-	}
-	if !enableUsage {
+	if !u.keyspaceVars().EnableBindingUsage.Load() {
 		return nil
 	}
 	bindings := u.GetAllBindings()
@@ -166,9 +165,16 @@ func (u *bindingCacheUpdater) LastUpdateTime() types.Time {
 
 // NewBindingCacheUpdater creates a new BindingCacheUpdater.
 func NewBindingCacheUpdater(sPool util.DestroyableSessionPool) BindingCacheUpdater {
+	return NewBindingCacheUpdaterWithVars(sPool, nil)
+}
+
+// NewBindingCacheUpdaterWithVars creates a new BindingCacheUpdater bound to
+// tenant-scoped KeyspaceVars.
+func NewBindingCacheUpdaterWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars) BindingCacheUpdater {
 	u := new(bindingCacheUpdater)
 	u.lastUpdateTime.Store(types.ZeroTimestamp)
 	u.sPool = sPool
+	u.ksVars = ksVars
 	u.BindingCache = newBindingCache(context.Background(), vardef.MemQuotaBindingCache.Load())
 	return u
 }

@@ -133,6 +133,7 @@ type Server struct {
 	cfg               *config.Config
 	tlsConfig         unsafe.Pointer // *tls.Config
 	driver            IDriver
+	multiKSDriver     *MultiKeyspaceDriver
 	listener          net.Listener
 	socket            net.Listener
 	concurrentLimiter *util.TokenLimiter
@@ -322,6 +323,19 @@ func (s *Server) newConn(conn net.Conn) *clientConn {
 	return cc
 }
 
+// NewMultiKeyspaceServer creates a new Server explicitly configured with a
+// MultiKeyspaceDriver for co-hosting multiple keyspaces in one process.
+func NewMultiKeyspaceServer(cfg *config.Config, mkDriver *MultiKeyspaceDriver) (*Server, error) {
+	s, err := NewServer(cfg, mkDriver)
+	if err != nil {
+		return nil, err
+	}
+	s.multiKSDriver = mkDriver
+	infosync.SetDefaultSessionManager(s)
+	mkDriver.AttachServer(s)
+	return s, nil
+}
+
 // NewServer creates a new Server.
 func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	s := &Server{
@@ -340,10 +354,6 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
-	if mkDriver, ok := driver.(*MultiKeyspaceDriver); ok {
-		infosync.SetDefaultSessionManager(s)
-		mkDriver.AttachServer(s)
-	}
 	setSystemTimeZoneVariable()
 
 	tlsConfig, autoReload, err := util.LoadTLSCertificates(

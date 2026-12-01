@@ -356,6 +356,7 @@ type ddlCtx struct {
 	autoidCli    *autoid.ClientDiscover
 	schemaLoader SchemaLoader
 	extWorkload  extworkload.Manager
+	thinMode     bool
 
 	// reorgCtx is used for reorganization.
 	reorgCtx reorgContexts
@@ -789,6 +790,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		autoidCli:         opt.AutoIDClient,
 		schemaLoader:      opt.SchemaLoader,
 		extWorkload:       opt.ExtWorkloadMgr,
+		thinMode:          opt.ThinMode,
 	}
 	ddlCtx.reorgCtx.reorgCtxMap = make(map[int64]*reorgCtx)
 	ddlCtx.jobCtx.jobCtxMap = make(map[int64]*ReorgContext)
@@ -950,7 +952,9 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 		}
 	}
 
-	variable.RegisterStatistics(d)
+	if !d.thinMode {
+		variable.RegisterStatistics(d)
+	}
 
 	metrics.DDLCounter.WithLabelValues(metrics.CreateDDLInstance).Inc()
 
@@ -1200,7 +1204,9 @@ func (d *ddl) close() {
 	if d.sessPool != nil {
 		d.sessPool.Close()
 	}
-	variable.UnregisterStatistics(d)
+	if !d.thinMode {
+		variable.UnregisterStatistics(d)
+	}
 
 	logutil.DDLLogger().Info("DDL closed", zap.String("ID", d.uuid), zap.Duration("take time", time.Since(startTime)))
 }

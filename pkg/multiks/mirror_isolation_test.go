@@ -104,8 +104,8 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	backingPaths := map[string]string{
-		"ks_alpha": fmt.Sprintf("tikv://%s", t.TempDir()),
-		"ks_beta":  fmt.Sprintf("tikv://%s", t.TempDir()),
+		"ks_alpha": t.TempDir(),
+		"ks_beta":  t.TempDir(),
 	}
 	ksIDs := map[string]uint32{
 		"ks_alpha": 101,
@@ -342,9 +342,9 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 	ctx := context.Background()
 
 	paths := map[string]string{
-		"ks_good":          fmt.Sprintf("tikv://%s", t.TempDir()),
-		"ks_legacy_no_mdl": fmt.Sprintf("tikv://%s", t.TempDir()),
-		"ks_legacy_oldcol": fmt.Sprintf("tikv://%s", t.TempDir()),
+		"ks_good":          t.TempDir(),
+		"ks_legacy_no_mdl": t.TempDir(),
+		"ks_legacy_oldcol": t.TempDir(),
 	}
 	ids := map[string]uint32{
 		"ks_good":          201,
@@ -500,4 +500,191 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 	// SHOW GLOBAL VARIABLES iterates GetGlobalFromHook across every non-session
 	// sysvar — verify zero nil-callback panics when initDomainSysVars is skipped.
 	mustExecSQL(ctx, t, se, "SHOW GLOBAL VARIABLES")
+}
+
+func mustQuerySecondColString(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) string {
+	t.Helper()
+	rs, err := se.Execute(ctx, sql)
+	require.NoError(t, err, "SQL failed: %s", sql)
+	require.Len(t, rs, 1)
+	defer func() { _ = rs[0].Close() }()
+	fields := rs[0].Fields()
+	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 8)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	d := rows[0].GetDatum(1, &fields[1].Column.FieldType)
+	val, err := d.ToString()
+	require.NoError(t, err)
+	return val
+}
+
+// TestThinKeyspaceLazyUpgradeAndFaultIsolation verifies that:
+//  1. An older-version keyspace lazily runs per-keyspace system-table upgrade
+//     on first hydration inside PodRuntime and serves traffic cleanly;
+//  2. A corrupted keyspace failing mid-upgrade (previously triggering
+//     log.Fatal / terror.MustNil and killing the entire Pod) returns a normal
+//     error with zero blast radius on healthy co-hosted keyspaces;
+//  3. An upgrading legacy keyspace with MDL=OFF is rejected Fail-Closed before
+//     mutating process-wide MDL state;
+//  4. SHOW STATUS (e.g. ddl_schema_version) is isolated per tenant without
+//     leaking through the process-wide statisticsList.
+func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	ctx := context.Background()
+
+	paths := map[string]string{
+		"ks_healthy":         t.TempDir(),
+		"ks_upgrade":         t.TempDir(),
+		"ks_corrupt_upgrade": t.TempDir(),
+		"ks_upgrade_no_mdl":  t.TempDir(),
+	}
+	ids := map[string]uint32{
+		"ks_healthy":         401,
+		"ks_upgrade":         402,
+		"ks_corrupt_upgrade": 403,
+		"ks_upgrade_no_mdl":  404,
+	}
+
+	openStore := func(ks string) (kv.Storage, error) {
+		return mockstore.NewMockStore(
+			mockstore.WithStoreType(mockstore.MockTiKV),
+			mockstore.WithPath(paths[ks]),
+			mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ids[ks]},
+				Name:     ks,
+				State:    keyspacepb.KeyspaceState_ENABLED,
+			}),
+		)
+	}
+
+	const oldVer int64 = 318
+
+	// Seed ks_upgrade at bootstrap version 318 (missing mysql.analyze_options.ndv_rate).
+	{
+		stUpg, err := openStore("ks_upgrade")
+		require.NoError(t, err)
+		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stUpg, true, true)
+		require.NoError(t, err)
+		seTmp, err := session.CreateSession(stUpg)
+		require.NoError(t, err)
+		mustExecSQL(ctx, t, seTmp, "ALTER TABLE mysql.analyze_options DROP COLUMN ndv_rate")
+		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
+		seTmp.Close()
+		domTmp.Close()
+		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stUpg, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).FinishBootstrap(oldVer)
+		})
+		require.NoError(t, err)
+		require.NoError(t, stUpg.Close())
+	}
+
+	// Seed ks_corrupt_upgrade at bootstrap version 318 with missing mysql.analyze_options
+	// table so upgradeToVer319's doReentrantDDL fails mid-upgrade.
+	{
+		stCorrupt, err := openStore("ks_corrupt_upgrade")
+		require.NoError(t, err)
+		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stCorrupt, true, true)
+		require.NoError(t, err)
+		seTmp, err := session.CreateSession(stCorrupt)
+		require.NoError(t, err)
+		mustExecSQL(ctx, t, seTmp, "DROP TABLE mysql.analyze_options")
+		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
+		seTmp.Close()
+		domTmp.Close()
+		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stCorrupt, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).FinishBootstrap(oldVer)
+		})
+		require.NoError(t, err)
+		require.NoError(t, stCorrupt.Close())
+	}
+
+	// Seed ks_upgrade_no_mdl at bootstrap version 318 with persisted MDL=OFF.
+	if !kerneltype.IsNextGen() {
+		stNoMDL, err := openStore("ks_upgrade_no_mdl")
+		require.NoError(t, err)
+		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stNoMDL, true, true)
+		require.NoError(t, err)
+		seTmp, err := session.CreateSession(stNoMDL)
+		require.NoError(t, err)
+		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
+		seTmp.Close()
+		domTmp.Close()
+		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stNoMDL, true, func(_ context.Context, txn kv.Transaction) error {
+			m := meta.NewMutator(txn)
+			if mErr := m.SetMetadataLock(false); mErr != nil {
+				return mErr
+			}
+			return m.FinishBootstrap(oldVer)
+		})
+		require.NoError(t, err)
+		require.NoError(t, stNoMDL.Close())
+	}
+
+	pod := multiks.NewPodRuntime(
+		multiks.Config{
+			IdleTimeout: time.Hour,
+			MaxActive:   16,
+			RunDDL:      true,
+			LazyDDL:     true,
+		},
+		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			st, err := openStore(ks)
+			if err != nil {
+				return nil, nil, err
+			}
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+			if err != nil {
+				_ = st.Close()
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+	)
+	defer pod.Close()
+
+	// 1. Hydrate healthy keyspace and create user schema.
+	hHealthy, err := pod.Manager().Acquire(ctx, "ks_healthy")
+	require.NoError(t, err)
+	defer hHealthy.Release()
+	seHealthy, err := session.CreateSession(hHealthy.Store())
+	require.NoError(t, err)
+	defer seHealthy.Close()
+	mustExecSQL(ctx, t, seHealthy, "CREATE DATABASE healthy_db")
+	mustExecSQL(ctx, t, seHealthy, "CREATE TABLE healthy_db.t1 (id INT PRIMARY KEY, v VARCHAR(32))")
+	mustExecSQL(ctx, t, seHealthy, "CREATE TABLE healthy_db.t2 (id INT PRIMARY KEY)")
+	mustExecSQL(ctx, t, seHealthy, "INSERT INTO healthy_db.t1 VALUES (1, 'alive')")
+
+	// 2. Acquire ks_upgrade: automatically runs lazy upgrade from 318 -> latest.
+	hUpg, err := pod.Manager().Acquire(ctx, "ks_upgrade")
+	require.NoError(t, err)
+	defer hUpg.Release()
+	seUpg, err := session.CreateSession(hUpg.Store())
+	require.NoError(t, err)
+	defer seUpg.Close()
+	// Verify ndv_rate column was restored by upgradeToVer319.
+	require.Equal(t, "0", mustQuerySingleString(ctx, t, seUpg, "SELECT COUNT(ndv_rate) FROM mysql.analyze_options"))
+
+	// 3. Acquire ks_corrupt_upgrade: mid-upgrade DDL error must return an error
+	//    instead of calling log.Fatal, leaving ks_healthy & ks_upgrade unaffected!
+	_, err = pod.Manager().Acquire(ctx, "ks_corrupt_upgrade")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "analyze_options")
+
+	// 4. Acquire ks_upgrade_no_mdl: rejected Fail-Closed before upgrade without
+	//    flipping Pod-wide IsMDLEnabled().
+	if !kerneltype.IsNextGen() {
+		_, err = pod.Manager().Acquire(ctx, "ks_upgrade_no_mdl")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "tidb_enable_metadata_lock is OFF")
+		require.True(t, vardef.IsMDLEnabled())
+	}
+
+	// Verify healthy sibling tenants remain 100% operational and SHOW STATUS
+	// reflects each tenant's own ddl_schema_version rather than a global singleton.
+	mustExecSQL(ctx, t, seHealthy, "INSERT INTO healthy_db.t1 VALUES (2, 'still_alive')")
+	require.Equal(t, "2", mustQuerySingleString(ctx, t, seHealthy, "SELECT COUNT(*) FROM healthy_db.t1"))
+
+	healthySchemaVer := mustQuerySecondColString(ctx, t, seHealthy, "SHOW STATUS LIKE 'ddl_schema_version'")
+	upgSchemaVer := mustQuerySecondColString(ctx, t, seUpg, "SHOW STATUS LIKE 'ddl_schema_version'")
+	require.NotEqual(t, healthySchemaVer, upgSchemaVer, "SHOW STATUS ddl_schema_version must be isolated per tenant")
 }

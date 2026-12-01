@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/config"
@@ -558,7 +559,7 @@ const (
 // less than the version in this struct
 type versionedUpgradeFunction struct {
 	version int64
-	fn      func(sessionapi.Session, int64)
+	fn      func(sessionapi.Session, int64) error
 }
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
@@ -763,7 +764,7 @@ var (
 )
 
 // upgradeToVer2 updates to version 2.
-func upgradeToVer2(s sessionapi.Session, _ int64) {
+func upgradeToVer2(s sessionapi.Session, _ int64) error {
 	// Version 2 add two system variable for DistSQL concurrency controlling.
 	// Insert distsql related system variable.
 	distSQLVars := []string{vardef.TiDBDistSQLScanConcurrency}
@@ -774,91 +775,115 @@ func upgradeToVer2(s sessionapi.Session, _ int64) {
 	}
 	sql := fmt.Sprintf("INSERT HIGH_PRIORITY IGNORE INTO %s.%s VALUES %s;", mysql.SystemDB, mysql.GlobalVariablesTable,
 		strings.Join(values, ", "))
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
 // upgradeToVer3 updates to version 3.
-func upgradeToVer3(s sessionapi.Session, _ int64) {
+func upgradeToVer3(s sessionapi.Session, _ int64) error {
 	// Version 3 fix tx_read_only variable value.
-	mustExecute(s, "UPDATE HIGH_PRIORITY %n.%n SET variable_value = '0' WHERE variable_name = 'tx_read_only';", mysql.SystemDB, mysql.GlobalVariablesTable)
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY %n.%n SET variable_value = '0' WHERE variable_name = 'tx_read_only';", mysql.SystemDB, mysql.GlobalVariablesTable)
 }
 
 // upgradeToVer4 updates to version 4.
-func upgradeToVer4(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateStatsMetaTable)
+func upgradeToVer4(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateStatsMetaTable)
 }
 
-func upgradeToVer5(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateStatsHistogramsTable)
-	mustExecute(s, metadef.CreateStatsBucketsTable)
+func upgradeToVer5(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, metadef.CreateStatsHistogramsTable); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, metadef.CreateStatsBucketsTable)
 }
 
-func upgradeToVer6(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Super_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Show_db_priv`", infoschema.ErrColumnExists)
+func upgradeToVer6(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Super_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Show_db_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// For reasons of compatibility, set the non-exists privilege column value to 'Y', as TiDB doesn't check them in older versions.
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Super_priv='Y'")
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Super_priv='Y'")
 }
 
-func upgradeToVer7(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Process_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Drop_priv`", infoschema.ErrColumnExists)
+func upgradeToVer7(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Process_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Drop_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// For reasons of compatibility, set the non-exists privilege column value to 'Y', as TiDB doesn't check them in older versions.
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Process_priv='Y'")
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Process_priv='Y'")
 }
 
-func upgradeToVer8(s sessionapi.Session, ver int64) {
+func upgradeToVer8(s sessionapi.Session, ver int64) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	// This is a dummy upgrade, it checks whether upgradeToVer7 success, if not, do it again.
 	if _, err := s.ExecuteInternal(ctx, "SELECT HIGH_PRIORITY `Process_priv` FROM mysql.user LIMIT 0"); err == nil {
-		return
+		return nil
 	}
-	upgradeToVer7(s, ver)
+	return upgradeToVer7(s, ver)
 }
 
-func upgradeToVer9(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Trigger_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Create_user_priv`", infoschema.ErrColumnExists)
+func upgradeToVer9(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Trigger_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Create_user_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// For reasons of compatibility, set the non-exists privilege column value to 'Y', as TiDB doesn't check them in older versions.
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Trigger_priv='Y'")
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Trigger_priv='Y'")
 }
 
-func doReentrantDDL(s sessionapi.Session, sql string, ignorableErrs ...error) {
+func doReentrantDDL(s sessionapi.Session, sql string, ignorableErrs ...error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(internalSQLTimeout)*time.Second)
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
 	_, err := s.ExecuteInternal(ctx, sql)
 	defer cancel()
 	for _, ignorableErr := range ignorableErrs {
 		if terror.ErrorEqual(err, ignorableErr) {
-			return
+			return nil
 		}
 	}
 	if err != nil {
-		logutil.BgLogger().Fatal("doReentrantDDL error", zap.Error(err))
+		return errors.Wrap(err, "doReentrantDDL error")
 	}
+
+	return nil
 }
 
-func upgradeToVer10(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets CHANGE COLUMN `value` `upper_bound` BLOB NOT NULL", infoschema.ErrColumnNotExists, infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `lower_bound` BLOB", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `null_count` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN distinct_ratio", dbterror.ErrCantDropFieldOrKey)
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN use_count_to_estimate", dbterror.ErrCantDropFieldOrKey)
+func upgradeToVer10(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets CHANGE COLUMN `value` `upper_bound` BLOB NOT NULL", infoschema.ErrColumnNotExists, infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `lower_bound` BLOB", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `null_count` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN distinct_ratio", dbterror.ErrCantDropFieldOrKey); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN use_count_to_estimate", dbterror.ErrCantDropFieldOrKey)
 }
 
-func upgradeToVer11(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `References_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Grant_priv`", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET References_priv='Y'")
+func upgradeToVer11(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `References_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Grant_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET References_priv='Y'")
 }
 
-func upgradeToVer12(s sessionapi.Session, _ int64) {
+func upgradeToVer12(s sessionapi.Session, _ int64) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	_, err := s.ExecuteInternal(ctx, "BEGIN")
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	sql := "SELECT HIGH_PRIORITY user, host, password FROM mysql.user WHERE password != ''"
 	rs, err := s.ExecuteInternal(ctx, sql)
 	if terror.ErrorEqual(err, plannererrors.ErrUnknownColumn) {
 		sql := "SELECT HIGH_PRIORITY user, host, authentication_string FROM mysql.user WHERE authentication_string != ''"
 		rs, err = s.ExecuteInternal(ctx, sql)
 	}
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	sqls := make([]string, 0, 1)
 	defer terror.Call(rs.Close)
 	req := rs.NewChunk(nil)
@@ -871,26 +896,34 @@ func upgradeToVer12(s sessionapi.Session, _ int64) {
 			pass := row.GetString(2)
 			var newPass string
 			newPass, err = oldPasswordUpgrade(pass)
-			terror.MustNil(err)
+			if err != nil {
+				return errors.Trace(err)
+			}
 			updateSQL := fmt.Sprintf(`UPDATE HIGH_PRIORITY mysql.user SET password = "%s" WHERE user="%s" AND host="%s"`, newPass, user, host)
 			sqls = append(sqls, updateSQL)
 		}
 		err = rs.Next(ctx, req)
 	}
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	for _, sql := range sqls {
-		mustExecute(s, sql)
+		if err := executeBootstrapSQL(s, sql); err != nil {
+			return err
+		}
 	}
 
 	sql = fmt.Sprintf(`INSERT HIGH_PRIORITY INTO %s.%s VALUES ("%s", "%d", "TiDB bootstrap version.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE="%d"`,
 		mysql.SystemDB, mysql.TiDBTable, tidbServerVersionVar, version12, version12)
-	mustExecute(s, sql)
+	if err := executeBootstrapSQL(s, sql); err != nil {
+		return err
+	}
 
-	mustExecute(s, "COMMIT")
+	return executeBootstrapSQL(s, "COMMIT")
 }
 
-func upgradeToVer13(s sessionapi.Session, _ int64) {
+func upgradeToVer13(s sessionapi.Session, _ int64) error {
 	sqls := []string{
 		"ALTER TABLE mysql.user ADD COLUMN `Create_tmp_table_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Super_priv`",
 		"ALTER TABLE mysql.user ADD COLUMN `Lock_tables_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Create_tmp_table_priv`",
@@ -901,13 +934,17 @@ func upgradeToVer13(s sessionapi.Session, _ int64) {
 		"ALTER TABLE mysql.user ADD COLUMN `Event_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Create_user_priv`",
 	}
 	for _, sql := range sqls {
-		doReentrantDDL(s, sql, infoschema.ErrColumnExists)
+		if err := doReentrantDDL(s, sql, infoschema.ErrColumnExists); err != nil {
+			return err
+		}
 	}
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tmp_table_priv='Y',Lock_tables_priv='Y',Create_routine_priv='Y',Alter_routine_priv='Y',Event_priv='Y' WHERE Super_priv='Y'")
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_view_priv='Y',Show_view_priv='Y' WHERE Create_priv='Y'")
+	if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tmp_table_priv='Y',Lock_tables_priv='Y',Create_routine_priv='Y',Alter_routine_priv='Y',Event_priv='Y' WHERE Super_priv='Y'"); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_view_priv='Y',Show_view_priv='Y' WHERE Create_priv='Y'")
 }
 
-func upgradeToVer14(s sessionapi.Session, _ int64) {
+func upgradeToVer14(s sessionapi.Session, _ int64) error {
 	sqls := []string{
 		"ALTER TABLE mysql.db ADD COLUMN `References_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Grant_priv`",
 		"ALTER TABLE mysql.db ADD COLUMN `Create_tmp_table_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Alter_priv`",
@@ -920,56 +957,70 @@ func upgradeToVer14(s sessionapi.Session, _ int64) {
 		"ALTER TABLE mysql.db ADD COLUMN `Trigger_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Event_priv`",
 	}
 	for _, sql := range sqls {
-		doReentrantDDL(s, sql, infoschema.ErrColumnExists)
+		if err := doReentrantDDL(s, sql, infoschema.ErrColumnExists); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
-func upgradeToVer15(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateGCDeleteRangeTable)
+func upgradeToVer15(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateGCDeleteRangeTable)
 }
 
-func upgradeToVer16(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `cm_sketch` BLOB", infoschema.ErrColumnExists)
+func upgradeToVer16(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `cm_sketch` BLOB", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer17(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user MODIFY User CHAR(32)")
+func upgradeToVer17(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.user MODIFY User CHAR(32)")
 }
 
-func upgradeToVer18(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `tot_col_size` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
+func upgradeToVer18(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `tot_col_size` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer19(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.db MODIFY User CHAR(32)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY User CHAR(32)")
-	doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY User CHAR(32)")
+func upgradeToVer19(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.db MODIFY User CHAR(32)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY User CHAR(32)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY User CHAR(32)")
 }
 
-func upgradeToVer20(s sessionapi.Session, _ int64) {
+func upgradeToVer20(s sessionapi.Session, _ int64) error {
 	// NOTE: Feedback is deprecated, but we still need to create this table for compatibility.
-	doReentrantDDL(s, metadef.CreateStatsFeedbackTable)
+	return doReentrantDDL(s, metadef.CreateStatsFeedbackTable)
 }
 
-func upgradeToVer21(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateGCDeleteRangeDoneTable)
+func upgradeToVer21(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, metadef.CreateGCDeleteRangeDoneTable); err != nil {
+		return err
+	}
 
-	doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX job_id", dbterror.ErrCantDropFieldOrKey)
-	doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range ADD UNIQUE INDEX delete_range_index (job_id, element_id)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX element_id", dbterror.ErrCantDropFieldOrKey)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX job_id", dbterror.ErrCantDropFieldOrKey); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range ADD UNIQUE INDEX delete_range_index (job_id, element_id)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX element_id", dbterror.ErrCantDropFieldOrKey)
 }
 
-func upgradeToVer22(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `stats_ver` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
+func upgradeToVer22(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `stats_ver` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer23(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `flag` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
+func upgradeToVer23(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `flag` BIGINT(64) NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
 }
 
 // writeSystemTZ writes system timezone info into mysql.tidb
-func writeSystemTZ(s sessionapi.Session) {
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Global System Timezone.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
+func writeSystemTZ(s sessionapi.Session) error {
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Global System Timezone.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
 		mysql.SystemDB,
 		mysql.TiDBTable,
 		tidbSystemTZ,
@@ -979,177 +1030,221 @@ func writeSystemTZ(s sessionapi.Session) {
 }
 
 // upgradeToVer24 initializes `System` timezone according to docs/design/2018-09-10-adding-tz-env.md
-func upgradeToVer24(s sessionapi.Session, _ int64) {
-	writeSystemTZ(s)
+func upgradeToVer24(s sessionapi.Session, _ int64) error {
+	return writeSystemTZ(s)
 }
 
 // upgradeToVer25 updates tidb_max_chunk_size to new low bound value 32 if previous value is small than 32.
-func upgradeToVer25(s sessionapi.Session, _ int64) {
+func upgradeToVer25(s sessionapi.Session, _ int64) error {
 	sql := fmt.Sprintf("UPDATE HIGH_PRIORITY %[1]s.%[2]s SET VARIABLE_VALUE = '%[4]d' WHERE VARIABLE_NAME = '%[3]s' AND VARIABLE_VALUE < %[4]d",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBMaxChunkSize, vardef.DefInitChunkSize)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer26(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateRoleEdgesTable)
-	mustExecute(s, metadef.CreateDefaultRolesTable)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Create_role_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Drop_role_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Account_locked` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
+func upgradeToVer26(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, metadef.CreateRoleEdgesTable); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, metadef.CreateDefaultRolesTable); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Create_role_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Drop_role_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Account_locked` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// user with Create_user_Priv privilege should have Create_view_priv and Show_view_priv after upgrade to v3.0
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_role_priv='Y',Drop_role_priv='Y' WHERE Create_user_priv='Y'")
+	if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_role_priv='Y',Drop_role_priv='Y' WHERE Create_user_priv='Y'"); err != nil {
+		return err
+	}
 	// user with Create_Priv privilege should have Create_view_priv and Show_view_priv after upgrade to v3.0
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_view_priv='Y',Show_view_priv='Y' WHERE Create_priv='Y'")
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_view_priv='Y',Show_view_priv='Y' WHERE Create_priv='Y'")
 }
 
-func upgradeToVer27(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `correlation` DOUBLE NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
+func upgradeToVer27(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `correlation` DOUBLE NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer28(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateBindInfoTable)
+func upgradeToVer28(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateBindInfoTable)
 }
 
-func upgradeToVer29(s sessionapi.Session, ver int64) {
+func upgradeToVer29(s sessionapi.Session, ver int64) error {
 	// upgradeToVer29 only need to be run when the current version is 28.
 	if ver != version28 {
-		return
+		return nil
 	}
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(3)")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(3)")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD INDEX sql_index (original_sql(1024),default_db(1024))", dbterror.ErrDupKeyName)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(3)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(3)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD INDEX sql_index (original_sql(1024),default_db(1024))", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer30(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateStatsTopNTable)
+func upgradeToVer30(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateStatsTopNTable)
 }
 
-func upgradeToVer31(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `last_analyze_pos` BLOB DEFAULT NULL", infoschema.ErrColumnExists)
+func upgradeToVer31(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `last_analyze_pos` BLOB DEFAULT NULL", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer32(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant', 'Index', 'Alter', 'Create View', 'Show View', 'Trigger', 'References')")
+func upgradeToVer32(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant', 'Index', 'Alter', 'Create View', 'Show View', 'Trigger', 'References')")
 }
 
-func upgradeToVer33(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateExprPushdownBlacklistTable)
+func upgradeToVer33(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateExprPushdownBlacklistTable)
 }
 
-func upgradeToVer34(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateOptRuleBlacklistTable)
+func upgradeToVer34(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateOptRuleBlacklistTable)
 }
 
-func upgradeToVer35(s sessionapi.Session, _ int64) {
+func upgradeToVer35(s sessionapi.Session, _ int64) error {
 	sql := fmt.Sprintf("UPDATE HIGH_PRIORITY %s.%s SET VARIABLE_NAME = '%s' WHERE VARIABLE_NAME = 'tidb_back_off_weight'",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBBackOffWeight)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer36(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Shutdown_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
+func upgradeToVer36(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Shutdown_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// A root user will have those privileges after upgrading.
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Shutdown_priv='Y' WHERE Super_priv='Y'")
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tmp_table_priv='Y',Lock_tables_priv='Y',Create_routine_priv='Y',Alter_routine_priv='Y',Event_priv='Y' WHERE Super_priv='Y'")
+	if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Shutdown_priv='Y' WHERE Super_priv='Y'"); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tmp_table_priv='Y',Lock_tables_priv='Y',Create_routine_priv='Y',Alter_routine_priv='Y',Event_priv='Y' WHERE Super_priv='Y'")
 }
 
-func upgradeToVer37(s sessionapi.Session, _ int64) {
+func upgradeToVer37(s sessionapi.Session, _ int64) error {
 	// when upgrade from old tidb and no 'tidb_enable_window_function' in GLOBAL_VARIABLES, init it with 0.
 	sql := fmt.Sprintf("INSERT IGNORE INTO  %s.%s (`VARIABLE_NAME`, `VARIABLE_VALUE`) VALUES ('%s', '%d')",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableWindowFunction, 0)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer38(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateGlobalPrivTable)
+func upgradeToVer38(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateGlobalPrivTable)
 }
 
-func writeNewCollationParameter(s sessionapi.Session, flag bool) {
+func writeNewCollationParameter(s sessionapi.Session, flag bool) error {
 	comment := "If the new collations are enabled. Do not edit it."
 	b := varFalse
 	if flag {
 		b = varTrue
 	}
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
 		mysql.SystemDB, mysql.TiDBTable, TidbNewCollationEnabled, b, comment, b,
 	)
 }
 
-func upgradeToVer40(s sessionapi.Session, _ int64) {
+func upgradeToVer40(s sessionapi.Session, _ int64) error {
 	// There is no way to enable new collation for an existing TiDB cluster.
-	writeNewCollationParameter(s, false)
+	return writeNewCollationParameter(s, false)
 }
 
-func upgradeToVer41(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `password` `authentication_string` TEXT", infoschema.ErrColumnExists, infoschema.ErrColumnNotExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `password` TEXT as (`authentication_string`)", infoschema.ErrColumnExists)
+func upgradeToVer41(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `password` `authentication_string` TEXT", infoschema.ErrColumnExists, infoschema.ErrColumnNotExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `password` TEXT as (`authentication_string`)", infoschema.ErrColumnExists)
 }
 
 // writeDefaultExprPushDownBlacklist writes default expr pushdown blacklist into mysql.expr_pushdown_blacklist
-func writeDefaultExprPushDownBlacklist(s sessionapi.Session) {
-	mustExecute(s, "INSERT HIGH_PRIORITY INTO mysql.expr_pushdown_blacklist VALUES"+
+func writeDefaultExprPushDownBlacklist(s sessionapi.Session) error {
+	return executeBootstrapSQL(s, "INSERT HIGH_PRIORITY INTO mysql.expr_pushdown_blacklist VALUES"+
 		"('date_add','tiflash', 'DST(daylight saving time) does not take effect in TiFlash date_add')")
 }
 
-func upgradeToVer42(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `store_type` CHAR(100) NOT NULL DEFAULT 'tikv,tiflash,tidb'", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `reason` VARCHAR(200)", infoschema.ErrColumnExists)
-	writeDefaultExprPushDownBlacklist(s)
+func upgradeToVer42(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `store_type` CHAR(100) NOT NULL DEFAULT 'tikv,tiflash,tidb'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `reason` VARCHAR(200)", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return writeDefaultExprPushDownBlacklist(s)
 }
 
 // Convert statement summary global variables to non-empty values.
-func writeStmtSummaryVars(s sessionapi.Session) {
+func writeStmtSummaryVars(s sessionapi.Session) error {
 	sql := "UPDATE %n.%n SET variable_value= %? WHERE variable_name= %? AND variable_value=''"
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, variable.BoolToOnOff(vardef.DefTiDBEnableStmtSummary), vardef.TiDBEnableStmtSummary)
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, variable.BoolToOnOff(vardef.DefTiDBStmtSummaryInternalQuery), vardef.TiDBStmtSummaryInternalQuery)
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.Itoa(vardef.DefTiDBStmtSummaryRefreshInterval), vardef.TiDBStmtSummaryRefreshInterval)
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.Itoa(vardef.DefTiDBStmtSummaryHistorySize), vardef.TiDBStmtSummaryHistorySize)
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.FormatUint(uint64(vardef.DefTiDBStmtSummaryMaxStmtCount), 10), vardef.TiDBStmtSummaryMaxStmtCount)
-	mustExecute(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.FormatUint(uint64(vardef.DefTiDBStmtSummaryMaxSQLLength), 10), vardef.TiDBStmtSummaryMaxSQLLength)
+	if err := executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, variable.BoolToOnOff(vardef.DefTiDBEnableStmtSummary), vardef.TiDBEnableStmtSummary); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, variable.BoolToOnOff(vardef.DefTiDBStmtSummaryInternalQuery), vardef.TiDBStmtSummaryInternalQuery); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.Itoa(vardef.DefTiDBStmtSummaryRefreshInterval), vardef.TiDBStmtSummaryRefreshInterval); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.Itoa(vardef.DefTiDBStmtSummaryHistorySize), vardef.TiDBStmtSummaryHistorySize); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.FormatUint(uint64(vardef.DefTiDBStmtSummaryMaxStmtCount), 10), vardef.TiDBStmtSummaryMaxStmtCount); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, sql, mysql.SystemDB, mysql.GlobalVariablesTable, strconv.FormatUint(uint64(vardef.DefTiDBStmtSummaryMaxSQLLength), 10), vardef.TiDBStmtSummaryMaxSQLLength)
 }
 
-func upgradeToVer43(s sessionapi.Session, _ int64) {
-	writeStmtSummaryVars(s)
+func upgradeToVer43(s sessionapi.Session, _ int64) error {
+	return writeStmtSummaryVars(s)
 }
 
-func upgradeToVer44(s sessionapi.Session, _ int64) {
-	mustExecute(s, "DELETE FROM mysql.global_variables where variable_name = \"tidb_isolation_read_engines\"")
+func upgradeToVer44(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "DELETE FROM mysql.global_variables where variable_name = \"tidb_isolation_read_engines\"")
 }
 
-func upgradeToVer45(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Config_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Config_priv='Y' WHERE Super_priv='Y'")
+func upgradeToVer45(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Config_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Config_priv='Y' WHERE Super_priv='Y'")
 }
 
 // In v3.1.1, we wrongly replace the context of upgradeToVer39 with upgradeToVer44. If we upgrade from v3.1.1 to a newer version,
 // upgradeToVer39 will be missed. So we redo upgradeToVer39 here to make sure the upgrading from v3.1.1 succeed.
-func upgradeToVer46(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Reload_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `File_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Reload_priv='Y' WHERE Super_priv='Y'")
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET File_priv='Y' WHERE Super_priv='Y'")
+func upgradeToVer46(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Reload_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `File_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Reload_priv='Y' WHERE Super_priv='Y'"); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET File_priv='Y' WHERE Super_priv='Y'")
 }
 
-func upgradeToVer47(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN `source` varchar(10) NOT NULL default 'unknown'", infoschema.ErrColumnExists)
+func upgradeToVer47(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN `source` varchar(10) NOT NULL default 'unknown'", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer50(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateSchemaIndexUsageTable)
+func upgradeToVer50(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateSchemaIndexUsageTable)
 }
 
-func upgradeToVer52(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms MODIFY cm_sketch BLOB(6291456)")
+func upgradeToVer52(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms MODIFY cm_sketch BLOB(6291456)")
 }
 
-func upgradeToVer53(s sessionapi.Session, _ int64) {
+func upgradeToVer53(s sessionapi.Session, _ int64) error {
 	// when upgrade from old tidb and no `tidb_enable_strict_double_type_check` in GLOBAL_VARIABLES, init it with 1`
 	sql := fmt.Sprintf("INSERT IGNORE INTO %s.%s (`VARIABLE_NAME`, `VARIABLE_VALUE`) VALUES ('%s', '%d')",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableStrictDoubleTypeCheck, 0)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer54(s sessionapi.Session, ver int64) {
+func upgradeToVer54(s sessionapi.Session, ver int64) error {
 	// The mem-query-quota default value is 32GB by default in v3.0, and 1GB by
 	// default in v4.0.
 	// If a cluster is upgraded from v3.0.x (bootstrapVer <= version38) to
@@ -1164,14 +1259,18 @@ func upgradeToVer54(s sessionapi.Session, ver int64) {
 	// is no longer a config option, but instead a system variable (tidb_mem_quota_query).
 
 	if ver <= version38 {
-		writeMemoryQuotaQuery(s)
+		if err := writeMemoryQuotaQuery(s); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
 // When cherry-pick upgradeToVer52 to v4.0, we wrongly name it upgradeToVer48.
 // If we upgrade from v4.0 to a newer version, the real upgradeToVer48 will be missed.
 // So we redo upgradeToVer48 here to make sure the upgrading from v4.0 succeeds.
-func upgradeToVer55(s sessionapi.Session, _ int64) {
+func upgradeToVer55(s sessionapi.Session, _ int64) error {
 	defValues := map[string]string{
 		vardef.TiDBIndexLookupConcurrency:     "4",
 		vardef.TiDBIndexLookupJoinConcurrency: "4",
@@ -1189,7 +1288,9 @@ func upgradeToVer55(s sessionapi.Session, _ int64) {
 	selectSQL := "select HIGH_PRIORITY * from mysql.global_variables where variable_name in ('" + strings.Join(names, quoteCommaQuote) + "')"
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rs, err := s.ExecuteInternal(ctx, selectSQL)
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	defer terror.Call(rs.Close)
 	req := rs.NewChunk(nil)
 	it := chunk.NewIterator4Chunk(req)
@@ -1199,41 +1300,47 @@ func upgradeToVer55(s sessionapi.Session, _ int64) {
 			n := strings.ToLower(row.GetString(0))
 			v := row.GetString(1)
 			if defValue, ok := defValues[n]; !ok || defValue != v {
-				return
+				return nil
 			}
 		}
 		err = rs.Next(ctx, req)
 	}
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
-	mustExecute(s, "BEGIN")
+	if err := executeBootstrapSQL(s, "BEGIN"); err != nil {
+		return err
+	}
 	v := strconv.Itoa(vardef.ConcurrencyUnset)
 	sql := fmt.Sprintf("UPDATE %s.%s SET variable_value='%%s' WHERE variable_name='%%s'", mysql.SystemDB, mysql.GlobalVariablesTable)
 	for _, name := range names {
-		mustExecute(s, fmt.Sprintf(sql, v, name))
+		if err := executeBootstrapSQL(s, fmt.Sprintf(sql, v, name)); err != nil {
+			return err
+		}
 	}
-	mustExecute(s, "COMMIT")
+	return executeBootstrapSQL(s, "COMMIT")
 }
 
 // When cherry-pick upgradeToVer54 to v4.0, we wrongly name it upgradeToVer49.
 // If we upgrade from v4.0 to a newer version, the real upgradeToVer49 will be missed.
 // So we redo upgradeToVer49 here to make sure the upgrading from v4.0 succeeds.
-func upgradeToVer56(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateStatsExtendedTable)
+func upgradeToVer56(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateStatsExtendedTable)
 }
 
-func upgradeToVer57(s sessionapi.Session, _ int64) {
-	insertBuiltinBindInfoRow(s)
+func upgradeToVer57(s sessionapi.Session, _ int64) error {
+	return insertBuiltinBindInfoRow(s)
 }
 
-func insertBuiltinBindInfoRow(s sessionapi.Session) {
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source)
+func insertBuiltinBindInfoRow(s sessionapi.Session) error {
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source)
 						VALUES (%?, %?, "mysql", %?, "0000-00-00 00:00:00", "0000-00-00 00:00:00", "", "", %?)`,
 		bindinfo.BuiltinPseudoSQL4BindLock, bindinfo.BuiltinPseudoSQL4BindLock, bindinfo.StatusBuiltin, bindinfo.StatusBuiltin,
 	)
 }
 
-func upgradeToVer59(s sessionapi.Session, _ int64) {
+func upgradeToVer59(s sessionapi.Session, _ int64) error {
 	// The oom-action default value is log by default in v3.0, and cancel by
 	// default in v4.0.11+.
 	// If a cluster is upgraded from v3.0.x (bootstrapVer <= version59) to
@@ -1242,12 +1349,14 @@ func upgradeToVer59(s sessionapi.Session, _ int64) {
 	// the tidb-server restarts.
 	// If it's a newly deployed cluster, we do not need to write the value into
 	// mysql.tidb, since no compatibility problem will happen.
-	writeOOMAction(s)
+	return writeOOMAction(s)
 }
 
-func upgradeToVer60(s sessionapi.Session, _ int64) {
-	mustExecute(s, "DROP TABLE IF EXISTS mysql.stats_extended")
-	doReentrantDDL(s, metadef.CreateStatsExtendedTable)
+func upgradeToVer60(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, "DROP TABLE IF EXISTS mysql.stats_extended"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, metadef.CreateStatsExtendedTable)
 }
 
 type bindInfo struct {
@@ -1259,20 +1368,22 @@ type bindInfo struct {
 	source     string
 }
 
-func upgradeToVer67(s sessionapi.Session, _ int64) {
+func upgradeToVer67(s sessionapi.Session, _ int64) (err error) {
 	bindMap := make(map[string]bindInfo)
-	var err error
-	mustExecute(s, "BEGIN PESSIMISTIC")
+	if err = executeBootstrapSQL(s, "BEGIN PESSIMISTIC"); err != nil {
+		return err
+	}
 
 	defer func() {
 		if err != nil {
-			mustExecute(s, "ROLLBACK")
+			_ = executeBootstrapSQL(s, "ROLLBACK")
 			return
 		}
-
-		mustExecute(s, "COMMIT")
+		err = executeBootstrapSQL(s, "COMMIT")
 	}()
-	mustExecute(s, bindinfo.LockBindInfoSQL)
+	if err = executeBootstrapSQL(s, bindinfo.LockBindInfoSQL); err != nil {
+		return err
+	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	var rs sqlexec.RecordSet
 	rs, err = s.ExecuteInternal(ctx,
@@ -1281,7 +1392,7 @@ func upgradeToVer67(s sessionapi.Session, _ int64) {
 			WHERE source != 'builtin'
 			ORDER BY update_time DESC`)
 	if err != nil {
-		logutil.BgLogger().Fatal("upgradeToVer67 error", zap.Error(err))
+		return errors.Wrap(err, "upgradeToVer67 error")
 	}
 	req := rs.NewChunk(nil)
 	iter := chunk.NewIterator4Chunk(req)
@@ -1290,18 +1401,24 @@ func upgradeToVer67(s sessionapi.Session, _ int64) {
 	for {
 		err = rs.Next(context.TODO(), req)
 		if err != nil {
-			logutil.BgLogger().Fatal("upgradeToVer67 error", zap.Error(err))
+			terror.Call(rs.Close)
+			return errors.Wrap(err, "upgradeToVer67 error")
 		}
 		if req.NumRows() == 0 {
 			break
 		}
-		updateBindInfo(iter, p, bindMap)
+		if err = updateBindInfo(iter, p, bindMap); err != nil {
+			terror.Call(rs.Close)
+			return err
+		}
 	}
 	terror.Call(rs.Close)
 
-	mustExecute(s, "DELETE FROM mysql.bind_info where source != 'builtin'")
+	if err = executeBootstrapSQL(s, "DELETE FROM mysql.bind_info where source != 'builtin'"); err != nil {
+		return err
+	}
 	for original, bind := range bindMap {
-		mustExecute(s, fmt.Sprintf("INSERT INTO mysql.bind_info VALUES(%s, %s, '', %s, %s, %s, %s, %s, %s)",
+		if err = executeBootstrapSQL(s, fmt.Sprintf("INSERT INTO mysql.bind_info VALUES(%s, %s, '', %s, %s, %s, %s, %s, %s)",
 			expression.Quote(original),
 			expression.Quote(bind.bindSQL),
 			expression.Quote(bind.status),
@@ -1310,11 +1427,14 @@ func upgradeToVer67(s sessionapi.Session, _ int64) {
 			expression.Quote(bind.charset),
 			expression.Quote(bind.collation),
 			expression.Quote(bind.source),
-		))
+		)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func updateBindInfo(iter *chunk.Iterator4Chunk, p *parser.Parser, bindMap map[string]bindInfo) {
+func updateBindInfo(iter *chunk.Iterator4Chunk, p *parser.Parser, bindMap map[string]bindInfo) error {
 	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 		bind := row.GetString(0)
 		db := row.GetString(1)
@@ -1328,7 +1448,7 @@ func updateBindInfo(iter *chunk.Iterator4Chunk, p *parser.Parser, bindMap map[st
 		collation := row.GetString(5)
 		stmt, err := p.ParseOneStmt(bind, charset, collation)
 		if err != nil {
-			logutil.BgLogger().Fatal("updateBindInfo error", zap.Error(err))
+			return errors.Wrap(err, "updateBindInfo error")
 		}
 		originWithDB := parser.Normalize(utilparser.RestoreWithDefaultDB(stmt, db, bind), "ON")
 		if _, ok := bindMap[originWithDB]; ok {
@@ -1349,140 +1469,164 @@ func updateBindInfo(iter *chunk.Iterator4Chunk, p *parser.Parser, bindMap map[st
 			source:     row.GetString(6),
 		}
 	}
+
+	return nil
 }
 
-func writeMemoryQuotaQuery(s sessionapi.Session) {
+func writeMemoryQuotaQuery(s sessionapi.Session) error {
 	comment := "memory_quota_query is 32GB by default in v3.0.x, 1GB by default in v4.0.x+"
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
 		mysql.SystemDB, mysql.TiDBTable, tidbDefMemoryQuotaQuery, 32<<30, comment, 32<<30,
 	)
 }
 
-func upgradeToVer62(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `ndv` bigint not null default 0", infoschema.ErrColumnExists)
+func upgradeToVer62(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `ndv` bigint not null default 0", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer63(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Create_tablespace_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tablespace_priv='Y' where Super_priv='Y'")
+func upgradeToVer63(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Create_tablespace_priv` ENUM('N','Y') DEFAULT 'N'", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tablespace_priv='Y' where Super_priv='Y'")
 }
 
-func upgradeToVer64(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Repl_slave_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Execute_priv`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Repl_client_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Repl_slave_priv`", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Repl_slave_priv='Y',Repl_client_priv='Y' where Super_priv='Y'")
+func upgradeToVer64(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Repl_slave_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Execute_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Repl_client_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Repl_slave_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Repl_slave_priv='Y',Repl_client_priv='Y' where Super_priv='Y'")
 }
 
-func upgradeToVer65(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateStatsFMSketchTable)
+func upgradeToVer65(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateStatsFMSketchTable)
 }
 
-func upgradeToVer66(s sessionapi.Session, _ int64) {
-	mustExecute(s, "set @@global.tidb_track_aggregate_memory_usage = 1")
+func upgradeToVer66(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "set @@global.tidb_track_aggregate_memory_usage = 1")
 }
 
-func upgradeToVer68(s sessionapi.Session, _ int64) {
-	mustExecute(s, "DELETE FROM mysql.global_variables where VARIABLE_NAME = 'tidb_enable_clustered_index' and VARIABLE_VALUE = 'OFF'")
+func upgradeToVer68(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "DELETE FROM mysql.global_variables where VARIABLE_NAME = 'tidb_enable_clustered_index' and VARIABLE_VALUE = 'OFF'")
 }
 
-func upgradeToVer69(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateGlobalGrantsTable)
+func upgradeToVer69(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateGlobalGrantsTable)
 }
 
-func upgradeToVer70(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN plugin CHAR(64) AFTER authentication_string", infoschema.ErrColumnExists)
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET plugin='mysql_native_password'")
+func upgradeToVer70(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN plugin CHAR(64) AFTER authentication_string", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET plugin='mysql_native_password'")
 }
 
-func upgradeToVer71(s sessionapi.Session, _ int64) {
-	mustExecute(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='OFF' WHERE VARIABLE_NAME = 'tidb_multi_statement_mode' AND VARIABLE_VALUE = 'WARN'")
+func upgradeToVer71(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='OFF' WHERE VARIABLE_NAME = 'tidb_multi_statement_mode' AND VARIABLE_VALUE = 'WARN'")
 }
 
-func upgradeToVer72(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_meta ADD COLUMN snapshot BIGINT(64) UNSIGNED NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
+func upgradeToVer72(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_meta ADD COLUMN snapshot BIGINT(64) UNSIGNED NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer73(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateCapturePlanBaselinesBlacklistTable)
+func upgradeToVer73(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateCapturePlanBaselinesBlacklistTable)
 }
 
-func upgradeToVer74(s sessionapi.Session, _ int64) {
+func upgradeToVer74(s sessionapi.Session, _ int64) error {
 	// The old default value of `tidb_stmt_summary_max_stmt_count` is 200, we want to enlarge this to the new default value when TiDB upgrade.
-	mustExecute(s, fmt.Sprintf("UPDATE mysql.global_variables SET VARIABLE_VALUE='%[1]v' WHERE VARIABLE_NAME = 'tidb_stmt_summary_max_stmt_count' AND CAST(VARIABLE_VALUE AS SIGNED) = 200", vardef.DefTiDBStmtSummaryMaxStmtCount))
+	return executeBootstrapSQL(s, fmt.Sprintf("UPDATE mysql.global_variables SET VARIABLE_VALUE='%[1]v' WHERE VARIABLE_NAME = 'tidb_stmt_summary_max_stmt_count' AND CAST(VARIABLE_VALUE AS SIGNED) = 200", vardef.DefTiDBStmtSummaryMaxStmtCount))
 }
 
-func upgradeToVer75(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user MODIFY COLUMN Host CHAR(255)")
-	doReentrantDDL(s, "ALTER TABLE mysql.global_priv MODIFY COLUMN Host CHAR(255)")
-	doReentrantDDL(s, "ALTER TABLE mysql.db MODIFY COLUMN Host CHAR(255)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Host CHAR(255)")
-	doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY COLUMN Host CHAR(255)")
+func upgradeToVer75(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user MODIFY COLUMN Host CHAR(255)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.global_priv MODIFY COLUMN Host CHAR(255)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.db MODIFY COLUMN Host CHAR(255)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Host CHAR(255)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY COLUMN Host CHAR(255)")
 }
 
-func upgradeToVer76(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY COLUMN Column_priv SET('Select','Insert','Update','References')")
+func upgradeToVer76(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.columns_priv MODIFY COLUMN Column_priv SET('Select','Insert','Update','References')")
 }
 
-func upgradeToVer77(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateColumnStatsUsageTable)
+func upgradeToVer77(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateColumnStatsUsageTable)
 }
 
-func upgradeToVer78(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets MODIFY upper_bound LONGBLOB NOT NULL")
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets MODIFY lower_bound LONGBLOB")
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms MODIFY last_analyze_pos LONGBLOB DEFAULT NULL")
+func upgradeToVer78(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets MODIFY upper_bound LONGBLOB NOT NULL"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_buckets MODIFY lower_bound LONGBLOB"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_histograms MODIFY last_analyze_pos LONGBLOB DEFAULT NULL")
 }
 
-func upgradeToVer79(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTableCacheMetaTable)
+func upgradeToVer79(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTableCacheMetaTable)
 }
 
-func upgradeToVer80(s sessionapi.Session, _ int64) {
+func upgradeToVer80(s sessionapi.Session, _ int64) error {
 	// Check whether tidb_analyze_version exists in mysql.global_variables.
 	// If it is missing, initialize it to 2. Earlier bootstrap logic used 1 for compatibility,
 	// but the supported write version is now 2 after the legacy analyze version 1 write path was removed.
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeVersion, 2)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeVersion, 2)
 }
 
 // For users that upgrade TiDB from a pre-4.0 version, we want to disable index merge by default.
 // This helps minimize query plan regressions.
-func upgradeToVer81(s sessionapi.Session, _ int64) {
+func upgradeToVer81(s sessionapi.Session, _ int64) error {
 	// Check if tidb_enable_index_merge exists in mysql.GLOBAL_VARIABLES.
 	// If not, insert "tidb_enable_index_merge | off".
-	initGlobalVariableIfNotExists(s, vardef.TiDBEnableIndexMerge, vardef.Off)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBEnableIndexMerge, vardef.Off)
 }
 
-func upgradeToVer82(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateAnalyzeOptionsTable)
+func upgradeToVer82(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateAnalyzeOptionsTable)
 }
 
-func upgradeToVer83(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateStatsHistoryTable)
+func upgradeToVer83(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateStatsHistoryTable)
 }
 
-func upgradeToVer84(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateStatsMetaHistoryTable)
+func upgradeToVer84(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateStatsMetaHistoryTable)
 }
 
-func upgradeToVer85(s sessionapi.Session, _ int64) {
-	mustExecute(s, fmt.Sprintf("UPDATE HIGH_PRIORITY mysql.bind_info SET status= '%s' WHERE status = '%s'", bindinfo.StatusEnabled, bindinfo.StatusUsing))
+func upgradeToVer85(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, fmt.Sprintf("UPDATE HIGH_PRIORITY mysql.bind_info SET status= '%s' WHERE status = '%s'", bindinfo.StatusEnabled, bindinfo.StatusUsing))
 }
 
-func upgradeToVer86(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Column_priv SET('Select','Insert','Update','References')")
+func upgradeToVer86(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Column_priv SET('Select','Insert','Update','References')")
 }
 
-func upgradeToVer87(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateAnalyzeJobsTable)
+func upgradeToVer87(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateAnalyzeJobsTable)
 }
 
-func upgradeToVer88(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `Repl_slave_priv` `Repl_slave_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Execute_priv`")
-	doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `Repl_client_priv` `Repl_client_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Repl_slave_priv`")
+func upgradeToVer88(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `Repl_slave_priv` `Repl_slave_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Execute_priv`"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.user CHANGE `Repl_client_priv` `Repl_client_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Repl_slave_priv`")
 }
 
-func upgradeToVer89(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateAdvisoryLocksTable)
+func upgradeToVer89(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateAdvisoryLocksTable)
 }
 
 // importConfigOption is a one-time import.
@@ -1491,294 +1635,361 @@ func upgradeToVer89(s sessionapi.Session, _ int64) {
 // (not guaranteed to be the same on all servers), and writes a message
 // to the error log. The message is important since the behavior is weird
 // (changes to the config file will no longer take effect past this point).
-func importConfigOption(s sessionapi.Session, configName, svName, valStr string) {
+func importConfigOption(s sessionapi.Session, configName, svName, valStr string) error {
 	message := fmt.Sprintf("%s is now configured by the system variable %s. One-time importing the value specified in tidb.toml file", configName, svName)
 	logutil.BgLogger().Warn(message, zap.String("value", valStr))
 	// We use insert ignore, since if its a duplicate we don't want to overwrite any user-set values.
 	sql := fmt.Sprintf("INSERT IGNORE INTO  %s.%s (`VARIABLE_NAME`, `VARIABLE_VALUE`) VALUES ('%s', '%s')",
 		mysql.SystemDB, mysql.GlobalVariablesTable, svName, valStr)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer90(s sessionapi.Session, _ int64) {
+func upgradeToVer90(s sessionapi.Session, _ int64) error {
 	valStr := variable.BoolToOnOff(config.GetGlobalConfig().EnableBatchDML)
-	importConfigOption(s, "enable-batch-dml", vardef.TiDBEnableBatchDML, valStr)
+	if err := importConfigOption(s, "enable-batch-dml", vardef.TiDBEnableBatchDML, valStr); err != nil {
+		return err
+	}
 	valStr = fmt.Sprint(config.GetGlobalConfig().MemQuotaQuery)
-	importConfigOption(s, "mem-quota-query", vardef.TiDBMemQuotaQuery, valStr)
+	if err := importConfigOption(s, "mem-quota-query", vardef.TiDBMemQuotaQuery, valStr); err != nil {
+		return err
+	}
 	valStr = fmt.Sprint(config.GetGlobalConfig().Log.QueryLogMaxLen)
-	importConfigOption(s, "query-log-max-len", vardef.TiDBQueryLogMaxLen, valStr)
+	if err := importConfigOption(s, "query-log-max-len", vardef.TiDBQueryLogMaxLen, valStr); err != nil {
+		return err
+	}
 	valStr = fmt.Sprint(config.GetGlobalConfig().Performance.CommitterConcurrency)
-	importConfigOption(s, "committer-concurrency", vardef.TiDBCommitterConcurrency, valStr)
+	if err := importConfigOption(s, "committer-concurrency", vardef.TiDBCommitterConcurrency, valStr); err != nil {
+		return err
+	}
 	valStr = variable.BoolToOnOff(config.GetGlobalConfig().Performance.RunAutoAnalyze)
-	importConfigOption(s, "run-auto-analyze", vardef.TiDBEnableAutoAnalyze, valStr)
+	if err := importConfigOption(s, "run-auto-analyze", vardef.TiDBEnableAutoAnalyze, valStr); err != nil {
+		return err
+	}
 	valStr = config.GetGlobalConfig().OOMAction
-	importConfigOption(s, "oom-action", vardef.TiDBMemOOMAction, valStr)
+	return importConfigOption(s, "oom-action", vardef.TiDBMemOOMAction, valStr)
 }
 
-func upgradeToVer91(s sessionapi.Session, _ int64) {
+func upgradeToVer91(s sessionapi.Session, _ int64) error {
 	valStr := variable.BoolToOnOff(config.GetGlobalConfig().PreparedPlanCache.Enabled)
-	importConfigOption(s, "prepared-plan-cache.enable", vardef.TiDBEnablePrepPlanCache, valStr)
+	if err := importConfigOption(s, "prepared-plan-cache.enable", vardef.TiDBEnablePrepPlanCache, valStr); err != nil {
+		return err
+	}
 
 	valStr = strconv.Itoa(int(config.GetGlobalConfig().PreparedPlanCache.Capacity))
-	importConfigOption(s, "prepared-plan-cache.capacity", vardef.TiDBPrepPlanCacheSize, valStr)
+	if err := importConfigOption(s, "prepared-plan-cache.capacity", vardef.TiDBPrepPlanCacheSize, valStr); err != nil {
+		return err
+	}
 
 	valStr = strconv.FormatFloat(config.GetGlobalConfig().PreparedPlanCache.MemoryGuardRatio, 'f', -1, 64)
-	importConfigOption(s, "prepared-plan-cache.memory-guard-ratio", vardef.TiDBPrepPlanCacheMemoryGuardRatio, valStr)
+	return importConfigOption(s, "prepared-plan-cache.memory-guard-ratio", vardef.TiDBPrepPlanCacheMemoryGuardRatio, valStr)
 }
 
-func upgradeToVer93(s sessionapi.Session, _ int64) {
+func upgradeToVer93(s sessionapi.Session, _ int64) error {
 	valStr := variable.BoolToOnOff(config.GetGlobalConfig().OOMUseTmpStorage)
-	importConfigOption(s, "oom-use-tmp-storage", vardef.TiDBEnableTmpStorageOnOOM, valStr)
+	return importConfigOption(s, "oom-use-tmp-storage", vardef.TiDBEnableTmpStorageOnOOM, valStr)
 }
 
-func upgradeToVer94(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBMDLView)
+func upgradeToVer94(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBMDLView)
 }
 
-func upgradeToVer95(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `User_attributes` JSON")
+func upgradeToVer95(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `User_attributes` JSON")
 }
 
-func upgradeToVer97(s sessionapi.Session, _ int64) {
+func upgradeToVer97(s sessionapi.Session, _ int64) error {
 	// Check if tidb_opt_range_max_size exists in mysql.GLOBAL_VARIABLES.
 	// If not, insert "tidb_opt_range_max_size | 0" since this is the old behavior before we introduce this variable.
-	initGlobalVariableIfNotExists(s, vardef.TiDBOptRangeMaxSize, 0)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBOptRangeMaxSize, 0)
 }
 
-func upgradeToVer98(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Token_issuer` varchar(255)")
+func upgradeToVer98(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Token_issuer` varchar(255)")
 }
 
-func upgradeToVer99Before(s sessionapi.Session) {
-	mustExecute(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
+func upgradeToVer99Before(s sessionapi.Session) error {
+	return executeBootstrapSQL(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableMDL, 0)
 }
 
-func upgradeToVer99After(s sessionapi.Session) {
+func upgradeToVer99After(s sessionapi.Session) error {
 	sql := fmt.Sprintf("UPDATE HIGH_PRIORITY %[1]s.%[2]s SET VARIABLE_VALUE = %[4]d WHERE VARIABLE_NAME = '%[3]s'",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableMDL, 1)
-	mustExecute(s, sql)
+	if err := executeBootstrapSQL(s, sql); err != nil {
+		return err
+	}
 	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), s.GetStore(), true, func(_ context.Context, txn kv.Transaction) error {
 		t := meta.NewMutator(txn)
 		return t.SetMetadataLock(true)
 	})
-	terror.MustNil(err)
+	return errors.Trace(err)
 }
 
-func upgradeToVer100(s sessionapi.Session, _ int64) {
+func upgradeToVer100(s sessionapi.Session, _ int64) error {
 	valStr := strconv.Itoa(int(config.GetGlobalConfig().Performance.ServerMemoryQuota))
-	importConfigOption(s, "performance.server-memory-quota", vardef.TiDBServerMemoryLimit, valStr)
+	return importConfigOption(s, "performance.server-memory-quota", vardef.TiDBServerMemoryLimit, valStr)
 }
 
-func upgradeToVer101(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreatePlanReplayerStatusTable)
+func upgradeToVer101(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreatePlanReplayerStatusTable)
 }
 
-func upgradeToVer102(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreatePlanReplayerTaskTable)
+func upgradeToVer102(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreatePlanReplayerTaskTable)
 }
 
-func upgradeToVer103(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateStatsTableLockedTable)
+func upgradeToVer103(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateStatsTableLockedTable)
 }
 
-func upgradeToVer104(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `sql_digest` varchar(64)")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `plan_digest` varchar(64)")
+func upgradeToVer104(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `sql_digest` varchar(64)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `plan_digest` varchar(64)")
 }
 
 // For users that upgrade TiDB from a pre-6.0 version, we want to disable tidb cost model2 by default to keep plans unchanged.
-func upgradeToVer105(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBCostModelVersion, "1")
+func upgradeToVer105(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBCostModelVersion, "1")
 }
 
-func upgradeToVer106(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreatePasswordHistoryTable)
-	doReentrantDDL(s, "Alter table mysql.user add COLUMN IF NOT EXISTS `Password_reuse_history` smallint unsigned  DEFAULT NULL AFTER `Create_Tablespace_Priv` ")
-	doReentrantDDL(s, "Alter table mysql.user add COLUMN IF NOT EXISTS `Password_reuse_time` smallint unsigned DEFAULT NULL AFTER `Password_reuse_history`")
+func upgradeToVer106(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, metadef.CreatePasswordHistoryTable); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "Alter table mysql.user add COLUMN IF NOT EXISTS `Password_reuse_history` smallint unsigned  DEFAULT NULL AFTER `Create_Tablespace_Priv` "); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "Alter table mysql.user add COLUMN IF NOT EXISTS `Password_reuse_time` smallint unsigned DEFAULT NULL AFTER `Password_reuse_history`")
 }
 
-func upgradeToVer107(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_expired` ENUM('N','Y') NOT NULL DEFAULT 'N'")
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_last_changed` TIMESTAMP DEFAULT CURRENT_TIMESTAMP()")
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_lifetime` SMALLINT UNSIGNED DEFAULT NULL")
+func upgradeToVer107(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_expired` ENUM('N','Y') NOT NULL DEFAULT 'N'"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_last_changed` TIMESTAMP DEFAULT CURRENT_TIMESTAMP()"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Password_lifetime` SMALLINT UNSIGNED DEFAULT NULL")
 }
 
-func upgradeToVer108(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBTTLTableStatusTable)
+func upgradeToVer108(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBTTLTableStatusTable)
 }
 
 // For users that upgrade TiDB from a 6.2-6.4 version, we want to disable tidb gc_aware_memory_track by default.
-func upgradeToVer109(s sessionapi.Session, _ int64) {
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
+func upgradeToVer109(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableGCAwareMemoryTrack, 0)
 }
 
 // For users that upgrade TiDB from a 5.4-6.4 version, we want to enable tidb tidb_stats_load_pseudo_timeout by default.
-func upgradeToVer110(s sessionapi.Session, _ int64) {
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
+func upgradeToVer110(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBStatsLoadPseudoTimeout, 1)
 }
 
-func upgradeToVer130(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_meta_history ADD COLUMN IF NOT EXISTS `source` varchar(40) NOT NULL after `version`;")
+func upgradeToVer130(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_meta_history ADD COLUMN IF NOT EXISTS `source` varchar(40) NOT NULL after `version`;")
 }
 
-func upgradeToVer131(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBTTLTaskTable)
-	doReentrantDDL(s, metadef.CreateTiDBTTLJobHistoryTable)
+func upgradeToVer131(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, metadef.CreateTiDBTTLTaskTable); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, metadef.CreateTiDBTTLJobHistoryTable)
 }
 
-func upgradeToVer132(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBMDLView)
+func upgradeToVer132(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBMDLView)
 }
 
-func upgradeToVer133(s sessionapi.Session, _ int64) {
-	mustExecute(s, "UPDATE HIGH_PRIORITY %n.%n set VARIABLE_VALUE = %? where VARIABLE_NAME = %? and VARIABLE_VALUE = %?;",
+func upgradeToVer133(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY %n.%n set VARIABLE_VALUE = %? where VARIABLE_NAME = %? and VARIABLE_VALUE = %?;",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.DefTiDBServerMemoryLimit, vardef.TiDBServerMemoryLimit, "0")
 }
 
-func upgradeToVer134(s sessionapi.Session, _ int64) {
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.ForeignKeyChecks, vardef.On)
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableForeignKey, vardef.On)
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableHistoricalStats, vardef.On)
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnablePlanReplayerCapture, vardef.On)
-	mustExecute(s, "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE = %? WHERE VARIABLE_NAME = %? AND VARIABLE_VALUE = %?;", mysql.SystemDB, mysql.GlobalVariablesTable, "4", vardef.TiDBStoreBatchSize, "0")
+func upgradeToVer134(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.ForeignKeyChecks, vardef.On); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableForeignKey, vardef.On); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnableHistoricalStats, vardef.On); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBEnablePlanReplayerCapture, vardef.On); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE = %? WHERE VARIABLE_NAME = %? AND VARIABLE_VALUE = %?;", mysql.SystemDB, mysql.GlobalVariablesTable, "4", vardef.TiDBStoreBatchSize, "0")
 }
 
 // For users that upgrade TiDB from a pre-7.0 version, we want to set tidb_opt_advanced_join_hint to off by default to keep plans unchanged.
-func upgradeToVer135(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBOptAdvancedJoinHint, false)
+func upgradeToVer135(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBOptAdvancedJoinHint, false)
 }
 
-func upgradeToVer136(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBGlobalTaskTable)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask DROP INDEX namespace", dbterror.ErrCantDropFieldOrKey)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_task_key(task_key)", dbterror.ErrDupKeyName)
+func upgradeToVer136(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, metadef.CreateTiDBGlobalTaskTable); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask DROP INDEX namespace", dbterror.ErrCantDropFieldOrKey); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_task_key(task_key)", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer137(_ sessionapi.Session, _ int64) {
+func upgradeToVer137(_ sessionapi.Session, _ int64) error {
 	// NOOP, we don't depend on ddl to init the default group due to backward compatible issue.
+
+	return nil
 }
 
 // For users that upgrade TiDB from a version below 7.0, we want to enable tidb tidb_enable_null_aware_anti_join by default.
-func upgradeToVer138(s sessionapi.Session, _ int64) {
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBOptimizerEnableNAAJ, vardef.On)
+func upgradeToVer138(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBOptimizerEnableNAAJ, vardef.On)
 }
 
-func upgradeToVer139(sessionapi.Session, int64) {}
+func upgradeToVer139(sessionapi.Session, int64) error {
+	return nil
+}
 
-func upgradeToVer140(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `task_key` VARCHAR(256) NOT NULL AFTER `id`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD UNIQUE KEY task_key(task_key)", dbterror.ErrDupKeyName)
+func upgradeToVer140(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `task_key` VARCHAR(256) NOT NULL AFTER `id`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD UNIQUE KEY task_key(task_key)", dbterror.ErrDupKeyName)
 }
 
 // upgradeToVer141 sets the value of `tidb_session_plan_cache_size` as `tidb_prepared_plan_cache_size` for compatibility,
 // and update tidb_load_based_replica_read_threshold from 0 to 4.
-func upgradeToVer141(s sessionapi.Session, _ int64) {
+func upgradeToVer141(s sessionapi.Session, _ int64) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rs, err := s.ExecuteInternal(ctx, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
 		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBPrepPlanCacheSize)
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	req := rs.NewChunk(nil)
 	err = rs.Next(ctx, req)
 	if err != nil || req.NumRows() == 0 {
-		return
+		return nil
 	}
 	row := req.GetRow(0)
 	if row.IsNull(0) {
-		return
+		return nil
 	}
 	val := row.GetString(0)
 
-	mustExecute(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
-		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBSessionPlanCacheSize, val)
-	mustExecute(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBLoadBasedReplicaReadThreshold, vardef.DefTiDBLoadBasedReplicaReadThreshold.String())
+	if err := executeBootstrapSQL(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
+		mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBSessionPlanCacheSize, val); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBLoadBasedReplicaReadThreshold, vardef.DefTiDBLoadBasedReplicaReadThreshold.String())
 }
 
-func upgradeToVer142(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBEnableNonPreparedPlanCache, vardef.Off)
+func upgradeToVer142(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBEnableNonPreparedPlanCache, vardef.Off)
 }
 
-func upgradeToVer143(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `error` BLOB", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `error` BLOB", infoschema.ErrColumnExists)
+func upgradeToVer143(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `error` BLOB", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `error` BLOB", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer144(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBPlanCacheInvalidationOnFreshStats, vardef.Off)
+func upgradeToVer144(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBPlanCacheInvalidationOnFreshStats, vardef.Off)
 }
 
-func upgradeToVer146(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_meta_history ADD INDEX idx_create_time (create_time)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_history ADD INDEX idx_create_time (create_time)", dbterror.ErrDupKeyName)
+func upgradeToVer146(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.stats_meta_history ADD INDEX idx_create_time (create_time)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_history ADD INDEX idx_create_time (create_time)", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer167(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `step` INT AFTER `id`", infoschema.ErrColumnExists)
+func upgradeToVer167(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `step` INT AFTER `id`", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer168(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBImportJobsTable)
+func upgradeToVer168(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBImportJobsTable)
 }
 
-func upgradeToVer169(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBRunawayQueriesTable)
+func upgradeToVer169(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBRunawayQueriesTable)
 }
 
-func upgradeToVer170(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBTimersTable)
+func upgradeToVer170(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBTimersTable)
 }
 
-func upgradeToVer171(s sessionapi.Session, _ int64) {
-	mustExecute(s, "ALTER TABLE mysql.tidb_runaway_queries CHANGE COLUMN `tidb_server` `tidb_server` varchar(512)")
+func upgradeToVer171(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "ALTER TABLE mysql.tidb_runaway_queries CHANGE COLUMN `tidb_server` `tidb_server` varchar(512)")
 }
 
-func upgradeToVer172(s sessionapi.Session, _ int64) {
-	mustExecute(s, "DROP TABLE IF EXISTS mysql.tidb_runaway_quarantined_watch")
-	mustExecute(s, metadef.CreateTiDBRunawayWatchTable)
-	mustExecute(s, metadef.CreateTiDBRunawayWatchDoneTable)
+func upgradeToVer172(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, "DROP TABLE IF EXISTS mysql.tidb_runaway_quarantined_watch"); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, metadef.CreateTiDBRunawayWatchTable); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, metadef.CreateTiDBRunawayWatchDoneTable)
 }
 
-func upgradeToVer173(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `summary` JSON", infoschema.ErrColumnExists)
+func upgradeToVer173(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `summary` JSON", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer174(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `step` INT AFTER `id`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `error` BLOB", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history DROP INDEX `namespace`", dbterror.ErrCantDropFieldOrKey)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_task_key`(`task_key`)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_state_update_time`(`state_update_time`)", dbterror.ErrDupKeyName)
+func upgradeToVer174(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `step` INT AFTER `id`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `error` BLOB", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history DROP INDEX `namespace`", dbterror.ErrCantDropFieldOrKey); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_task_key`(`task_key`)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_state_update_time`(`state_update_time`)", dbterror.ErrDupKeyName)
 }
 
 // upgradeToVer175 updates normalized bindings of `in (?)` to `in (...)` to solve
 // the issue #44298 that bindings for `in (?)` can't work for `in (?, ?, ?)`.
 // After this update, multiple bindings may have the same `original_sql`, but it's OK, and
 // for safety, don't remove duplicated bindings when upgrading.
-func upgradeToVer175(s sessionapi.Session, _ int64) {
-	var err error
-	mustExecute(s, "BEGIN PESSIMISTIC")
+func upgradeToVer175(s sessionapi.Session, _ int64) (err error) {
+	if err = executeBootstrapSQL(s, "BEGIN PESSIMISTIC"); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
-			mustExecute(s, "ROLLBACK")
+			_ = executeBootstrapSQL(s, "ROLLBACK")
 			return
 		}
-		mustExecute(s, "COMMIT")
+		err = executeBootstrapSQL(s, "COMMIT")
 	}()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
-	rs, err := s.ExecuteInternal(ctx, "SELECT original_sql, bind_sql FROM mysql.bind_info WHERE source != 'builtin'")
+	var rs sqlexec.RecordSet
+	rs, err = s.ExecuteInternal(ctx, "SELECT original_sql, bind_sql FROM mysql.bind_info WHERE source != 'builtin'")
 	if err != nil {
-		logutil.BgLogger().Fatal("upgradeToVer175 error", zap.Error(err))
-		return
+		return errors.Wrap(err, "upgradeToVer175 error")
 	}
 	req := rs.NewChunk(nil)
 	updateStmts := make([]string, 0, 4)
 	for {
 		err = rs.Next(ctx, req)
 		if err != nil {
-			logutil.BgLogger().Fatal("upgradeToVer175 error", zap.Error(err))
-			return
+			_ = rs.Close()
+			return errors.Wrap(err, "upgradeToVer175 error")
 		}
 		if req.NumRows() == 0 {
 			break
@@ -1796,29 +2007,36 @@ func upgradeToVer175(s sessionapi.Session, _ int64) {
 		}
 		req.Reset()
 	}
-	if err := rs.Close(); err != nil {
-		logutil.BgLogger().Fatal("upgradeToVer175 error", zap.Error(err))
+	if err = rs.Close(); err != nil {
+		return errors.Wrap(err, "upgradeToVer175 error")
 	}
 	for _, updateStmt := range updateStmts {
-		mustExecute(s, updateStmt)
+		if err = executeBootstrapSQL(s, updateStmt); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func upgradeToVer176(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBGlobalTaskHistoryTable)
+func upgradeToVer176(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBGlobalTaskHistoryTable)
 }
 
-func upgradeToVer177(s sessionapi.Session, _ int64) {
+func upgradeToVer177(s sessionapi.Session, _ int64) error {
 	// ignore error when upgrading from v7.4 to higher version.
-	doReentrantDDL(s, metadef.CreateDistFrameworkMetaTable, infoschema.ErrTableExists)
+	if err := doReentrantDDL(s, metadef.CreateDistFrameworkMetaTable, infoschema.ErrTableExists); err != nil {
+		return err
+	}
 	err := s.GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar(context.Background(), vardef.TiDBEnableAsyncMergeGlobalStats, vardef.Off)
 	if err != nil {
-		logutil.BgLogger().Fatal("upgradeToVer177 error", zap.Error(err))
+		return errors.Wrap(err, "upgradeToVer177 error")
 	}
+
+	return nil
 }
 
 // writeDDLTableVersion writes mDDLTableVersion into mysql.tidb
-func writeDDLTableVersion(s sessionapi.Session) {
+func writeDDLTableVersion(s sessionapi.Session) error {
 	var err error
 	var ddlTableVersion meta.DDLTableVersion
 	err = kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap), s.GetStore(), true, func(_ context.Context, txn kv.Transaction) error {
@@ -1826,8 +2044,10 @@ func writeDDLTableVersion(s sessionapi.Session) {
 		ddlTableVersion, err = t.GetDDLTableVersion()
 		return err
 	})
-	terror.MustNil(err)
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "DDL Table Version. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "DDL Table Version. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
 		mysql.SystemDB,
 		mysql.TiDBTable,
 		tidbDDLTableVersion,
@@ -1836,159 +2056,233 @@ func writeDDLTableVersion(s sessionapi.Session) {
 	)
 }
 
-func upgradeToVer178(s sessionapi.Session, _ int64) {
-	writeDDLTableVersion(s)
+func upgradeToVer178(s sessionapi.Session, _ int64) error {
+	return writeDDLTableVersion(s)
 }
 
-func upgradeToVer179(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.global_variables MODIFY COLUMN `VARIABLE_VALUE` varchar(16383)")
+func upgradeToVer179(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.global_variables MODIFY COLUMN `VARIABLE_VALUE` varchar(16383)")
 }
 
-func upgradeToVer190(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists)
+func upgradeToVer190(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `concurrency` INT AFTER `checkpoint`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `ordinal` int AFTER `meta`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `concurrency` INT AFTER `checkpoint`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `ordinal` int AFTER `meta`", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `concurrency` INT AFTER `checkpoint`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `ordinal` int AFTER `meta`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `concurrency` INT AFTER `checkpoint`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `ordinal` int AFTER `meta`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_exec_id(exec_id)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD UNIQUE INDEX uk_task_key_step_ordinal(task_key, step, ordinal)", dbterror.ErrDupKeyName)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_exec_id(exec_id)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask ADD UNIQUE INDEX uk_task_key_step_ordinal(task_key, step, ordinal)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
 
-	doReentrantDDL(s, "ALTER TABLE mysql.dist_framework_meta ADD COLUMN `cpu_count` INT DEFAULT 0 AFTER `role`", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.dist_framework_meta ADD COLUMN `cpu_count` INT DEFAULT 0 AFTER `role`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 
-	doReentrantDDL(s, "ALTER TABLE mysql.dist_framework_meta MODIFY COLUMN `host` VARCHAR(261)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask MODIFY COLUMN `exec_id` VARCHAR(261)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history MODIFY COLUMN `exec_id` VARCHAR(261)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task MODIFY COLUMN `dispatcher_id` VARCHAR(261)")
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history MODIFY COLUMN `dispatcher_id` VARCHAR(261)")
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.dist_framework_meta MODIFY COLUMN `host` VARCHAR(261)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask MODIFY COLUMN `exec_id` VARCHAR(261)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history MODIFY COLUMN `exec_id` VARCHAR(261)"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task MODIFY COLUMN `dispatcher_id` VARCHAR(261)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history MODIFY COLUMN `dispatcher_id` VARCHAR(261)")
 }
 
-func upgradeToVer191(s sessionapi.Session, _ int64) {
+func upgradeToVer191(s sessionapi.Session, _ int64) error {
 	sql := fmt.Sprintf("INSERT HIGH_PRIORITY IGNORE INTO %s.%s VALUES('%s', '%s')",
 		mysql.SystemDB, mysql.GlobalVariablesTable,
 		vardef.TiDBTxnMode, vardef.OptimisticTxnMode)
-	mustExecute(s, sql)
+	return executeBootstrapSQL(s, sql)
 }
 
-func upgradeToVer192(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateRequestUnitByGroupTable)
+func upgradeToVer192(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateRequestUnitByGroupTable)
 }
 
-func upgradeToVer193(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBMDLView)
+func upgradeToVer193(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBMDLView)
 }
 
-func upgradeToVer194(s sessionapi.Session, _ int64) {
-	mustExecute(s, "DROP TABLE IF EXISTS mysql.load_data_jobs")
+func upgradeToVer194(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, "DROP TABLE IF EXISTS mysql.load_data_jobs")
 }
 
-func upgradeToVer195(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.DropMySQLIndexUsageTable)
+func upgradeToVer195(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.DropMySQLIndexUsageTable)
 }
 
-func upgradeToVer196(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN target_scope VARCHAR(256) DEFAULT '' AFTER `step`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN target_scope VARCHAR(256) DEFAULT '' AFTER `step`;", infoschema.ErrColumnExists)
+func upgradeToVer196(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN target_scope VARCHAR(256) DEFAULT '' AFTER `step`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN target_scope VARCHAR(256) DEFAULT '' AFTER `step`;", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer197(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBMDLView)
+func upgradeToVer197(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBMDLView)
 }
 
-func upgradeToVer198(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_mdl_info ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT '';", infoschema.ErrColumnExists)
+func upgradeToVer198(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_mdl_info ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT '';", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer209(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBResourceControlStrictMode, vardef.Off)
+func upgradeToVer209(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBResourceControlStrictMode, vardef.Off)
 }
 
-func upgradeToVer210(s sessionapi.Session, _ int64) {
+func upgradeToVer210(s sessionapi.Session, _ int64) error {
 	// Check if tidb_analyze_column_options exists in mysql.GLOBAL_VARIABLES.
 	// If not, set tidb_analyze_column_options to ALL since this is the old behavior before we introduce this variable.
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeColumnOptions, ast.AllColumns.String())
+	if err := initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeColumnOptions, ast.AllColumns.String()); err != nil {
+		return err
+	}
 
 	// Check if tidb_opt_projection_push_down exists in mysql.GLOBAL_VARIABLES.
 	// If not, set tidb_opt_projection_push_down to Off since this is the old behavior before we introduce this variable.
-	initGlobalVariableIfNotExists(s, vardef.TiDBOptProjectionPushDown, vardef.Off)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBOptProjectionPushDown, vardef.Off)
 }
 
-func upgradeToVer211(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `summary` JSON", infoschema.ErrColumnExists)
+func upgradeToVer211(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `summary` JSON", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer212(s sessionapi.Session, ver int64) {
+func upgradeToVer212(s sessionapi.Session, ver int64) error {
 	// need to ensure curVersion has the column before rename.
 	// version169 created `tidb_runaway_queries` table
 	// version172 created `tidb_runaway_watch` and `tidb_runaway_watch_done` tables
 	if ver < version172 {
-		return
+		return nil
 	}
 	// version212 changed a lots of runaway related table.
 	// 1. switchGroup: add column `switch_group_name` to `mysql.tidb_runaway_watch` and `mysql.tidb_runaway_watch_done`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD COLUMN `switch_group_name` VARCHAR(32) DEFAULT '' AFTER `action`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD COLUMN `switch_group_name` VARCHAR(32) DEFAULT '' AFTER `action`;", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD COLUMN `switch_group_name` VARCHAR(32) DEFAULT '' AFTER `action`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD COLUMN `switch_group_name` VARCHAR(32) DEFAULT '' AFTER `action`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// 2. modify column `plan_digest` type, modify column `time` to `start_time,
 	// modify column `original_sql` to `sample_sql` and unique union key to `mysql.tidb_runaway_queries`.
 	// add column `sql_digest`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `sql_digest` varchar(64) DEFAULT '' AFTER `original_sql`;", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `sql_digest` varchar(64) DEFAULT '' AFTER `original_sql`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// add column `repeats`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `repeats` int DEFAULT 1 AFTER `time`;", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `repeats` int DEFAULT 1 AFTER `time`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// rename column name from `time` to `start_time`, will auto rebuild the index.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `time` TO `start_time`", infoschema.ErrColumnNotExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `time` TO `start_time`", infoschema.ErrColumnNotExists); err != nil {
+		return err
+	}
 	// rename column `original_sql` to `sample_sql`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `original_sql` TO `sample_sql`", infoschema.ErrColumnNotExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `original_sql` TO `sample_sql`", infoschema.ErrColumnNotExists); err != nil {
+		return err
+	}
 	// modify column type of `plan_digest`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `plan_digest` varchar(64) DEFAULT '';", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `plan_digest` varchar(64) DEFAULT '';", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// 3. modify column length of `action`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `action` VARCHAR(64) NOT NULL;", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `action` VARCHAR(64) NOT NULL;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
 	// 4. add column `rule` to `mysql.tidb_runaway_watch`, `mysql.tidb_runaway_watch_done` and `mysql.tidb_runaway_queries`.
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `tidb_server`;", infoschema.ErrColumnExists)
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `tidb_server`;", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer213(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBPITRIDMapTable)
+func upgradeToVer213(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBPITRIDMapTable)
 }
 
-func upgradeToVer214(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateIndexAdvisorResultsTable)
-	mustExecute(s, metadef.CreateTiDBKernelOptionsTable)
+func upgradeToVer214(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, metadef.CreateIndexAdvisorResultsTable); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, metadef.CreateTiDBKernelOptionsTable)
 }
 
-func upgradeToVer215(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBEnableINLJoinInnerMultiPattern, vardef.Off)
+func upgradeToVer215(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBEnableINLJoinInnerMultiPattern, vardef.Off)
 }
 
-func upgradeToVer216(s sessionapi.Session, _ int64) {
-	mustExecute(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='' WHERE VARIABLE_NAME = 'tidb_scatter_region' AND VARIABLE_VALUE = 'OFF'")
-	mustExecute(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='table' WHERE VARIABLE_NAME = 'tidb_scatter_region' AND VARIABLE_VALUE = 'ON'")
+func upgradeToVer216(s sessionapi.Session, _ int64) error {
+	if err := executeBootstrapSQL(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='' WHERE VARIABLE_NAME = 'tidb_scatter_region' AND VARIABLE_VALUE = 'OFF'"); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, "UPDATE mysql.global_variables SET VARIABLE_VALUE='table' WHERE VARIABLE_NAME = 'tidb_scatter_region' AND VARIABLE_VALUE = 'ON'")
 }
 
-func upgradeToVer217(s sessionapi.Session, _ int64) {
+func upgradeToVer217(s sessionapi.Session, _ int64) error {
 	// If tidb_schema_cache_size does not exist, insert a record and set the value to 0
 	// Otherwise do nothing.
-	mustExecute(s, "INSERT IGNORE INTO mysql.global_variables VALUES ('tidb_schema_cache_size', 0)")
+	return executeBootstrapSQL(s, "INSERT IGNORE INTO mysql.global_variables VALUES ('tidb_schema_cache_size', 0)")
 }
 
-func upgradeToVer218(_ sessionapi.Session, _ int64) {
+func upgradeToVer218(_ sessionapi.Session, _ int64) error {
 	// empty, just make lint happy.
+
+	return nil
 }
 
-func upgradeToVer239(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN modify_params json AFTER `error`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN modify_params json AFTER `error`;", infoschema.ErrColumnExists)
+func upgradeToVer239(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN modify_params json AFTER `error`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN modify_params json AFTER `error`;", infoschema.ErrColumnExists)
 }
 
 const (
@@ -2001,26 +2295,40 @@ const (
 	addAnalyzeJobsSchemaTablePartitionStateIndex = "ALTER TABLE mysql.analyze_jobs ADD INDEX idx_schema_table_partition_state (table_schema, table_name, partition_name, state)"
 )
 
-func upgradeToVer240(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, addAnalyzeJobsSchemaTableStateIndex, dbterror.ErrDupKeyName)
-	doReentrantDDL(s, addAnalyzeJobsSchemaTablePartitionStateIndex, dbterror.ErrDupKeyName)
+func upgradeToVer240(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, addAnalyzeJobsSchemaTableStateIndex, dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, addAnalyzeJobsSchemaTablePartitionStateIndex, dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer241(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.global_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.db ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.columns_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.global_grants ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.default_roles ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
+func upgradeToVer241(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.global_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.db ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tables_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.columns_priv ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.global_grants ADD INDEX i_user (user)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.default_roles ADD INDEX i_user (user)", dbterror.ErrDupKeyName)
 }
 
 // writeClusterID writes cluster id into mysql.tidb
-func writeClusterID(s sessionapi.Session) {
+func writeClusterID(s sessionapi.Session) error {
 	clusterID := s.GetStore().GetClusterID()
 
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Cluster ID.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Cluster ID.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
 		mysql.SystemDB,
 		mysql.TiDBTable,
 		tidbClusterID,
@@ -2029,43 +2337,51 @@ func writeClusterID(s sessionapi.Session) {
 	)
 }
 
-func upgradeToVer242(s sessionapi.Session, _ int64) {
-	writeClusterID(s)
-	mustExecute(s, metadef.CreateTiDBWorkloadValuesTable)
+func upgradeToVer242(s sessionapi.Session, _ int64) error {
+	if err := writeClusterID(s); err != nil {
+		return err
+	}
+	return executeBootstrapSQL(s, metadef.CreateTiDBWorkloadValuesTable)
 }
 
-func upgradeToVer243(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN extra_params json AFTER max_node_count;", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN extra_params json AFTER max_node_count;", infoschema.ErrColumnExists)
+func upgradeToVer243(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN extra_params json AFTER max_node_count;", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN extra_params json AFTER max_node_count;", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer244(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Max_user_connections` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `Password_lifetime`")
+func upgradeToVer244(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Max_user_connections` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `Password_lifetime`")
 }
 
-func upgradeToVer245(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN original_sql LONGTEXT NOT NULL")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN bind_sql LONGTEXT NOT NULL")
+func upgradeToVer245(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN original_sql LONGTEXT NOT NULL"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN bind_sql LONGTEXT NOT NULL")
 }
 
-func upgradeToVer246(s sessionapi.Session, _ int64) {
+func upgradeToVer246(s sessionapi.Session, _ int64) error {
 	// log duplicated digests that will be set to null.
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rs, err := s.ExecuteInternal(ctx,
 		`select plan_digest, sql_digest from mysql.bind_info group by plan_digest, sql_digest having count(1) > 1`)
 	if err != nil {
-		logutil.BgLogger().Fatal("failed to get duplicated plan and sql digests", zap.Error(err))
-		return
+		return errors.Wrap(err, "failed to get duplicated plan and sql digests")
 	}
 	req := rs.NewChunk(nil)
 	duplicatedDigests := make(map[string]struct{})
 	for {
 		err = rs.Next(ctx, req)
 		if err != nil {
-			logutil.BgLogger().Fatal("failed to get duplicated plan and sql digests", zap.Error(err))
-			return
+			return errors.Wrap(err, "failed to get duplicated plan and sql digests")
 		}
 		if req.NumRows() == 0 {
 			break
@@ -2091,106 +2407,132 @@ func upgradeToVer246(s sessionapi.Session, _ int64) {
 	// to avoid the failure of adding the unique index, remove duplicated rows on these 2 digest columns first.
 	// in most cases, there should be no duplicated rows, since now we only store one binding for each sql_digest.
 	// compared with upgrading failure, it's OK to set these 2 columns to null.
-	doReentrantDDL(s, `UPDATE mysql.bind_info SET plan_digest=null, sql_digest=null
+	if err := doReentrantDDL(s, `UPDATE mysql.bind_info SET plan_digest=null, sql_digest=null
                        WHERE (plan_digest, sql_digest) in (
                          select plan_digest, sql_digest from mysql.bind_info
-                         group by plan_digest, sql_digest having count(1) > 1)`)
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN sql_digest VARCHAR(64) DEFAULT NULL")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN plan_digest VARCHAR(64) DEFAULT NULL")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD UNIQUE INDEX digest_index(plan_digest, sql_digest)", dbterror.ErrDupKeyName)
+                         group by plan_digest, sql_digest having count(1) > 1)`); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN sql_digest VARCHAR(64) DEFAULT NULL"); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN plan_digest VARCHAR(64) DEFAULT NULL"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD UNIQUE INDEX digest_index(plan_digest, sql_digest)", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer247(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.stats_meta ADD COLUMN last_stats_histograms_version bigint unsigned DEFAULT NULL", infoschema.ErrColumnExists)
+func upgradeToVer247(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.stats_meta ADD COLUMN last_stats_histograms_version bigint unsigned DEFAULT NULL", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer248(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD COLUMN restore_id BIGINT NOT NULL DEFAULT 0", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map DROP PRIMARY KEY")
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD PRIMARY KEY(restore_id, restored_ts, upstream_cluster_id, segment_id)")
+func upgradeToVer248(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD COLUMN restore_id BIGINT NOT NULL DEFAULT 0", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map DROP PRIMARY KEY"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD PRIMARY KEY(restore_id, restored_ts, upstream_cluster_id, segment_id)")
 }
 
-func upgradeToVer249(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBRestoreRegistryTable)
+func upgradeToVer249(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBRestoreRegistryTable)
 }
 
-func upgradeToVer250(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD INDEX idx_keyspace(keyspace)", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD INDEX idx_keyspace(keyspace)", dbterror.ErrDupKeyName)
+func upgradeToVer250(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task ADD INDEX idx_keyspace(keyspace)", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_global_task_history ADD INDEX idx_keyspace(keyspace)", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer251(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_import_jobs ADD COLUMN `group_key` VARCHAR(256) NOT NULL DEFAULT '' AFTER `created_by`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_import_jobs ADD INDEX idx_group_key(group_key)", dbterror.ErrDupKeyName)
+func upgradeToVer251(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_import_jobs ADD COLUMN `group_key` VARCHAR(256) NOT NULL DEFAULT '' AFTER `created_by`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_import_jobs ADD INDEX idx_group_key(group_key)", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer252(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(6)")
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(6)")
+func upgradeToVer252(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(6)"); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(6)")
 }
 
-func upgradeToVer253(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN last_used_date DATE DEFAULT NULL AFTER `plan_digest`", infoschema.ErrColumnExists)
+func upgradeToVer253(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.bind_info ADD COLUMN last_used_date DATE DEFAULT NULL AFTER `plan_digest`", infoschema.ErrColumnExists)
 }
 
-func upgradeToVer254(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD INDEX idx_start_time(start_time) COMMENT 'accelerate the speed when syncing new watch records'", dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD INDEX idx_done_time(done_time) COMMENT 'accelerate the speed when syncing done watch records'", dbterror.ErrDupKeyName)
+func upgradeToVer254(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch ADD INDEX idx_start_time(start_time) COMMENT 'accelerate the speed when syncing new watch records'", dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD INDEX idx_done_time(done_time) COMMENT 'accelerate the speed when syncing done watch records'", dbterror.ErrDupKeyName)
 }
 
-func upgradeToVer255(s sessionapi.Session, _ int64) {
+func upgradeToVer255(s sessionapi.Session, _ int64) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rows, err := sqlexec.ExecSQL(ctx, s, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBAnalyzeVersion)
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	// The value should normally never be null, but check defensively to avoid a potential panic.
 	if len(rows) == 0 || rows[0].IsNull(0) {
-		return
+		return nil
 	}
 
 	oldValue := rows[0].GetString(0)
 	if oldValue != "1" {
-		return
+		return nil
 	}
 
 	// The current default value of tidb_analyze_version is 2.
 	newValue := strconv.Itoa(vardef.DefTiDBAnalyzeVersion)
 	logutil.BgLogger().Warn(fmt.Sprintf("Rewriting persisted tidb_analyze_version from %s to %s during upgrade", oldValue, newValue))
-	mustExecute(s, "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE=%? WHERE VARIABLE_NAME=%? AND VARIABLE_VALUE=%?;",
+	return executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE=%? WHERE VARIABLE_NAME=%? AND VARIABLE_VALUE=%?;",
 		mysql.SystemDB, mysql.GlobalVariablesTable, newValue, vardef.TiDBAnalyzeVersion, oldValue)
 }
 
-func upgradeToVer256(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBPlanCacheSkipStatsOnBinding, vardef.On)
+func upgradeToVer256(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBPlanCacheSkipStatsOnBinding, vardef.On)
 }
 
-func upgradeToVer277(s sessionapi.Session, _ int64) {
+func upgradeToVer277(s sessionapi.Session, _ int64) error {
 	// Keep old behavior for upgraded clusters.
-	initGlobalVariableIfNotExists(s, vardef.TiDBEnableNoBackslashEscapesInLike, vardef.Off)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBEnableNoBackslashEscapesInLike, vardef.Off)
 }
 
-func upgradeToVer278(s sessionapi.Session, _ int64) {
+func upgradeToVer278(s sessionapi.Session, _ int64) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rows, err := sqlexec.ExecSQL(ctx, s, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;", mysql.SystemDB, mysql.GlobalVariablesTable, vardef.TiDBDistSQLScanConcurrency)
-	terror.MustNil(err)
-	if len(rows) == 0 || rows[0].GetString(0) == "" {
-		return
+	if err != nil {
+		return errors.Trace(err)
 	}
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDistSQLScanConcurrency, rows[0].GetString(0))
+	if len(rows) == 0 || rows[0].GetString(0) == "" {
+		return nil
+	}
+	return initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDistSQLScanConcurrency, rows[0].GetString(0))
 }
 
-func upgradeToVer279(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBIgnoreInlistPlanDigest, vardef.Off)
+func upgradeToVer279(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBIgnoreInlistPlanDigest, vardef.Off)
 }
 
-func upgradeToVer280(s sessionapi.Session, _ int64) {
-	mustExecute(s, metadef.CreateTiDBMaskingPolicyTable)
+func upgradeToVer280(s sessionapi.Session, _ int64) error {
+	return executeBootstrapSQL(s, metadef.CreateTiDBMaskingPolicyTable)
 }
 
-func upgradeToVer281(s sessionapi.Session, _ int64) {
+func upgradeToVer281(s sessionapi.Session, _ int64) error {
 	// the prior default behavior is "0.8", keep it for compatibility for old clusters.
-	initGlobalVariableIfNotExists(s, vardef.TiDBDefaultStrMatchSelectivity, "0.8")
+	return initGlobalVariableIfNotExists(s, vardef.TiDBDefaultStrMatchSelectivity, "0.8")
 }
 
 type bindingDigestUpdate struct {
@@ -2205,7 +2547,7 @@ type bindingDigestPair struct {
 	planDigest string
 }
 
-func upgradeToVer282(s sessionapi.Session, _ int64) {
+func upgradeToVer282(s sessionapi.Session, _ int64) error {
 	// Refresh persisted binding digests after the #67363 normalization change.
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	// Duplicate detection keeps the first row scanned for each target digest
@@ -2215,7 +2557,7 @@ func upgradeToVer282(s sessionapi.Session, _ int64) {
 		WHERE source != 'builtin'
 		ORDER BY update_time DESC, create_time DESC, _tidb_rowid DESC`)
 	if err != nil {
-		logutil.BgLogger().Fatal("upgradeToVer282 error", zap.Error(err))
+		return errors.Wrap(err, "upgradeToVer282 error")
 	}
 
 	req := rs.NewChunk(nil)
@@ -2226,7 +2568,7 @@ func upgradeToVer282(s sessionapi.Session, _ int64) {
 	for {
 		err = rs.Next(ctx, req)
 		if err != nil {
-			logutil.BgLogger().Fatal("upgradeToVer282 error", zap.Error(err))
+			return errors.Wrap(err, "upgradeToVer282 error")
 		}
 		if req.NumRows() == 0 {
 			break
@@ -2281,121 +2623,159 @@ func upgradeToVer282(s sessionapi.Session, _ int64) {
 		req.Reset()
 	}
 	if closeErr := rs.Close(); closeErr != nil {
-		logutil.BgLogger().Fatal("upgradeToVer282 error", zap.Error(closeErr))
+		return errors.Wrap(closeErr, "upgradeToVer282 error")
 	}
 
 	// Update rows independently to avoid one large bootstrap transaction.
 	for _, rowID := range invalidBindingRowIDs {
 		// Set invalid bindings' plan_digest to null to avoid duplicated key error in unique index (sql_digest, plan_digest).
-		mustExecute(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET plan_digest=NULL WHERE _tidb_rowid=%?", rowID)
+		if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET plan_digest=NULL WHERE _tidb_rowid=%?", rowID); err != nil {
+			return err
+		}
 	}
 	// Set all duplicated rows to NULL to avoid duplicated key error on the unique index (plan_digest, sql_digest).
 	for _, update := range updates {
 		if !update.duplicate {
 			continue
 		}
-		mustExecute(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET status=%?, sql_digest=NULL, plan_digest=NULL WHERE _tidb_rowid=%?",
-			bindinfo.StatusDeleted, update.rowID)
+		if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET status=%?, sql_digest=NULL, plan_digest=NULL WHERE _tidb_rowid=%?",
+			bindinfo.StatusDeleted, update.rowID); err != nil {
+			return err
+		}
 	}
 	// Actually update the original_sql and sql_digest for non-duplicated rows.
 	for _, update := range updates {
 		if update.duplicate || update.originalSQL == "" {
 			continue
 		}
-		mustExecute(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET original_sql=%?, sql_digest=%? WHERE _tidb_rowid=%?",
-			update.originalSQL, update.sqlDigest, update.rowID)
+		if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.bind_info SET original_sql=%?, sql_digest=%? WHERE _tidb_rowid=%?",
+			update.originalSQL, update.sqlDigest, update.rowID); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
-func upgradeToVer283(s sessionapi.Session, _ int64) {
+func upgradeToVer283(s sessionapi.Session, _ int64) error {
 	// Fresh clusters materialize these rows during bootstrap, but upgraded clusters can miss them.
 	// Backfill only absent rows so @@global reads use defaults while preserving user-set values.
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDefaultNumBuckets, vardef.DefTiDBAnalyzeDefaultNumBuckets)
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDefaultNumTopN, vardef.DefTiDBAnalyzeDefaultNumTopN)
+	if err := initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDefaultNumBuckets, vardef.DefTiDBAnalyzeDefaultNumBuckets); err != nil {
+		return err
+	}
+	return initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeDefaultNumTopN, vardef.DefTiDBAnalyzeDefaultNumTopN)
 }
 
-func upgradeToVer284(s sessionapi.Session, _ int64) {
+func upgradeToVer284(s sessionapi.Session, _ int64) (err error) {
 	if kerneltype.IsClassic() {
-		return
+		return nil
 	}
 
 	const legacyVariable = "tidb_disable_txn_file"
 	// TODO: Delete the legacy variable after rolling upgrade and downgrade compatibility is no longer required.
 
-	var err error
-	mustExecute(s, "BEGIN PESSIMISTIC")
+	if err = executeBootstrapSQL(s, "BEGIN PESSIMISTIC"); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
-			mustExecute(s, "ROLLBACK")
+			_ = executeBootstrapSQL(s, "ROLLBACK")
 			failpoint.InjectCall("afterUpgradeToVer284Rollback", s)
-			logutil.BgLogger().Fatal("upgradeToVer284 error", zap.Error(err))
+			err = errors.Wrap(err, "upgradeToVer284 error")
 			return
 		}
-		mustExecute(s, "COMMIT")
+		if commitErr := executeBootstrapSQL(s, "COMMIT"); commitErr != nil {
+			err = commitErr
+			return
+		}
 		failpoint.InjectCall("afterUpgradeToVer284Commit", s)
 	}()
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
-	rows, err := sqlexec.ExecSQL(ctx, s, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%? FOR UPDATE;", mysql.SystemDB, mysql.GlobalVariablesTable, legacyVariable)
+	var rows []chunk.Row
+	rows, err = sqlexec.ExecSQL(ctx, s, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%? FOR UPDATE;", mysql.SystemDB, mysql.GlobalVariablesTable, legacyVariable)
 	if err != nil {
-		return
+		return err
 	}
 	failpoint.InjectCall("afterUpgradeToVer284Read", s)
 	if len(rows) == 0 {
-		return
+		return nil
 	}
 
 	_, err = sqlexec.ExecSQL(ctx, s, "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);", mysql.SystemDB, mysql.GlobalVariablesTable,
 		vardef.TiDBEnableTxnFile, variable.BoolToOnOff(!variable.TiDBOptOn(rows[0].GetString(0))))
 	if err != nil {
-		return
+		return err
 	}
 	failpoint.InjectCall("afterUpgradeToVer284Replace", s)
 	failpoint.Inject("mockUpgradeToVer284Error", func() {
 		err = context.Canceled
 	})
+	return err
 }
 
-func upgradeToVer285(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_ttl_task ADD COLUMN IF NOT EXISTS scan_index_id bigint DEFAULT NULL")
+func upgradeToVer285(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_ttl_task ADD COLUMN IF NOT EXISTS scan_index_id bigint DEFAULT NULL")
 }
 
-func upgradeToVer316(s sessionapi.Session, _ int64) {
+func upgradeToVer316(s sessionapi.Session, _ int64) error {
 	for _, tbl := range systemTablesOfMaterializedViewNextGenVersion {
-		doReentrantDDL(s, tbl.SQL)
+		if err := doReentrantDDL(s, tbl.SQL); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
-func upgradeToVer317(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.db ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Operate View','Trigger','References')")
-	mustExecute(s, "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'")
+func upgradeToVer317(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.user ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.db ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Operate View','Trigger','References')"); err != nil {
+		return err
+	}
+	if err := executeBootstrapSQL(s, "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'"); err != nil {
+		return err
+	}
 	// Preserve the old behavior for upgraded clusters that do not have a persisted value.
-	initGlobalVariableIfNotExists(s, vardef.TiDBEnableAdaptiveLimitScan, vardef.Off)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBEnableAdaptiveLimitScan, vardef.Off)
 }
 
-func upgradeToVer318(s sessionapi.Session, _ int64) {
-	initGlobalVariableIfNotExists(s, vardef.TiDBOptRangeMaxCount, vardef.DefTiDBOptRangeMaxCount)
+func upgradeToVer318(s sessionapi.Session, _ int64) error {
+	return initGlobalVariableIfNotExists(s, vardef.TiDBOptRangeMaxCount, vardef.DefTiDBOptRangeMaxCount)
 }
 
-func upgradeToVer319(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1")
+func upgradeToVer319(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1"); err != nil {
+		return err
+	}
 	// Keep sampled NDV off on upgraded clusters: old TiDB cannot read sampled
 	// sketches, so it is turned on only after every node is upgraded.
-	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeSampledNDVThreshold, 0)
+	return initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeSampledNDVThreshold, 0)
 }
 
-func upgradeToVer320(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER filter_hash", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER source_filter_strings", infoschema.ErrColumnExists)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_hash VARCHAR(64) NOT NULL DEFAULT '' AFTER route_strings", infoschema.ErrColumnExists)
-	doReentrantDDL(s, `ALTER TABLE mysql.tidb_restore_registry
+func upgradeToVer320(s sessionapi.Session, _ int64) error {
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER filter_hash", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER source_filter_strings", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_hash VARCHAR(64) NOT NULL DEFAULT '' AFTER route_strings", infoschema.ErrColumnExists); err != nil {
+		return err
+	}
+	if err := doReentrantDDL(s, `ALTER TABLE mysql.tidb_restore_registry
 		ADD UNIQUE INDEX unique_registration_params_v2 (
-			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))`, dbterror.ErrDupKeyName)
-	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", dbterror.ErrCantDropFieldOrKey)
+			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))`, dbterror.ErrDupKeyName); err != nil {
+		return err
+	}
+	return doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", dbterror.ErrCantDropFieldOrKey)
 }
 
-func upgradeToVer321(s sessionapi.Session, _ int64) {
-	doReentrantDDL(s, metadef.CreateTiDBMViewFastRefreshSourceInfoTable)
+func upgradeToVer321(s sessionapi.Session, _ int64) error {
+	return doReentrantDDL(s, metadef.CreateTiDBMViewFastRefreshSourceInfoTable)
 }

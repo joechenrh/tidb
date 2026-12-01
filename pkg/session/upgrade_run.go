@@ -18,9 +18,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -29,14 +29,15 @@ import (
 
 // upgradeWithMDLMigration runs upgrade work with the legacy MDL migration selected
 // before starting the temporary upgrade domain.
-func upgradeWithMDLMigration(s sessionapi.Session, migration legacyMDLMigration) {
+func upgradeWithMDLMigration(s sessionapi.Session, migration legacyMDLMigration) error {
 	// Do upgrade works then update bootstrap version.
-	var ver int64
 	ver, err := getBootstrapVersion(s)
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	if ver >= currentBootstrapVersion {
 		// It is already bootstrapped/upgraded by a higher version TiDB server.
-		return
+		return nil
 	}
 
 	printClusterState(s, ver)
@@ -44,14 +45,18 @@ func upgradeWithMDLMigration(s sessionapi.Session, migration legacyMDLMigration)
 	// when upgrade from v6.4.0 or earlier, enables metadata lock automatically,
 	// but during upgrade we disable it.
 	if migration == requireLegacyMDLMigration {
-		upgradeToVer99Before(s)
+		if err := upgradeToVer99Before(s); err != nil {
+			return err
+		}
 	}
 
 	// It is only used in test.
 	upgradeFns := addMockBootstrapVersionForTest(s)
 	for _, verFn := range upgradeFns {
 		if ver < verFn.version {
-			verFn.fn(s, ver)
+			if err := verFn.fn(s, ver); err != nil {
+				return errors.Wrapf(err, "upgrade from %d to bootstrap version %d failed", ver, verFn.version)
+			}
 			logutil.BgLogger().Info("upgrade to bootstrap version.",
 				zap.Int64("old-start-version", ver),
 				zap.Int64("in-progress-version", verFn.version),
@@ -59,10 +64,14 @@ func upgradeWithMDLMigration(s sessionapi.Session, migration legacyMDLMigration)
 		}
 	}
 	if migration == requireLegacyMDLMigration {
-		upgradeToVer99After(s)
+		if err := upgradeToVer99After(s); err != nil {
+			return err
+		}
 	}
 
-	updateBootstrapVer(s)
+	if err := updateBootstrapVer(s); err != nil {
+		return err
+	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	_, err = s.ExecuteInternal(ctx, "COMMIT")
 
@@ -74,17 +83,15 @@ func upgradeWithMDLMigration(s sessionapi.Session, migration legacyMDLMigration)
 		// Check if TiDB is already upgraded.
 		v, err1 := getBootstrapVersion(s)
 		if err1 != nil {
-			logutil.BgLogger().Fatal("upgrade failed", zap.Error(err1))
+			return errors.Wrap(err1, "upgrade failed when rechecking bootstrap version")
 		}
 		if v >= currentBootstrapVersion {
 			// It is already bootstrapped/upgraded by a higher version TiDB server.
-			return
+			return nil
 		}
-		logutil.BgLogger().Fatal("[upgrade] upgrade failed",
-			zap.Int64("from", ver),
-			zap.Int64("to", currentBootstrapVersion),
-			zap.Error(err))
+		return errors.Wrapf(err, "[upgrade] upgrade failed from %d to %d", ver, currentBootstrapVersion)
 	}
+	return nil
 }
 
 type mdlInitPolicy int
@@ -145,8 +152,7 @@ func initMDLVariable(store kv.Storage, policy mdlInitPolicy) (isNull bool, err e
 		case mdlInitKeepDisabledOnNull:
 			// A missing key is read as disabled and remains absent.
 		default:
-			// All callers select a private constant, so this cannot occur.
-			logutil.BgLogger().Fatal("invalid metadata lock initialization policy", zap.Int("policy", int(policy)))
+			return errors.Errorf("invalid metadata lock initialization policy %d", int(policy))
 		}
 		return nil
 	})

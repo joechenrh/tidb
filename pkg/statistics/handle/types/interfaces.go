@@ -427,6 +427,10 @@ type StatsSyncLoad interface {
 
 	// HandleOneTask will handle one task.
 	HandleOneTask(lastTask *NeededItemTask, exit chan struct{}) (task *NeededItemTask, err error)
+
+	// LoadItemsInline synchronously loads missing column/index stats items inline
+	// without spawning background SubLoadWorker goroutines.
+	LoadItemsInline(items []model.StatsLoadItem) error
 }
 
 // GlobalStatsInfo represents the contextual information pertaining to global statistics.

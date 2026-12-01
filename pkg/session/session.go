@@ -4650,7 +4650,10 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if diagnosticmode.Enabled() {
 		return bootstrapSessionImplDiagnostic(ctx, store)
 	}
-	ver := getStoreBootstrapVersionWithCache(store)
+	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		return nil, err
+	}
 	failpoint.InjectCall("afterGetStoreBootstrapVersion", ver)
 	if kv.IsUserKS(store) {
 		targetVer := currentBootstrapVersion
@@ -4680,7 +4683,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return nil, err
 		}
 	}
-	err := InitDDLTables(store)
+	err = InitDDLTables(store)
 	if err != nil {
 		return nil, err
 	}
@@ -5007,12 +5010,15 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 		logutil.BgLogger().Info("[upgrade] get owner lock to upgrade")
 		releaseFn, err := acquireLock(store)
 		if err != nil {
-			logutil.BgLogger().Fatal("[upgrade] get owner lock failed", zap.Error(err))
+			return errors.Wrap(err, "[upgrade] get owner lock failed")
 		}
 		defer releaseFn()
 		// Recheck the version and create the table under the upgrade lock so that only
 		// one TiDB can do this at a time.
-		currVer := mustGetStoreBootstrapVersion(store)
+		currVer, err := getStoreBootstrapVersion(store)
+		if err != nil {
+			return errors.Wrap(err, "[upgrade] get store bootstrap version failed")
+		}
 		if currVer >= currentBootstrapVersion {
 			// It is already bootstrapped/upgraded by another TiDB instance, but
 			// we still need to go through the following domain Start/Close code
@@ -5025,11 +5031,14 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 			if deploymode.IsStarter() {
 				shouldTerminate, err := extworkload.AbortGCV2ForUpgrade(context.Background(), extworkload.GetManagerFromStore(store))
 				if err != nil {
-					logutil.BgLogger().Fatal("abort GCV2 worker failed", zap.Error(err))
+					return errors.Wrap(err, "abort GCV2 worker failed")
 				}
 				if shouldTerminate {
 					if intest.InTest {
 						return nil
+					}
+					if opts.thinMode {
+						return errors.New("GCV2 worker aborted before bootstrap upgrade")
 					}
 					releaseFn()
 					logutil.BgLogger().Fatal("GCV2 worker aborted before bootstrap upgrade")
@@ -5042,22 +5051,34 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 	}
 	// The scheduler can run as soon as the domain starts. Initialize runtime
 	// MDL first and remember whether the upgrade needs the legacy migration.
-	mdlMigration, err := initMDLForBootstrap(store, startMode)
+	mdlMigration := skipLegacyMDLMigration
+	var err error
+	if opts.thinMode {
+		err = checkAndInitThinMDL(store)
+	} else {
+		mdlMigration, err = initMDLForBootstrap(store, startMode)
+	}
 	if err != nil {
-		logutil.BgLogger().Fatal("init metadata lock before starting domain failed",
-			zap.String("startMode", string(startMode)), zap.Error(err))
+		return errors.Wrapf(err, "init metadata lock before starting domain (%s) failed", startMode)
 	}
 	s, err := createSessionWithDomainOptions(store, opts)
 	if err != nil {
-		// Bootstrap fail will cause program exit.
-		logutil.BgLogger().Fatal("createSession error", zap.Error(err))
+		return errors.Wrap(err, "createSession error")
 	}
 	dom := domain.GetDomain(s)
+	defer func() {
+		s.ClearValue(sessionctx.Initing)
+		s.Close()
+		dom.Close()
+		if intest.InTest {
+			infosync.MockGlobalServerInfoManagerEntry.Close()
+		}
+		domap.Delete(store)
+	}()
 	failpoint.InjectCall("checkBootstrapExternalWorkloadManager", dom)
 	err = dom.Start(startMode)
 	if err != nil {
-		// Bootstrap fail will cause program exit.
-		logutil.BgLogger().Fatal("start domain error", zap.Error(err))
+		return errors.Wrap(err, "start domain error")
 	}
 
 	// For the bootstrap SQLs, the following variables should be compatible with old TiDB versions.
@@ -5067,22 +5088,18 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 	s.SetValue(sessionctx.Initing, true)
 	switch startMode {
 	case ddl.Bootstrap:
-		bootstrap(s)
+		if err := bootstrap(s); err != nil {
+			return err
+		}
 	case ddl.Upgrade:
 		// below sleep is used to mitigate https://github.com/pingcap/tidb/issues/57003,
 		// to let the older owner have time to notice that it's already retired.
 		time.Sleep(owner.WaitTimeOnForceOwner)
-		upgradeWithMDLMigration(s, mdlMigration)
+		if err := upgradeWithMDLMigration(s, mdlMigration); err != nil {
+			return err
+		}
 	}
-	finishBootstrap(store)
-	s.ClearValue(sessionctx.Initing)
-
-	dom.Close()
-	if intest.InTest {
-		infosync.MockGlobalServerInfoManagerEntry.Close()
-	}
-	domap.Delete(store)
-	return nil
+	return finishBootstrap(store)
 }
 
 func createSessions(store kv.Storage, cnt int) ([]*session, error) {
@@ -5185,6 +5202,7 @@ func createSessionWithOpt(
 	if dom != nil {
 		s.sessionVars.InMultiKSThinMode = dom.IsThinMode()
 		s.sessionVars.KeyspaceVars = dom.KeyspaceVars()
+		s.sessionVars.TenantStats = dom.ThinStatistics()
 		s.sessionVars.StatsLoadSyncWait.Store(s.sessionVars.KeyspaceVars.StatsLoadSyncWait.Load())
 	}
 	s.exprctx = sessionexpr.NewExprContext(s)
@@ -5302,9 +5320,8 @@ func waitSystemBootVersion() int64 {
 	return ver
 }
 
-func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
+func getStoreBootstrapVersion(store kv.Storage) (int64, error) {
 	var ver int64
-	// check in kv store
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	err := kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
 		var err error
@@ -5313,19 +5330,30 @@ func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
 		return err
 	})
 	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return ver, nil
+}
+
+func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
+	ver, err := getStoreBootstrapVersion(store)
+	if err != nil {
 		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
 	}
 	return ver
 }
 
-func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
+func getStoreBootstrapVersionWithCacheErr(store kv.Storage) (int64, error) {
 	// check in memory
 	_, ok := store.GetOption(StoreBootstrappedKey)
 	if ok {
-		return currentBootstrapVersion
+		return currentBootstrapVersion, nil
 	}
 
-	ver := mustGetStoreBootstrapVersion(store)
+	ver, err := getStoreBootstrapVersion(store)
+	if err != nil {
+		return 0, err
+	}
 
 	if ver > notBootstrapped {
 		// here mean memory is not ok, but other server has already finished it
@@ -5333,22 +5361,28 @@ func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
 	}
 
 	modifyBootstrapVersionForTest(ver)
+	return ver, nil
+}
+
+func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
+	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
+	}
 	return ver
 }
 
-func finishBootstrap(store kv.Storage) {
-	store.SetOption(StoreBootstrappedKey, true)
-
+func finishBootstrap(store kv.Storage) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	err := kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
 		t := meta.NewMutator(txn)
-		err := t.FinishBootstrap(currentBootstrapVersion)
-		return err
+		return t.FinishBootstrap(currentBootstrapVersion)
 	})
 	if err != nil {
-		logutil.BgLogger().Fatal("finish bootstrap failed",
-			zap.Error(err))
+		return errors.Wrap(err, "finish bootstrap failed")
 	}
+	store.SetOption(StoreBootstrappedKey, true)
+	return nil
 }
 
 const quoteCommaQuote = "', '"

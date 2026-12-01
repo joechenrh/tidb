@@ -122,8 +122,13 @@ type InfoSyncer struct {
 // Use a global variable for simply the code, use the domain.infoSyncer will have circle import problem in some pkg.
 // Use atomic.Pointer to avoid data race in the test.
 var (
-	globalInfoSyncer      atomic.Pointer[InfoSyncer]
-	keyspaceInfoSyncers   sync.Map // keyspace string -> *InfoSyncer
+	globalInfoSyncer atomic.Pointer[InfoSyncer]
+	keyspaceSyncers  = struct {
+		sync.RWMutex
+		byKS map[string]*InfoSyncer
+	}{
+		byKS: make(map[string]*InfoSyncer),
+	}
 	affinityInitOnce      sync.Once
 	defaultSessionMgrMu   sync.RWMutex
 	defaultSessionManager sessmgr.Manager
@@ -166,8 +171,11 @@ func getDefaultSessionManager() sessmgr.Manager {
 // Fail-Closed instead of falling back to another tenant's globalInfoSyncer.
 func GetInfoSyncerByKeyspace(ks string) (*InfoSyncer, error) {
 	if ks != "" {
-		if v, ok := keyspaceInfoSyncers.Load(ks); ok {
-			return v.(*InfoSyncer), nil
+		keyspaceSyncers.RLock()
+		is, ok := keyspaceSyncers.byKS[ks]
+		keyspaceSyncers.RUnlock()
+		if ok {
+			return is, nil
 		}
 		if config.GetGlobalConfig().MultiKeyspace.Enabled {
 			return nil, errors.Errorf("infoSyncer for keyspace %q is not hydrated", ks)
@@ -180,7 +188,11 @@ func GetInfoSyncerByKeyspace(ks string) (*InfoSyncer, error) {
 // and clears globalInfoSyncer if it pointed to this instance.
 func RemoveKeyspaceInfoSyncer(ks string, is *InfoSyncer) {
 	if ks != "" {
-		keyspaceInfoSyncers.CompareAndDelete(ks, is)
+		keyspaceSyncers.Lock()
+		if keyspaceSyncers.byKS[ks] == is {
+			delete(keyspaceSyncers.byKS, ks)
+		}
+		keyspaceSyncers.Unlock()
 	}
 	if is != nil {
 		globalInfoSyncer.CompareAndSwap(is, nil)
@@ -291,7 +303,9 @@ func initInfoSyncer(
 	}
 	hasKeyspace := keyspaceName != ""
 	if hasKeyspace {
-		keyspaceInfoSyncers.Store(keyspaceName, is)
+		keyspaceSyncers.Lock()
+		keyspaceSyncers.byKS[keyspaceName] = is
+		keyspaceSyncers.Unlock()
 	}
 	if overwriteGlobal {
 		setGlobalInfoSyncer(is)

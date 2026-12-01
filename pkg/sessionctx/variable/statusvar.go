@@ -87,6 +87,19 @@ func GetStatusVars(vars *SessionVars) (map[string]*StatusVal, error) {
 			statusVars[name] = &StatusVal{Value: val, Scope: scope}
 		}
 	}
+	for _, statistics := range vars.TenantStats {
+		if statistics == nil {
+			continue
+		}
+		vals, err := statistics.Stats(vars)
+		if err != nil {
+			return nil, err
+		}
+		for name, val := range vals {
+			scope := statistics.GetScope(name)
+			statusVars[name] = &StatusVal{Value: val, Scope: scope}
+		}
+	}
 
 	return statusVars, nil
 }

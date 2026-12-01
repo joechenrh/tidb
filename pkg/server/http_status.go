@@ -289,9 +289,9 @@ func (s *Server) startHTTPServer() {
 	// HTTP path for prometheus.
 	router.Handle("/metrics", promhttp.Handler()).Name("Metrics")
 
-	if ksDriver, ok := s.driver.(*MultiKeyspaceDriver); ok {
-		router.HandleFunc("/multi-keyspace/status", ksDriver.Manager().StatusHandler()).Name("MultiKeyspaceStatus")
-		router.HandleFunc("/multi-keyspace/evict", ksDriver.Manager().EvictHandler()).Name("MultiKeyspaceEvict")
+	if s.multiKSDriver != nil {
+		router.HandleFunc("/multi-keyspace/status", s.multiKSDriver.Manager().StatusHandler()).Name("MultiKeyspaceStatus")
+		router.HandleFunc("/multi-keyspace/evict", s.multiKSDriver.Manager().EvictHandler()).Name("MultiKeyspaceEvict")
 	}
 
 	var tikvHandlerTool *handler.TikvHandlerTool
@@ -713,7 +713,8 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 
 	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
 	var domResolver rpcDomainResolver
-	if ksDriver, ok := s.driver.(*MultiKeyspaceDriver); ok {
+	if s.multiKSDriver != nil {
+		mgr := s.multiKSDriver.Manager()
 		domResolver = func(req *coprocessor.Request) (*domain.Domain, func()) {
 			var ksName string
 			var ksID uint32
@@ -721,7 +722,7 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 				ksName = req.Context.GetKeyspaceName()
 				ksID = req.Context.GetKeyspaceId()
 			}
-			h, ok := ksDriver.Manager().AcquireHydratedForRPC(ksName, ksID)
+			h, ok := mgr.AcquireHydratedForRPC(ksName, ksID)
 			if !ok {
 				return nil, nil
 			}

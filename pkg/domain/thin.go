@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
@@ -328,28 +329,22 @@ func (do *Domain) ThinDDLState() string {
 	return "active"
 }
 
-// InitInstancePlanCacheThin attaches either a keyspace-prefixed view over the
-// single process-wide shared InstancePlanCache (when SharedPlanCacheMB > 0) or
-// a zero-capacity, zero-goroutine fallback so INFORMATION_SCHEMA queries never
-// observe a nil pointer while keeping zero per-keyspace background goroutines.
-func (do *Domain) InitInstancePlanCacheThin() {
-	mk := config.GetGlobalConfig().MultiKeyspace
-	if mk.SharedPlanCacheMB > 0 && NewScopedInstancePlanCache != nil {
-		hardLimit := mk.SharedPlanCacheMB << 20
-		softLimit := int64(float64(hardLimit) * 0.8)
-		var ksID uint32
-		if codec := do.store.GetCodec(); codec != nil {
-			ksID = uint32(codec.GetKeyspaceID())
-		}
-		prefix := do.store.UUID() + "\x00" + strconv.FormatUint(uint64(ksID), 10) + "\x00" + do.store.GetKeyspace() + "\x00"
-		cache, cleanup := NewScopedInstancePlanCache(prefix, softLimit, hardLimit)
-		do.instancePlanCache = cache
-		do.thinPlanCacheCleanup = cleanup
-		return
+// ThinPlanCachePrefix returns a unique cache key prefix binding store UUID,
+// physical KeyspaceID, and Keyspace name so deleted-and-recreated keyspaces
+// never collide in the shared multi-keyspace plan cache.
+func (do *Domain) ThinPlanCachePrefix() string {
+	var ksID uint32
+	if codec := do.store.GetCodec(); codec != nil {
+		ksID = uint32(codec.GetKeyspaceID())
 	}
-	if NewInstancePlanCache != nil {
-		do.instancePlanCache = NewInstancePlanCache(0, 0)
-	}
+	return do.store.UUID() + "\x00" + strconv.FormatUint(uint64(ksID), 10) + "\x00" + do.store.GetKeyspace() + "\x00"
+}
+
+// SetInstancePlanCacheThin attaches an explicitly constructed keyspace-scoped
+// InstancePlanCache (and optional eviction cleanup hook) to a thin Domain.
+func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, cleanup func()) {
+	do.instancePlanCache = cache
+	do.thinPlanCacheCleanup = cleanup
 }
 
 // EnsureThinTableStatsLoaded performs singleflight on-demand loading of a
@@ -410,10 +405,6 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 	}
 }
 
-type inlineStatsItemLoader interface {
-	LoadItemsInline(items []model.StatsLoadItem) error
-}
-
 // EnsureThinStatsItemsLoaded synchronously loads missing non-indexed column (or
 // index) histograms on demand without running background SubLoadWorker
 // goroutines. Failed or un-analyzed items are negatively cached for
@@ -427,10 +418,6 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 	}
 	sh := do.StatsHandle()
 	if sh == nil || sh.StatsSyncLoad == nil {
-		return
-	}
-	loader, ok := sh.StatsSyncLoad.(inlineStatsItemLoader)
-	if !ok {
 		return
 	}
 
@@ -465,7 +452,7 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 			do.EnsureThinTableStatsLoaded(ctx, item.TableID)
 		}
 	}
-	if err := loader.LoadItemsInline(toLoad); err != nil {
+	if err := sh.LoadItemsInline(toLoad); err != nil {
 		logutil.BgLogger().Warn("lazy thin column stats load failed",
 			zap.String("keyspace", do.store.GetKeyspace()),
 			zap.Int("itemCount", len(toLoad)),

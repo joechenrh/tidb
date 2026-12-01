@@ -71,13 +71,11 @@ type sharedClusterTransport struct {
 	closed       atomic.Bool
 }
 
-var sharedTransports struct {
+var sharedTransports = struct {
 	sync.Mutex
 	byKey map[string]*sharedClusterTransport
-}
-
-func init() {
-	sharedTransports.byKey = make(map[string]*sharedClusterTransport)
+}{
+	byKey: make(map[string]*sharedClusterTransport),
 }
 
 func sharedTransportKey(pdAddrs []string, sec tikvcfg.Security) string {

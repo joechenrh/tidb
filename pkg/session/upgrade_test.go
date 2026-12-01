@@ -29,7 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func getFunctionName(f func(sessionapi.Session, int64)) (string, error) {
+func getFunctionName(f func(sessionapi.Session, int64) error) (string, error) {
 	if f == nil {
 		return "", errors.New("function is nil")
 	}

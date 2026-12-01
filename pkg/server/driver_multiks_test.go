@@ -136,7 +136,7 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 
 	server.RunInGoTest = true
 	server.RunInGoTestChan = make(chan struct{})
-	svr, err := server.NewServer(cfg, server.NewMultiKeyspaceDriver(mgr))
+	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
 	require.NoError(t, err)
 	go func() {
 		_ = svr.Run(nil)

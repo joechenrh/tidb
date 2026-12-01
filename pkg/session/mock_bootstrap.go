@@ -77,13 +77,14 @@ var allDDLs = []string{
 
 var mockLatestVer = currentBootstrapVersion + 1
 
-func mockUpgradeToVerLatest(s sessionapi.Session, ver int64) {
+func mockUpgradeToVerLatest(s sessionapi.Session, ver int64) error {
 	logutil.BgLogger().Info("mock upgrade to ver latest", zap.Int64("old ver", ver), zap.Int64("mock latest ver", mockLatestVer))
 	if ver >= mockLatestVer {
-		return
+		return nil
 	}
-	mustExecute(s, "use mysql")
-	mustExecute(s, `create table if not exists mock_sys_partition(
+	stmts := []string{
+		"use mysql",
+		`create table if not exists mock_sys_partition(
 		c1 int, c2 int, c3 int
 	)
 	partition by range( c1 ) (
@@ -92,42 +93,59 @@ func mockUpgradeToVerLatest(s sessionapi.Session, ver int64) {
 		partition p2 values less than (3072),
 		partition p3 values less than (4096),
 		partition p4 values less than (7096)
-	);`)
-	mustExecute(s, `create table if not exists mock_sys_t(
+	);`,
+		`create table if not exists mock_sys_t(
 		c1 int, c2 int, c3 int, c11 tinyint, index fk_c1(c1)
-	);`)
-	mustExecute(s, "create table mock_sys_t_rebase(c1 bigint auto_increment primary key, c2 bigint);")
-	mustExecute(s, "create table mock_sys_t_auto(c1 int not null auto_increment unique) shard_row_id_bits = 0")
-	mustExecute(s, "create table mock_sys_t_ref (c1 int key, c2 int, c3 int, c11 tinyint);")
-	mustExecute(s, "create table mock_sys_t_rename1(c1 bigint, c2 bigint);")
-	mustExecute(s, "create table mock_sys_t_rename2(c1 bigint, c2 bigint);")
-	mustExecute(s, "create table mock_sys_t_cs(a varchar(10)) charset utf8")
-	mustExecute(s, "create table mock_sys_t_partition2(c1 int, c2 int, c3 int)")
-	mustExecute(s, "set @@tidb_enable_exchange_partition=1")
+	);`,
+		"create table mock_sys_t_rebase(c1 bigint auto_increment primary key, c2 bigint);",
+		"create table mock_sys_t_auto(c1 int not null auto_increment unique) shard_row_id_bits = 0",
+		"create table mock_sys_t_ref (c1 int key, c2 int, c3 int, c11 tinyint);",
+		"create table mock_sys_t_rename1(c1 bigint, c2 bigint);",
+		"create table mock_sys_t_rename2(c1 bigint, c2 bigint);",
+		"create table mock_sys_t_cs(a varchar(10)) charset utf8",
+		"create table mock_sys_t_partition2(c1 int, c2 int, c3 int)",
+		"set @@tidb_enable_exchange_partition=1",
+	}
+	for _, sql := range stmts {
+		if err := executeBootstrapSQL(s, sql); err != nil {
+			return err
+		}
+	}
 	// TODO: Support check the DB for ActionCreatePlacementPolicy.
 	// mustExecute(s, "create placement policy alter_x PRIMARY_REGION=\"cn-east-1\", REGIONS=\"cn-east-1\";")
 	for _, sql := range allDDLs {
 		TestHook.OnBootstrap(s)
-		mustExecute(s, sql)
+		if err := executeBootstrapSQL(s, sql); err != nil {
+			return err
+		}
 		logutil.BgLogger().Info("mock upgrade exec", zap.String("sql", sql))
 		time.Sleep(20 * time.Millisecond)
 	}
 	TestHook.OnBootstrapAfter(s)
+	return nil
 }
 
 // mockSimpleUpgradeToVerLatest mocks a simple bootstrapVersion(make the test faster).
-func mockSimpleUpgradeToVerLatest(s sessionapi.Session, ver int64) {
+func mockSimpleUpgradeToVerLatest(s sessionapi.Session, ver int64) error {
 	logutil.BgLogger().Info("mock upgrade to ver latest", zap.Int64("old ver", ver), zap.Int64("mock latest ver", mockLatestVer))
 	if ver >= mockLatestVer {
-		return
+		return nil
 	}
-	mustExecute(s, "use mysql")
-	mustExecute(s, `create table if not exists mock_sys_t(
+	stmts := []string{
+		"use mysql",
+		`create table if not exists mock_sys_t(
 		c1 int, c2 int, c3 int, c11 tinyint, index fk_c1(c1)
-	);`)
-	mustExecute(s, "alter table mock_sys_t add column mayNullCol bigint default 1")
-	mustExecute(s, "alter table mock_sys_t add index idx_c2(c2)")
+	);`,
+		"alter table mock_sys_t add column mayNullCol bigint default 1",
+		"alter table mock_sys_t add index idx_c2(c2)",
+	}
+	for _, sql := range stmts {
+		if err := executeBootstrapSQL(s, sql); err != nil {
+			return err
+		}
+	}
 	TestHook.OnBootstrapAfter(s)
+	return nil
 }
 
 // TestHook is exported for testing.

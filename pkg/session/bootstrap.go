@@ -61,37 +61,42 @@ import (
 var bootstrapOwnerKey = "/tidb/distributeDDLOwnerLock/"
 
 // bootstrap initiates system DB for a store.
-func bootstrap(s sessionapi.Session) {
+func bootstrap(s sessionapi.Session) error {
 	startTime := time.Now()
 	dom := domain.GetDomain(s)
 	bootLogger := logutil.SampleLoggerFactory(30*time.Second, 1)()
 	for {
 		b, err := checkBootstrapped(s)
 		if err != nil {
-			logutil.BgLogger().Fatal("check bootstrap error",
-				zap.Error(err))
+			return errors.Wrap(err, "check bootstrap error")
 		}
 		// For rolling upgrade, we can't do upgrade only in the owner.
 		if b {
 			// Bootstrap initialization has already persisted and enabled MDL
 			// before the domain started, so no legacy MDL migration is needed.
-			upgradeWithMDLMigration(s, skipLegacyMDLMigration)
+			if err := upgradeWithMDLMigration(s, skipLegacyMDLMigration); err != nil {
+				return err
+			}
 			logutil.BgLogger().Info("upgrade successful in bootstrap",
 				zap.Duration("take time", time.Since(startTime)))
-			return
+			return nil
 		}
 		// To reduce conflict when multiple TiDB-server start at the same time.
 		// Actually only one server need to do the bootstrap. So we chose DDL owner to do this.
 		if dom.DDL().OwnerManager().IsOwner() {
 			if err := initLegacyECDSASessionToken(s.GetStore(), true); err != nil {
-				logutil.BgLogger().Fatal("disable legacy ECDSA session tokens during bootstrap failed", zap.Error(err))
+				return errors.Wrap(err, "disable legacy ECDSA session tokens during bootstrap failed")
 			}
-			doDDLWorks(s)
-			doDMLWorks(s)
+			if err := doDDLWorks(s); err != nil {
+				return err
+			}
+			if err := doDMLWorks(s); err != nil {
+				return err
+			}
 			runBootstrapSQLFile = true
 			logutil.BgLogger().Info("bootstrap successful",
 				zap.Duration("take time", time.Since(startTime)))
-			return
+			return nil
 		}
 		bootLogger.Info("bootstrap not done yet, waiting for owner to finish")
 		time.Sleep(200 * time.Millisecond)
@@ -145,8 +150,7 @@ func checkBootstrapped(s sessionapi.Session) (bool, error) {
 	//  Check if system db exists.
 	_, err := s.ExecuteInternal(ctx, "USE %n", mysql.SystemDB)
 	if err != nil && infoschema.ErrDatabaseNotExists.NotEqual(err) {
-		logutil.BgLogger().Fatal("check bootstrap error",
-			zap.Error(err))
+		return false, errors.Trace(err)
 	}
 	// Check bootstrapped variable value in TiDB table.
 	sVal, _, err := getTiDBVar(s, bootstrappedVar)
@@ -228,29 +232,31 @@ func acquireLock(store kv.Storage) (func(), error) {
 }
 
 // initGlobalVariableIfNotExists initialize a global variable with specific val if it does not exist.
-func initGlobalVariableIfNotExists(s sessionapi.Session, name string, val any) {
+func initGlobalVariableIfNotExists(s sessionapi.Session, name string, val any) error {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	rows, err := sqlexec.ExecSQL(ctx, s, "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;", mysql.SystemDB, mysql.GlobalVariablesTable, name)
-	terror.MustNil(err)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	if len(rows) != 0 {
-		return
+		return nil
 	}
 
-	mustExecute(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
+	return executeBootstrapSQL(s, "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
 		mysql.SystemDB, mysql.GlobalVariablesTable, name, val)
 }
 
-func writeOOMAction(s sessionapi.Session) {
+func writeOOMAction(s sessionapi.Session) error {
 	comment := "oom-action is `log` by default in v3.0.x, `cancel` by default in v4.0.11+"
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?`,
 		mysql.SystemDB, mysql.TiDBTable, tidbDefOOMAction, vardef.OOMActionLog, comment, vardef.OOMActionLog,
 	)
 }
 
 // updateBootstrapVer updates bootstrap version variable in mysql.TiDB table.
-func updateBootstrapVer(s sessionapi.Session) {
+func updateBootstrapVer(s sessionapi.Session) error {
 	// Update bootstrap version.
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB bootstrap version.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
+	return executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB bootstrap version.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
 		mysql.SystemDB, mysql.TiDBTable, tidbServerVersionVar, currentBootstrapVersion, currentBootstrapVersion,
 	)
 }
@@ -420,11 +426,13 @@ func bootstrapSchemas(store kv.Storage) error {
 }
 
 // doDDLWorks executes DDL statements in bootstrap stage.
-func doDDLWorks(s sessionapi.Session) {
+func doDDLWorks(s sessionapi.Session) error {
 	// for nextgen, system schemas are created in bootstrapSessionImpl
 	if kerneltype.IsClassic() {
 		for _, db := range systemDatabases {
-			mustExecute(s, "CREATE DATABASE IF NOT EXISTS %n", db.Name)
+			if err := executeBootstrapSQL(s, "CREATE DATABASE IF NOT EXISTS %n", db.Name); err != nil {
+				return err
+			}
 		}
 		for _, verBoot := range versionedBootstrapSchemas {
 			if verBoot.nextGenOnly {
@@ -432,22 +440,32 @@ func doDDLWorks(s sessionapi.Session) {
 			}
 			for _, dbInfo := range verBoot.databases {
 				for _, tblInfo := range dbInfo.Tables {
-					mustExecute(s, tblInfo.SQL)
+					if err := executeBootstrapSQL(s, tblInfo.SQL); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
 	// Create bind_info table.
-	insertBuiltinBindInfoRow(s)
+	if err := insertBuiltinBindInfoRow(s); err != nil {
+		return err
+	}
 	// Create `mysql.tidb_mdl_view` view.
-	mustExecute(s, metadef.CreateTiDBMDLView)
+	if err := executeBootstrapSQL(s, metadef.CreateTiDBMDLView); err != nil {
+		return err
+	}
 	// create `sys.schema_unused_indexes` view
-	mustExecute(s, metadef.CreateSchemaUnusedIndexesView)
+	if err := executeBootstrapSQL(s, metadef.CreateSchemaUnusedIndexesView); err != nil {
+		return err
+	}
 	// Create a test database.
-	mustExecute(s, "CREATE DATABASE IF NOT EXISTS test")
+	if err := executeBootstrapSQL(s, "CREATE DATABASE IF NOT EXISTS test"); err != nil {
+		return err
+	}
 	// Only mark stats requests as background here; the effective background CPU cap is controlled
 	// by bg-cpu-throttle-threshold and fg-cpu-throttle-threshold.
-	mustExecute(s, "ALTER RESOURCE GROUP %n BACKGROUND=(TASK_TYPES=%?)",
+	return executeBootstrapSQL(s, "ALTER RESOURCE GROUP %n BACKGROUND=(TASK_TYPES=%?)",
 		resourcegroup.DefaultResourceGroupName, kv.InternalTxnStats)
 }
 
@@ -474,17 +492,11 @@ func doBootstrapSQLFile(s sessionapi.Session) error {
 	logutil.BgLogger().Info("executing -initialize-sql-file", zap.String("file", sqlFile))
 	b, err := os.ReadFile(sqlFile) //nolint:gosec
 	if err != nil {
-		if intest.InTest {
-			return err
-		}
-		logutil.BgLogger().Fatal("unable to read InitializeSQLFile", zap.Error(err))
+		return errors.Wrap(err, "unable to read InitializeSQLFile")
 	}
 	stmts, err := s.Parse(ctx, string(b))
 	if err != nil {
-		if intest.InTest {
-			return err
-		}
-		logutil.BgLogger().Fatal("unable to parse InitializeSQLFile", zap.Error(err))
+		return errors.Wrap(err, "unable to parse InitializeSQLFile")
 	}
 	for _, stmt := range stmts {
 		rs, err := s.ExecuteStmt(ctx, stmt)
@@ -495,7 +507,7 @@ func doBootstrapSQLFile(s sessionapi.Session) error {
 			// I don't believe we need to drain the result-set in bootstrap mode
 			// but if required we can do this here in future.
 			if err := rs.Close(); err != nil {
-				logutil.BgLogger().Fatal("unable to close result", zap.Error(err))
+				return errors.Wrap(err, "unable to close result")
 			}
 		}
 	}
@@ -504,25 +516,31 @@ func doBootstrapSQLFile(s sessionapi.Session) error {
 
 // doDMLWorks executes DML statements in bootstrap stage.
 // All the statements run in a single transaction.
-func doDMLWorks(s sessionapi.Session) {
-	mustExecute(s, "BEGIN")
+func doDMLWorks(s sessionapi.Session) error {
+	if err := executeBootstrapSQL(s, "BEGIN"); err != nil {
+		return err
+	}
 	if config.GetGlobalConfig().Security.SecureBootstrap {
 		// If secure bootstrap is enabled, we create a root@localhost account which can login with auth_socket.
 		// i.e. mysql -S /tmp/tidb.sock -uroot
 		// The auth_socket plugin will validate that the user matches $USER.
 		u, err := osuser.Current()
 		if err != nil {
-			logutil.BgLogger().Fatal("failed to read current user. unable to secure bootstrap.", zap.Error(err))
+			return errors.Wrap(err, "failed to read current user; unable to secure bootstrap")
 		}
-		mustExecute(s, `INSERT HIGH_PRIORITY INTO mysql.user (Host,User,authentication_string,plugin,Select_priv,Insert_priv,Update_priv,Delete_priv,Create_priv,Drop_priv,Process_priv,Grant_priv,References_priv,Alter_priv,Show_db_priv,
+		if err := executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO mysql.user (Host,User,authentication_string,plugin,Select_priv,Insert_priv,Update_priv,Delete_priv,Create_priv,Drop_priv,Process_priv,Grant_priv,References_priv,Alter_priv,Show_db_priv,
 			Super_priv,Create_tmp_table_priv,Lock_tables_priv,Execute_priv,Create_view_priv,Show_view_priv,Operate_view_priv,Create_routine_priv,Alter_routine_priv,Index_priv,Create_user_priv,Event_priv,Repl_slave_priv,Repl_client_priv,Trigger_priv,Create_role_priv,Drop_role_priv,Account_locked,
 		    Shutdown_priv,Reload_priv,FILE_priv,Config_priv,Create_Tablespace_Priv,User_attributes,Token_issuer) VALUES
-		("localhost", "root", %?, "auth_socket", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")`, u.Username)
+		("localhost", "root", %?, "auth_socket", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")`, u.Username); err != nil {
+			return err
+		}
 	} else {
-		mustExecute(s, `INSERT HIGH_PRIORITY INTO mysql.user (Host,User,authentication_string,plugin,Select_priv,Insert_priv,Update_priv,Delete_priv,Create_priv,Drop_priv,Process_priv,Grant_priv,References_priv,Alter_priv,Show_db_priv,
+		if err := executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO mysql.user (Host,User,authentication_string,plugin,Select_priv,Insert_priv,Update_priv,Delete_priv,Create_priv,Drop_priv,Process_priv,Grant_priv,References_priv,Alter_priv,Show_db_priv,
 			Super_priv,Create_tmp_table_priv,Lock_tables_priv,Execute_priv,Create_view_priv,Show_view_priv,Operate_view_priv,Create_routine_priv,Alter_routine_priv,Index_priv,Create_user_priv,Event_priv,Repl_slave_priv,Repl_client_priv,Trigger_priv,Create_role_priv,Drop_role_priv,Account_locked,
 		    Shutdown_priv,Reload_priv,FILE_priv,Config_priv,Create_Tablespace_Priv,User_attributes,Token_issuer) VALUES
-		("%", "root", "", "mysql_native_password", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")`)
+		("%", "root", "", "mysql_native_password", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")`); err != nil {
+			return err
+		}
 	}
 
 	// For GLOBAL scoped system variables, insert the initial value
@@ -543,24 +561,36 @@ func doDMLWorks(s sessionapi.Session) {
 	}
 	sql := fmt.Sprintf("INSERT HIGH_PRIORITY INTO %s.%s VALUES %s;", mysql.SystemDB, mysql.GlobalVariablesTable,
 		strings.Join(values, ", "))
-	mustExecute(s, sql)
+	if err := executeBootstrapSQL(s, sql); err != nil {
+		return err
+	}
 
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap flag. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
+	if err := executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap flag. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?`,
 		mysql.SystemDB, mysql.TiDBTable, bootstrappedVar, varTrue, varTrue,
-	)
+	); err != nil {
+		return err
+	}
 
-	mustExecute(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap version. Do not delete.")`,
+	if err := executeBootstrapSQL(s, `INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap version. Do not delete.")`,
 		mysql.SystemDB, mysql.TiDBTable, tidbServerVersionVar, currentBootstrapVersion,
-	)
-	writeSystemTZ(s)
-
-	writeNewCollationParameter(s, config.GetGlobalConfig().NewCollationsEnabledOnFirstBootstrap)
-
-	writeStmtSummaryVars(s)
-
-	writeDDLTableVersion(s)
-
-	writeClusterID(s)
+	); err != nil {
+		return err
+	}
+	if err := writeSystemTZ(s); err != nil {
+		return err
+	}
+	if err := writeNewCollationParameter(s, config.GetGlobalConfig().NewCollationsEnabledOnFirstBootstrap); err != nil {
+		return err
+	}
+	if err := writeStmtSummaryVars(s); err != nil {
+		return err
+	}
+	if err := writeDDLTableVersion(s); err != nil {
+		return err
+	}
+	if err := writeClusterID(s); err != nil {
+		return err
+	}
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
 	_, err := s.ExecuteInternal(ctx, "COMMIT")
@@ -571,21 +601,26 @@ func doDMLWorks(s sessionapi.Session) {
 		// Check if TiDB is already bootstrapped.
 		b, err1 := checkBootstrapped(s)
 		if err1 != nil {
-			logutil.BgLogger().Fatal("doDMLWorks failed", zap.Error(err1))
+			return errors.Wrap(err1, "doDMLWorks failed when rechecking bootstrap status")
 		}
 		if b {
-			return
+			return nil
 		}
-		logutil.BgLogger().Fatal("doDMLWorks failed", zap.Error(err))
+		return errors.Wrap(err, "doDMLWorks failed")
 	}
+	return nil
+}
+
+func executeBootstrapSQL(s sessionapi.Session, sql string, args ...any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(internalSQLTimeout)*time.Second)
+	defer cancel()
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
+	_, err := s.ExecuteInternal(ctx, sql, args...)
+	return errors.Trace(err)
 }
 
 func mustExecute(s sessionapi.Session, sql string, args ...any) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(internalSQLTimeout)*time.Second)
-	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
-	_, err := s.ExecuteInternal(ctx, sql, args...)
-	defer cancel()
-	if err != nil {
+	if err := executeBootstrapSQL(s, sql, args...); err != nil {
 		logutil.BgLogger().Fatal("mustExecute error", zap.Error(err), zap.Stack("stack"))
 	}
 }
