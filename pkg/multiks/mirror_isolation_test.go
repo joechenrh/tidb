@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/multiks"
@@ -39,7 +40,9 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/stretchr/testify/require"
+	pd "github.com/tikv/pd/client"
 )
 
 func mustExecSQL(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) {
@@ -302,10 +305,14 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	require.Equal(t, 2, evicted)
 	// Even while local variables hAlpha/hBeta still exist after Release+Evict,
 	// TenantRuntime.close nilled out dom/vars/store so nothing retains them!
-	require.Eventually(t, func() bool {
-		runtime.GC()
-		return weakDomAlpha.Value() == nil && weakVarsAlpha.Value() == nil
-	}, 5*time.Second, 50*time.Millisecond, "evicted Domain and KeyspaceVars must be 100%% reclaimed by Go GC with zero global references")
+	// Note: under -tags=deadlock, sasha-s/go-deadlock's global lock-order table
+	// intentionally retains interface{} pointers to syncutil.Mutex instances.
+	if !syncutil.EnableDeadlock {
+		require.Eventually(t, func() bool {
+			runtime.GC()
+			return weakDomAlpha.Value() == nil && weakVarsAlpha.Value() == nil
+		}, 5*time.Second, 50*time.Millisecond, "evicted Domain and KeyspaceVars must be 100%% reclaimed by Go GC with zero global references")
+	}
 
 	// Cold-rehydrate both keyspaces and verify persisted GLOBAL settings in
 	// mysql.global_variables repopulate KeyspaceVars and sysVarCache without cross-talk!
@@ -488,7 +495,7 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 		"SET GLOBAL tidb_enable_gogc_tuner = OFF",
 		"SET GLOBAL tidb_enable_metadata_lock = OFF",
 		"SET GLOBAL tidb_external_ts = 100",
-		"SET GLOBAL tidb_gc_enable = OFF",
+		"SET GLOBAL tidb_gc_max_wait_time = 1200",
 		"SET GLOBAL tidb_enable_stmt_summary = OFF",
 	}
 	for _, sql := range podScopedStmts {
@@ -687,4 +694,324 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	healthySchemaVer := mustQuerySecondColString(ctx, t, seHealthy, "SHOW STATUS LIKE 'ddl_schema_version'")
 	upgSchemaVer := mustQuerySecondColString(ctx, t, seUpg, "SHOW STATUS LIKE 'ddl_schema_version'")
 	require.NotEqual(t, healthySchemaVer, upgSchemaVer, "SHOW STATUS ddl_schema_version must be isolated per tenant")
+}
+
+type recordingCloudExtWorkloadMgr struct {
+	mu                  sync.Mutex
+	meta                *keyspacepb.KeyspaceMeta
+	closed              bool
+	initGCV2LifeTimes   []time.Duration
+	updateGCLifeTimes   []time.Duration
+	ttlEnableUpdates    []bool
+	registeredTTLTables []registeredTTLTableCall
+	deletedTTLTables    []int64
+}
+
+type registeredTTLTableCall struct {
+	tableID      int64
+	ttlJobEnable bool
+}
+
+func (m *recordingCloudExtWorkloadMgr) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return nil
+}
+
+func (*recordingCloudExtWorkloadMgr) Role() config.ExternalWorkloadRole {
+	return config.RoleMaster
+}
+
+func (m *recordingCloudExtWorkloadMgr) Meta() *keyspacepb.KeyspaceMeta {
+	return m.meta
+}
+
+func (m *recordingCloudExtWorkloadMgr) InitializeGCV2(_ context.Context, gcLifeTime time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.initGCV2LifeTimes = append(m.initGCV2LifeTimes, gcLifeTime)
+	return nil
+}
+
+func (*recordingCloudExtWorkloadMgr) AbortGCV2(context.Context) error { return nil }
+func (*recordingCloudExtWorkloadMgr) RegisterGCV2(context.Context, uint64, time.Duration) error {
+	return nil
+}
+func (*recordingCloudExtWorkloadMgr) RecycleGCV2(context.Context, uint64) error { return nil }
+
+func (m *recordingCloudExtWorkloadMgr) UpdateGCLifeTime(_ context.Context, gcLifeTime time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateGCLifeTimes = append(m.updateGCLifeTimes, gcLifeTime)
+	return nil
+}
+
+func (m *recordingCloudExtWorkloadMgr) RegisterTTLTableInfo(_ context.Context, tableID int64, ttlJobEnable bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registeredTTLTables = append(m.registeredTTLTables, registeredTTLTableCall{
+		tableID:      tableID,
+		ttlJobEnable: ttlJobEnable,
+	})
+	return nil
+}
+
+func (m *recordingCloudExtWorkloadMgr) DeleteTTLTableInfo(_ context.Context, tableID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deletedTTLTables = append(m.deletedTTLTables, tableID)
+	return nil
+}
+
+func (*recordingCloudExtWorkloadMgr) RecycleTTLTask(context.Context, uint64) error { return nil }
+
+func (m *recordingCloudExtWorkloadMgr) UpdateTTLJobEnable(_ context.Context, ttlJobEnable bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ttlEnableUpdates = append(m.ttlEnableUpdates, ttlJobEnable)
+	return nil
+}
+
+func (*recordingCloudExtWorkloadMgr) RegisterAutoAnalyze(context.Context, uint64) error { return nil }
+func (*recordingCloudExtWorkloadMgr) RecycleAutoAnalyze(context.Context, uint64) error  { return nil }
+
+// TestThinCloudExternalWorkloadIsolation verifies that co-hosted cloud tenants
+// independently coordinate GCV2, TTL, and Auto-Analyze settings with their own
+// per-keyspace extworkload.Manager instances (zero cross-tenant global leakage)
+// and deterministically close their external workload managers upon eviction.
+func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	ctx := context.Background()
+
+	ksIDs := map[string]uint32{"ks_cloud_a": 501, "ks_cloud_b": 502}
+	mgrs := make(map[string]*recordingCloudExtWorkloadMgr, 2)
+	var mu sync.Mutex
+
+	pod := multiks.NewPodRuntime(
+		multiks.Config{
+			IdleTimeout: time.Hour,
+			MaxActive:   8,
+			RunDDL:      true,
+			LazyDDL:     true,
+		},
+		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			meta := &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+				Name:     ks,
+				State:    keyspacepb.KeyspaceState_ENABLED,
+				Config: map[string]string{
+					pd.KeyspaceConfigGCManagementType: pd.KeyspaceConfigGCManagementTypeKeyspaceLevel,
+				},
+			}
+			st, err := mockstore.NewMockStore(
+				mockstore.WithStoreType(mockstore.MockTiKV),
+				mockstore.WithPath(t.TempDir()),
+				mockstore.WithCurrentKeyspaceMeta(meta),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			recMgr := &recordingCloudExtWorkloadMgr{meta: meta}
+			extworkload.SetManagerForStore(st, recMgr)
+			mu.Lock()
+			mgrs[ks] = recMgr
+			mu.Unlock()
+
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+			if err != nil {
+				extworkload.SetManagerForStore(st, nil)
+				_ = recMgr.Close()
+				_ = st.Close()
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+		multiks.WithCloseRuntimeFunc(func(st kv.Storage, dom *domain.Domain) {
+			if dom != nil {
+				dom.Close()
+			}
+			if mgr := extworkload.GetManagerFromStore(st); mgr != nil {
+				extworkload.SetManagerForStore(st, nil)
+				_ = mgr.Close()
+			}
+			if st != nil {
+				_ = st.Close()
+			}
+		}),
+	)
+	defer pod.Close()
+
+	hA, err := pod.Manager().Acquire(ctx, "ks_cloud_a")
+	require.NoError(t, err)
+	hB, err := pod.Manager().Acquire(ctx, "ks_cloud_b")
+	require.NoError(t, err)
+
+	mgrA := mgrs["ks_cloud_a"]
+	mgrB := mgrs["ks_cloud_b"]
+	require.Equal(t, []time.Duration{10 * time.Minute}, mgrA.initGCV2LifeTimes)
+	require.Equal(t, []time.Duration{10 * time.Minute}, mgrB.initGCV2LifeTimes)
+
+	seA, err := session.CreateSession(hA.Store())
+	require.NoError(t, err)
+	seB, err := session.CreateSession(hB.Store())
+	require.NoError(t, err)
+
+	// Tenant A customizes GCV2 lifetime, disables TTL job scheduling, enables auto-analyze,
+	// and creates a TTL table -> notifies ONLY mgrA with ttlJobEnable=false!
+	mustExecSQL(ctx, t, seA, "SET GLOBAL tidb_gc_life_time = '25m'")
+	mustExecSQL(ctx, t, seA, "SET GLOBAL tidb_ttl_job_enable = OFF")
+	mustExecSQL(ctx, t, seA, "SET GLOBAL tidb_enable_auto_analyze = ON")
+	mustExecSQL(ctx, t, seA, "CREATE DATABASE cloud_db")
+	mustExecSQL(ctx, t, seA, "CREATE TABLE cloud_db.t_ttl (id INT PRIMARY KEY, ts TIMESTAMP) TTL = `ts` + INTERVAL 1 DAY")
+
+	// Tenant B keeps defaults (tidb_gc_life_time='10m0s', tidb_ttl_job_enable=ON,
+	// tidb_enable_auto_analyze=OFF in intest) and creates + drops a TTL table -> notifies ONLY mgrB!
+	require.Equal(t, "1", mustQuerySingleString(ctx, t, seA, "SELECT @@GLOBAL.tidb_enable_auto_analyze"))
+	require.Equal(t, "10m0s", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_gc_life_time"))
+	require.Equal(t, "1", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_ttl_job_enable"))
+	require.Equal(t, "0", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_enable_auto_analyze"))
+	mustExecSQL(ctx, t, seB, "CREATE DATABASE cloud_db")
+	mustExecSQL(ctx, t, seB, "CREATE TABLE cloud_db.t_ttl (id INT PRIMARY KEY, ts TIMESTAMP) TTL = `ts` + INTERVAL 1 DAY")
+	mustExecSQL(ctx, t, seB, "DROP TABLE cloud_db.t_ttl")
+
+	require.Equal(t, []time.Duration{25 * time.Minute}, mgrA.updateGCLifeTimes)
+	require.Empty(t, mgrB.updateGCLifeTimes)
+	require.Equal(t, []bool{false}, mgrA.ttlEnableUpdates)
+	require.Empty(t, mgrB.ttlEnableUpdates)
+	require.Len(t, mgrA.registeredTTLTables, 1)
+	require.False(t, mgrA.registeredTTLTables[0].ttlJobEnable)
+	require.Empty(t, mgrA.deletedTTLTables)
+	require.Len(t, mgrB.registeredTTLTables, 1)
+	require.True(t, mgrB.registeredTTLTables[0].ttlJobEnable)
+	require.Len(t, mgrB.deletedTTLTables, 1)
+
+	seA.Close()
+	hA.Release()
+
+	require.Equal(t, 1, pod.Manager().EvictIdleNow())
+	require.True(t, mgrA.closed)
+	require.False(t, mgrB.closed)
+
+	seB.Close()
+	hB.Release()
+	require.Equal(t, 1, pod.Manager().EvictIdleNow())
+	require.True(t, mgrB.closed)
+}
+
+func TestThinSQLRegressionBugFixes(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.SharedPlanCacheMB = 16
+		conf.MultiKeyspace.LazyStats = true
+	})
+	session.ResetThinPodBaselineForTest()
+
+	ctx := context.Background()
+	var uniDriver mockstore.EmbedUnistoreDriver
+	pod := multiks.NewPodRuntime(
+		multiks.Config{
+			MaxActive:   8,
+			IdleTimeout: time.Hour,
+			RunDDL:      true,
+			LazyDDL:     true,
+		},
+		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			st, err := uniDriver.Open("unistore://" + t.TempDir() + "?keyspaceName=" + ks)
+			if err != nil {
+				return nil, nil, err
+			}
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+			if err != nil {
+				_ = st.Close()
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+	)
+	defer pod.Close()
+
+	hA, err := pod.Manager().Acquire(ctx, "ks_reg_a")
+	require.NoError(t, err)
+	defer hA.Release()
+	hB, err := pod.Manager().Acquire(ctx, "ks_reg_b")
+	require.NoError(t, err)
+	defer hB.Release()
+
+	seA, err := session.CreateSession(hA.Store())
+	require.NoError(t, err)
+	defer seA.Close()
+	seB, err := session.CreateSession(hB.Store())
+	require.NoError(t, err)
+	defer seB.Close()
+
+	// 1. ADMIN SHOW SLOW returns empty immediately without blocking on dormant slowQuery loop.
+	slowCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	mustExecSQL(slowCtx, t, seA, "ADMIN SHOW SLOW TOP 3")
+
+	// 2. Pod baseline collation syncs gbk_chinese_ci / gb18030_chinese_ci default collations.
+	require.Equal(t, "gbk_chinese_ci", mustQuerySingleString(ctx, t, seA,
+		"SELECT default_collate_name FROM information_schema.character_sets WHERE character_set_name = 'gbk'"))
+
+	// 3. Per-tenant CHECK and FOREIGN KEY global toggles remain isolated across tenants.
+	mustExecSQL(ctx, t, seA, "CREATE DATABASE reg_db")
+	mustExecSQL(ctx, t, seB, "CREATE DATABASE reg_db")
+	mustExecSQL(ctx, t, seB, "SET GLOBAL tidb_enable_check_constraint = ON")
+	mustExecSQL(ctx, t, seA, "SET GLOBAL tidb_enable_foreign_key = OFF")
+	require.Equal(t, "0", mustQuerySingleString(ctx, t, seA, "SELECT @@GLOBAL.tidb_enable_check_constraint"))
+	require.Equal(t, "1", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_enable_check_constraint"))
+	require.Equal(t, "0", mustQuerySingleString(ctx, t, seA, "SELECT @@GLOBAL.tidb_enable_foreign_key"))
+	require.Equal(t, "1", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_enable_foreign_key"))
+
+	seA2, err := session.CreateSession(hA.Store())
+	require.NoError(t, err)
+	defer seA2.Close()
+	seB2, err := session.CreateSession(hB.Store())
+	require.NoError(t, err)
+	defer seB2.Close()
+	mustExecSQL(ctx, t, seA2, "CREATE TABLE reg_db.chk_t (id INT PRIMARY KEY, v INT, CHECK (v > 0))")
+	mustExecSQL(ctx, t, seB2, "CREATE TABLE reg_db.chk_t (id INT PRIMARY KEY, v INT, CHECK (v > 0))")
+	// Tenant A has CHECK constraint disabled -> v=-1 succeeds; Tenant B enabled it -> v=-1 fails!
+	mustExecSQL(ctx, t, seA2, "INSERT INTO reg_db.chk_t VALUES (1, -1)")
+	require.Error(t, execSQLErr(ctx, seB2, "INSERT INTO reg_db.chk_t VALUES (1, -1)"))
+
+	// 4. Literal PK and unique-index PointGet under ScopedInstancePlanCache + PlanReplayerCapture does not panic.
+	mustExecSQL(ctx, t, seA, "CREATE TABLE reg_db.pt (id INT PRIMARY KEY, uk INT UNIQUE, v INT)")
+	mustExecSQL(ctx, t, seA, "INSERT INTO reg_db.pt VALUES (1, 100, 42)")
+	mustExecSQL(ctx, t, seA, "SET @@tidb_enable_plan_replayer_capture = 1")
+	mustExecSQL(ctx, t, seA, "PREPARE s_pk FROM 'SELECT v FROM reg_db.pt WHERE id = 1'")
+	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_pk"))
+	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_pk"))
+	mustExecSQL(ctx, t, seA, "PREPARE s_uk FROM 'SELECT v FROM reg_db.pt WHERE uk = 100'")
+	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_uk"))
+	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_uk"))
+
+	// 5. ANALYZE TABLE preserves allLoaded histograms without EnsureThinTableStatsLoaded clobbering them to allEvicted.
+	mustExecSQL(ctx, t, seA, "CREATE TABLE reg_db.t_int (id INT PRIMARY KEY, v INT)")
+	mustExecSQL(ctx, t, seA, "CREATE TABLE reg_db.t_varchar (id VARCHAR(20) PRIMARY KEY, v INT)")
+	mustExecSQL(ctx, t, seA, "INSERT INTO reg_db.t_int VALUES (1,10),(2,20),(3,30),(100,100),(0,0)")
+	mustExecSQL(ctx, t, seA, "INSERT INTO reg_db.t_varchar VALUES ('1',10),('2',20),('4',40),('1.5',15),('abc',99),('100',100),('0',0)")
+	mustExecSQL(ctx, t, seA, "ANALYZE TABLE reg_db.t_int")
+	mustExecSQL(ctx, t, seA, "ANALYZE TABLE reg_db.t_varchar")
+	explainRS, err := seA.Execute(ctx, "EXPLAIN FORMAT = 'brief' SELECT * FROM reg_db.t_int JOIN reg_db.t_varchar ON reg_db.t_int.id = reg_db.t_varchar.id")
+	require.NoError(t, err)
+	explainRows, err := sqlexec.DrainRecordSet(ctx, explainRS[0], 16)
+	require.NoError(t, err)
+	require.NoError(t, explainRS[0].Close())
+	var sawHashJoin bool
+	for _, row := range explainRows {
+		if row.Len() > 0 && (row.GetString(0) == "└─HashJoin" || row.GetString(0) == "HashJoin") {
+			sawHashJoin = true
+		}
+	}
+	require.True(t, sawHashJoin, "expected HashJoin after ANALYZE without stats clobbering")
+
+	histRS, err := seA.Execute(ctx, "SHOW STATS_HISTOGRAMS WHERE Db_name = 'reg_db' AND Table_name = 't_varchar' AND Column_name = 'id'")
+	require.NoError(t, err)
+	histRows, err := sqlexec.DrainRecordSet(ctx, histRS[0], 8)
+	require.NoError(t, err)
+	require.NoError(t, histRS[0].Close())
+	require.Len(t, histRows, 1)
+	require.Equal(t, "allLoaded", histRows[0].GetString(10))
 }

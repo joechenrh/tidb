@@ -1137,22 +1137,22 @@ var defaultSysVars = []*SysVar{
 			return normalizedValue, nil
 		}},
 	/* tikv gc metrics */
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCEnable, Value: vardef.On, Type: vardef.TypeBool, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCEnable, Value: vardef.On, Type: vardef.TypeBool, KeyspaceScopedHook: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		return getTiDBTableValue(s, "tikv_gc_enable", vardef.On)
 	}, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 		return setTiDBTableValue(s, "tikv_gc_enable", val, "Current GC enable status")
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCRunInterval, Value: "10m0s", Type: vardef.TypeDuration, MinValue: int64(time.Minute * 10), MaxValue: uint64(time.Hour * 24 * 365), GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCRunInterval, Value: "10m0s", Type: vardef.TypeDuration, MinValue: int64(time.Minute * 10), MaxValue: uint64(time.Hour * 24 * 365), KeyspaceScopedHook: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		return getTiDBTableValue(s, "tikv_gc_run_interval", "10m0s")
 	}, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 		return setTiDBTableValue(s, "tikv_gc_run_interval", val, "GC run interval, at least 10m, in Go format.")
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCLifetime, Value: "10m0s", Type: vardef.TypeDuration, MinValue: int64(time.Minute * 10), MaxValue: uint64(time.Hour * 24 * 365), GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCLifetime, Value: "10m0s", Type: vardef.TypeDuration, MinValue: int64(time.Minute * 10), MaxValue: uint64(time.Hour * 24 * 365), KeyspaceScopedHook: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		return getTiDBTableValue(s, "tikv_gc_life_time", "10m0s")
 	}, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 		return setTiDBTableValue(s, "tikv_gc_life_time", val, "All versions within life time will not be collected by GC, at least 10m, in Go format.")
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCConcurrency, Value: "-1", Type: vardef.TypeInt, MinValue: 1, MaxValue: vardef.MaxConfigurableConcurrency, AllowAutoValue: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCConcurrency, Value: "-1", Type: vardef.TypeInt, MinValue: 1, MaxValue: vardef.MaxConfigurableConcurrency, AllowAutoValue: true, KeyspaceScopedHook: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		autoConcurrencyVal, err := getTiDBTableValue(s, "tikv_gc_auto_concurrency", vardef.On)
 		if err == nil && autoConcurrencyVal == vardef.On {
 			return "-1", nil // convention for "AUTO"
@@ -1169,7 +1169,7 @@ var defaultSysVars = []*SysVar{
 		}
 		return setTiDBTableValue(s, "tikv_gc_concurrency", val, "How many goroutines used to do GC parallel, [1, 256], default 2")
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCScanLockMode, Value: "LEGACY", Type: vardef.TypeEnum, PossibleValues: []string{"PHYSICAL", "LEGACY"}, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBGCScanLockMode, Value: "LEGACY", Type: vardef.TypeEnum, PossibleValues: []string{"PHYSICAL", "LEGACY"}, KeyspaceScopedHook: true, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 		return getTiDBTableValue(s, "tikv_gc_scan_lock_mode", "LEGACY")
 	}, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 		return setTiDBTableValue(s, "tikv_gc_scan_lock_mode", val, "Mode of scanning locks, \"physical\" or \"legacy\"")
@@ -1190,13 +1190,14 @@ var defaultSysVars = []*SysVar{
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBAutoAnalyzePartitionBatchSize,
 		Value: strconv.Itoa(vardef.DefTiDBAutoAnalyzePartitionBatchSize),
 		Type:  vardef.TypeUnsigned, MinValue: 1, MaxValue: mysql.PartitionCountLimit,
+		KeyspaceScopedHook: true,
 		SetGlobal: func(_ context.Context, vars *SessionVars, s string) error {
 			var val int64
 			val, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			vardef.AutoAnalyzePartitionBatchSize.Store(val)
+			vars.GetKeyspaceVars().AutoAnalyzePartitionBatchSize.Store(val)
 			return nil
 		}, Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 			vars.StmtCtx.AppendWarning(ErrWarnDeprecatedSyntaxNoReplacement.FastGenByArgs(vardef.TiDBAutoAnalyzePartitionBatchSize))
@@ -1255,11 +1256,12 @@ var defaultSysVars = []*SysVar{
 	},
 	{
 		Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableAutoAnalyze, Value: BoolToOnOff(vardef.DefTiDBEnableAutoAnalyze), Type: vardef.TypeBool,
+		KeyspaceScopedHook: true,
 		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-			return BoolToOnOff(vardef.RunAutoAnalyze.Load()), nil
+			return BoolToOnOff(s.GetKeyspaceVars().RunAutoAnalyze.Load()), nil
 		},
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
-			vardef.RunAutoAnalyze.Store(TiDBOptOn(val))
+			s.GetKeyspaceVars().RunAutoAnalyze.Store(TiDBOptOn(val))
 			return nil
 		},
 	},
@@ -1324,15 +1326,16 @@ var defaultSysVars = []*SysVar{
 		},
 	},
 	{
-		Scope: vardef.ScopeGlobal,
-		Name:  vardef.TiDBEnableAutoAnalyzePriorityQueue,
-		Value: BoolToOnOff(vardef.DefTiDBEnableAutoAnalyzePriorityQueue),
-		Type:  vardef.TypeBool,
+		Scope:              vardef.ScopeGlobal,
+		Name:               vardef.TiDBEnableAutoAnalyzePriorityQueue,
+		Value:              BoolToOnOff(vardef.DefTiDBEnableAutoAnalyzePriorityQueue),
+		Type:               vardef.TypeBool,
+		KeyspaceScopedHook: true,
 		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-			return BoolToOnOff(vardef.EnableAutoAnalyzePriorityQueue.Load()), nil
+			return BoolToOnOff(s.GetKeyspaceVars().EnableAutoAnalyzePriorityQueue.Load()), nil
 		},
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
-			vardef.EnableAutoAnalyzePriorityQueue.Store(TiDBOptOn(val))
+			s.GetKeyspaceVars().EnableAutoAnalyzePriorityQueue.Store(TiDBOptOn(val))
 			return nil
 		},
 		Validation: func(s *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
@@ -1781,37 +1784,39 @@ var defaultSysVars = []*SysVar{
 			vardef.OOMAction.Store(val)
 			return nil
 		}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBMaxAutoAnalyzeTime, Value: strconv.Itoa(vardef.DefTiDBMaxAutoAnalyzeTime), Type: vardef.TypeInt, MinValue: 0, MaxValue: math.MaxInt32,
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBMaxAutoAnalyzeTime, Value: strconv.Itoa(vardef.DefTiDBMaxAutoAnalyzeTime), Type: vardef.TypeInt, MinValue: 0, MaxValue: math.MaxInt32, KeyspaceScopedHook: true,
 		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-			return strconv.FormatInt(vardef.MaxAutoAnalyzeTime.Load(), 10), nil
+			return strconv.FormatInt(s.GetKeyspaceVars().MaxAutoAnalyzeTime.Load(), 10), nil
 		},
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 			num, err := strconv.ParseInt(val, 10, 64)
 			if err == nil {
-				vardef.MaxAutoAnalyzeTime.Store(num)
+				s.GetKeyspaceVars().MaxAutoAnalyzeTime.Store(num)
 			}
 			return err
 		},
 	},
 	{
 		Scope: vardef.ScopeGlobal, Name: vardef.TiDBAutoAnalyzeConcurrency,
-		Value:    strconv.Itoa(vardef.DefTiDBAutoAnalyzeConcurrency),
-		Type:     vardef.TypeInt,
-		MinValue: 0, MaxValue: math.MaxInt32,
+		Value:              strconv.Itoa(vardef.DefTiDBAutoAnalyzeConcurrency),
+		Type:               vardef.TypeInt,
+		MinValue:           0, MaxValue: math.MaxInt32,
+		KeyspaceScopedHook: true,
 		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-			return strconv.FormatInt(int64(vardef.AutoAnalyzeConcurrency.Load()), 10), nil
+			return strconv.FormatInt(int64(s.GetKeyspaceVars().AutoAnalyzeConcurrency.Load()), 10), nil
 		},
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 			num, err := strconv.ParseInt(val, 10, 64)
 			if err == nil {
-				vardef.AutoAnalyzeConcurrency.Store(int32(num))
+				s.GetKeyspaceVars().AutoAnalyzeConcurrency.Store(int32(num))
 			}
 			return err
 		},
 		Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 			// Check if auto-analyze and auto-analyze priority queue are enabled
-			enableAutoAnalyze := vardef.RunAutoAnalyze.Load()
-			enableAutoAnalyzePriorityQueue := vardef.EnableAutoAnalyzePriorityQueue.Load()
+			ksVars := vars.GetKeyspaceVars()
+			enableAutoAnalyze := ksVars.RunAutoAnalyze.Load()
+			enableAutoAnalyzePriorityQueue := ksVars.EnableAutoAnalyzePriorityQueue.Load()
 
 			// Validate that both required settings are enabled
 			if !enableAutoAnalyze || !enableAutoAnalyzePriorityQueue {
@@ -2159,11 +2164,11 @@ var defaultSysVars = []*SysVar{
 		}
 		return s.GlobalVarsAccessor.GetGlobalSysVar(vardef.TiDBForeignKeyCheckInSharedLock)
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableForeignKey, Value: BoolToOnOff(true), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
-		vardef.EnableForeignKey.Store(TiDBOptOn(val))
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableForeignKey, Value: BoolToOnOff(true), Type: vardef.TypeBool, KeyspaceScopedHook: true, SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
+		s.GetKeyspaceVars().EnableForeignKey.Store(TiDBOptOn(val))
 		return nil
 	}, GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-		return BoolToOnOff(vardef.EnableForeignKey.Load()), nil
+		return BoolToOnOff(s.GetKeyspaceVars().EnableForeignKey.Load()), nil
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.CollationDatabase, Value: mysql.DefaultCollationName, skipInit: true, Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 		return checkCollation(vars, normalizedValue, originalValue, scope)
@@ -3564,43 +3569,43 @@ var defaultSysVars = []*SysVar{
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
 		return BoolToOnOff(vars.GetKeyspaceVars().IgnoreInlistPlanDigest.Load()), nil
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobEnable, Value: BoolToOnOff(vardef.DefTiDBTTLJobEnable), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
-		vardef.EnableTTLJob.Store(TiDBOptOn(s))
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobEnable, Value: BoolToOnOff(vardef.DefTiDBTTLJobEnable), Type: vardef.TypeBool, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		vars.GetKeyspaceVars().EnableTTLJob.Store(TiDBOptOn(s))
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		return BoolToOnOff(vardef.EnableTTLJob.Load()), nil
+		return BoolToOnOff(vars.GetKeyspaceVars().EnableTTLJob.Load()), nil
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLScanBatchSize, Value: strconv.Itoa(vardef.DefTiDBTTLScanBatchSize), Type: vardef.TypeInt, MinValue: vardef.DefTiDBTTLScanBatchMinSize, MaxValue: vardef.DefTiDBTTLScanBatchMaxSize, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLScanBatchSize, Value: strconv.Itoa(vardef.DefTiDBTTLScanBatchSize), Type: vardef.TypeInt, MinValue: vardef.DefTiDBTTLScanBatchMinSize, MaxValue: vardef.DefTiDBTTLScanBatchMaxSize, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		val, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return err
 		}
-		vardef.TTLScanBatchSize.Store(val)
+		vars.GetKeyspaceVars().TTLScanBatchSize.Store(val)
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		val := vardef.TTLScanBatchSize.Load()
+		val := vars.GetKeyspaceVars().TTLScanBatchSize.Load()
 		return strconv.FormatInt(val, 10), nil
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteBatchSize, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteBatchSize), Type: vardef.TypeInt, MinValue: vardef.DefTiDBTTLDeleteBatchMinSize, MaxValue: vardef.DefTiDBTTLDeleteBatchMaxSize, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteBatchSize, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteBatchSize), Type: vardef.TypeInt, MinValue: vardef.DefTiDBTTLDeleteBatchMinSize, MaxValue: vardef.DefTiDBTTLDeleteBatchMaxSize, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		val, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return err
 		}
-		vardef.TTLDeleteBatchSize.Store(val)
+		vars.GetKeyspaceVars().TTLDeleteBatchSize.Store(val)
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		val := vardef.TTLDeleteBatchSize.Load()
+		val := vars.GetKeyspaceVars().TTLDeleteBatchSize.Load()
 		return strconv.FormatInt(val, 10), nil
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteRateLimit, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteRateLimit), Type: vardef.TypeInt, MinValue: 0, MaxValue: math.MaxInt64, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteRateLimit, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteRateLimit), Type: vardef.TypeInt, MinValue: 0, MaxValue: math.MaxInt64, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		val, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return err
 		}
-		vardef.TTLDeleteRateLimit.Store(val)
+		vars.GetKeyspaceVars().TTLDeleteRateLimit.Store(val)
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		val := vardef.TTLDeleteRateLimit.Load()
+		val := vars.GetKeyspaceVars().TTLDeleteRateLimit.Load()
 		return strconv.FormatInt(val, 10), nil
 	}},
 	{
@@ -3659,60 +3664,60 @@ var defaultSysVars = []*SysVar{
 		},
 	},
 	{
-		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobScheduleWindowStartTime, Value: vardef.DefTiDBTTLJobScheduleWindowStartTime, Type: vardef.TypeTime, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobScheduleWindowStartTime, Value: vardef.DefTiDBTTLJobScheduleWindowStartTime, Type: vardef.TypeTime, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 			startTime, err := time.ParseInLocation(vardef.FullDayTimeFormat, s, time.UTC)
 			if err != nil {
 				return err
 			}
-			vardef.TTLJobScheduleWindowStartTime.Store(startTime)
+			vars.GetKeyspaceVars().TTLJobScheduleWindowStartTime.Store(startTime)
 			return nil
 		}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-			startTime := vardef.TTLJobScheduleWindowStartTime.Load()
+			startTime := vars.GetKeyspaceVars().TTLJobScheduleWindowStartTime.Load()
 			return startTime.Format(vardef.FullDayTimeFormat), nil
 		},
 	},
 	{
-		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobScheduleWindowEndTime, Value: vardef.DefTiDBTTLJobScheduleWindowEndTime, Type: vardef.TypeTime, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobScheduleWindowEndTime, Value: vardef.DefTiDBTTLJobScheduleWindowEndTime, Type: vardef.TypeTime, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 			endTime, err := time.ParseInLocation(vardef.FullDayTimeFormat, s, time.UTC)
 			if err != nil {
 				return err
 			}
-			vardef.TTLJobScheduleWindowEndTime.Store(endTime)
+			vars.GetKeyspaceVars().TTLJobScheduleWindowEndTime.Store(endTime)
 			return nil
 		}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-			endTime := vardef.TTLJobScheduleWindowEndTime.Load()
+			endTime := vars.GetKeyspaceVars().TTLJobScheduleWindowEndTime.Load()
 			return endTime.Format(vardef.FullDayTimeFormat), nil
 		},
 	},
 	{
-		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLScanWorkerCount, Value: strconv.Itoa(vardef.DefTiDBTTLScanWorkerCount), Type: vardef.TypeUnsigned, MinValue: 1, MaxValue: 256, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLScanWorkerCount, Value: strconv.Itoa(vardef.DefTiDBTTLScanWorkerCount), Type: vardef.TypeUnsigned, MinValue: 1, MaxValue: 256, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 			val, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
 				return err
 			}
-			vardef.TTLScanWorkerCount.Store(int32(val))
+			vars.GetKeyspaceVars().TTLScanWorkerCount.Store(int32(val))
 			return nil
 		}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-			return strconv.Itoa(int(vardef.TTLScanWorkerCount.Load())), nil
+			return strconv.Itoa(int(vars.GetKeyspaceVars().TTLScanWorkerCount.Load())), nil
 		},
 	},
 	{
-		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteWorkerCount, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteWorkerCount), Type: vardef.TypeUnsigned, MinValue: 1, MaxValue: 256, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLDeleteWorkerCount, Value: strconv.Itoa(vardef.DefTiDBTTLDeleteWorkerCount), Type: vardef.TypeUnsigned, MinValue: 1, MaxValue: 256, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 			val, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
 				return err
 			}
-			vardef.TTLDeleteWorkerCount.Store(int32(val))
+			vars.GetKeyspaceVars().TTLDeleteWorkerCount.Store(int32(val))
 			return nil
 		}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-			return strconv.Itoa(int(vardef.TTLDeleteWorkerCount.Load())), nil
+			return strconv.Itoa(int(vars.GetKeyspaceVars().TTLDeleteWorkerCount.Load())), nil
 		},
 	},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLEnableIndexScan, Value: BoolToOnOff(vardef.DefTiDBTTLEnableIndexScan), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
-		vardef.TTLEnableIndexScan.Store(TiDBOptOn(s))
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLEnableIndexScan, Value: BoolToOnOff(vardef.DefTiDBTTLEnableIndexScan), Type: vardef.TypeBool, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		vars.GetKeyspaceVars().TTLEnableIndexScan.Store(TiDBOptOn(s))
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		return BoolToOnOff(vardef.TTLEnableIndexScan.Load()), nil
+		return BoolToOnOff(vars.GetKeyspaceVars().TTLEnableIndexScan.Load()), nil
 	},
 	},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableResourceControl, Value: BoolToOnOff(vardef.DefTiDBEnableResourceControl), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
@@ -3781,15 +3786,15 @@ var defaultSysVars = []*SysVar{
 		s.LoadBasedReplicaReadThreshold = d
 		return nil
 	}},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLRunningTasks, Value: strconv.Itoa(vardef.DefTiDBTTLRunningTasks), Type: vardef.TypeInt, MinValue: 1, MaxValue: vardef.MaxConfigurableConcurrency, AllowAutoValue: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLRunningTasks, Value: strconv.Itoa(vardef.DefTiDBTTLRunningTasks), Type: vardef.TypeInt, MinValue: 1, MaxValue: vardef.MaxConfigurableConcurrency, AllowAutoValue: true, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		val, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			return err
 		}
-		vardef.TTLRunningTasks.Store(int32(val))
+		vars.GetKeyspaceVars().TTLRunningTasks.Store(int32(val))
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		return strconv.Itoa(int(vardef.TTLRunningTasks.Load())), nil
+		return strconv.Itoa(int(vars.GetKeyspaceVars().TTLRunningTasks.Load())), nil
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptOrderingIdxSelThresh, Value: strconv.FormatFloat(vardef.DefTiDBOptOrderingIdxSelThresh, 'f', -1, 64), Type: vardef.TypeFloat, MinValue: 0, MaxValue: 1,
 		SetSession: func(s *SessionVars, val string) error {
@@ -4077,11 +4082,11 @@ var defaultSysVars = []*SysVar{
 			return nil
 		},
 	},
-	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableCheckConstraint, Value: BoolToOnOff(vardef.DefTiDBEnableCheckConstraint), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
-		vardef.EnableCheckConstraint.Store(TiDBOptOn(s))
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableCheckConstraint, Value: BoolToOnOff(vardef.DefTiDBEnableCheckConstraint), Type: vardef.TypeBool, KeyspaceScopedHook: true, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
+		vars.GetKeyspaceVars().EnableCheckConstraint.Store(TiDBOptOn(s))
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
-		return BoolToOnOff(vardef.EnableCheckConstraint.Load()), nil
+		return BoolToOnOff(vars.GetKeyspaceVars().EnableCheckConstraint.Load()), nil
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeInstance, Name: vardef.TiDBSchemaCacheSize, Value: strconv.Itoa(vardef.DefTiDBSchemaCacheSize), Type: vardef.TypeStr,
 		Validation: func(s *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {

@@ -56,5 +56,5 @@ func newUnistore(opts *mockOptions) (kv.Storage, error) {
 		}
 	}
 
-	return mockstorage.NewMockStorage(kvstore, opts.currentKeyspaceMeta())
+	return mockstorage.NewMockStorageWithLogicalKeyspace(kvstore, opts.currentKeyspaceMeta(), opts.logicalKeyspaceName)
 }

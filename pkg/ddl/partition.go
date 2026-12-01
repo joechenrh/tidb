@@ -4614,7 +4614,8 @@ func checkExchangePartitionRecordValidation(
 		return dbterror.ErrUnsupportedPartitionType.GenWithStackByArgs(pt.Name.O)
 	}
 
-	if vardef.EnableCheckConstraint.Load() {
+	enableCheckConstraint := w.keyspaceVars().EnableCheckConstraint.Load()
+	if enableCheckConstraint {
 		pcc, ok := ptbl.(CheckConstraintTable)
 		if !ok {
 			return errors.Errorf("exchange partition process assert table partition failed")
@@ -4639,7 +4640,7 @@ func checkExchangePartitionRecordValidation(
 	}
 
 	// Check partition table records.
-	if vardef.EnableCheckConstraint.Load() {
+	if enableCheckConstraint {
 		ncc, ok := ntbl.(CheckConstraintTable)
 		if !ok {
 			return errors.Errorf("exchange partition process assert table partition failed")

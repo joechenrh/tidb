@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -36,6 +37,26 @@ import (
 	"github.com/tikv/pd/client/constants"
 )
 
+var mockURLKeyspaceIDSeq atomic.Uint32
+
+func appendURLKeyspaceOption(u *url.URL, tp StoreType, opts []MockTiKVStoreOption) []MockTiKVStoreOption {
+	ksName := strings.TrimSpace(u.Query().Get("keyspaceName"))
+	if ksName == "" {
+		return opts
+	}
+	if tp == EmbedUnistore && !kerneltype.IsNextGen() {
+		return append(opts, func(c *mockOptions) {
+			c.logicalKeyspaceName = ksName
+		})
+	}
+	ksID := mockURLKeyspaceIDSeq.Add(1)
+	return append(opts, WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksID},
+		Name:     ksName,
+		State:    keyspacepb.KeyspaceState_ENABLED,
+	}))
+}
+
 // MockTiKVDriver is in memory mock TiKV driver.
 type MockTiKVDriver struct{}
 
@@ -49,7 +70,7 @@ func (d MockTiKVDriver) Open(path string) (kv.Storage, error) {
 		return nil, errors.Errorf("Uri scheme expected(mocktikv) but found (%s)", u.Scheme)
 	}
 
-	opts := []MockTiKVStoreOption{WithPath(u.Path), WithStoreType(MockTiKV)}
+	opts := appendURLKeyspaceOption(u, MockTiKV, []MockTiKVStoreOption{WithPath(u.Path), WithStoreType(MockTiKV)})
 	txnLocalLatches := config.GetGlobalConfig().TxnLocalLatches
 	if txnLocalLatches.Enabled {
 		opts = append(opts, WithTxnLocalLatches(txnLocalLatches.Capacity))
@@ -71,7 +92,7 @@ func (d EmbedUnistoreDriver) Open(path string) (kv.Storage, error) {
 		return nil, errors.Errorf("Uri scheme expected(unistore) but found (%s)", u.Scheme)
 	}
 
-	opts := []MockTiKVStoreOption{WithPath(u.Path), WithStoreType(EmbedUnistore)}
+	opts := appendURLKeyspaceOption(u, EmbedUnistore, []MockTiKVStoreOption{WithPath(u.Path), WithStoreType(EmbedUnistore)})
 	txnLocalLatches := config.GetGlobalConfig().TxnLocalLatches
 	if txnLocalLatches.Enabled {
 		opts = append(opts, WithTxnLocalLatches(txnLocalLatches.Capacity))
@@ -102,9 +123,10 @@ type mockOptions struct {
 	ddlCheckerHijack  bool
 	tikvOptions       []tikv.Option
 	pdAddrs           []string
-	keyspaceSpecified bool
-	currentKeyspaceID uint32
-	clusterKeyspaces  []*keyspacepb.KeyspaceMeta
+	keyspaceSpecified   bool
+	currentKeyspaceID   uint32
+	clusterKeyspaces    []*keyspacepb.KeyspaceMeta
+	logicalKeyspaceName string
 }
 
 // MockTiKVStoreOption is used to control some behavior of mock tikv.

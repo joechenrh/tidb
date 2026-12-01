@@ -17,21 +17,26 @@ package session
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
+	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
 )
 
@@ -83,12 +88,17 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	if err = InitTiDBSchemaCacheSize(store); err != nil {
 		return nil, err
 	}
+	extMgr := extworkload.GetManagerFromStore(store)
+	domOpts := domainCreateOptions{
+		thinMode:       true,
+		extWorkloadMgr: extMgr,
+	}
 	if ver < currentBootstrapVersion {
 		logutil.BgLogger().Info("bootstrapping new keyspace in thin multi-keyspace mode",
 			zap.String("keyspace", store.GetKeyspace()),
 			zap.Int64("currVer", ver),
 			zap.Int64("targetVer", currentBootstrapVersion))
-		if err = runInBootstrapSession(store, ver, domainCreateOptions{thinMode: true}); err != nil {
+		if err = runInBootstrapSession(store, ver, domOpts); err != nil {
 			return nil, err
 		}
 		if err = initLegacyECDSASessionToken(store, false); err != nil {
@@ -100,7 +110,7 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		return nil, err
 	}
 
-	dom, err := domap.getWithEtcdClient(store, nil, nil, domainCreateOptions{thinMode: true})
+	dom, err := domap.getWithEtcdClient(store, nil, nil, domOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +149,53 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	} else {
 		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
 	}
+	initThinExternalWorkloadGCV2(ctx, store, dom, extMgr)
 	return dom, nil
+}
+
+func initThinExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
+	if diagnosticmode.Enabled() || !extworkload.IsMaster(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
+		return
+	}
+	se, err := CreateSession(store)
+	if err != nil {
+		logutil.BgLogger().Warn("failed to open session for external workload GCV2 init; detaching manager",
+			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
+		detachThinExternalWorkloadManager(store, dom, mgr)
+		return
+	}
+	defer se.Close()
+	gcLifeTimeVal, err := variable.GetSysVar(vardef.TiDBGCLifetime).GetGlobalFromHook(ctx, se.GetSessionVars())
+	if err != nil {
+		logutil.BgLogger().Warn("failed to load GC life time for external workload GCV2 init; detaching manager",
+			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
+		detachThinExternalWorkloadManager(store, dom, mgr)
+		return
+	}
+	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
+	if err != nil {
+		logutil.BgLogger().Warn("failed to parse GC life time for external workload GCV2 init; detaching manager",
+			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
+		detachThinExternalWorkloadManager(store, dom, mgr)
+		return
+	}
+	if err := mgr.InitializeGCV2(ctx, gcLifeTime); err != nil {
+		logutil.BgLogger().Warn("failed to initialize external workload GCV2 task; detaching manager",
+			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
+		detachThinExternalWorkloadManager(store, dom, mgr)
+	}
+}
+
+func detachThinExternalWorkloadManager(store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
+	extworkload.SetManagerForStore(store, nil)
+	if dom != nil {
+		dom.SetExternalWorkloadManager(nil)
+	}
+	if mgr != nil {
+		if err := mgr.Close(); err != nil {
+			logutil.BgLogger().Warn("failed to close detached external workload manager", zap.Error(err))
+		}
+	}
 }
 
 // classifyThinQuery classifies a user SQL statement for per-keyspace
@@ -306,16 +362,23 @@ func validateAndInitThinSystemDBBaseline(ctx context.Context, store kv.Storage, 
 	}
 
 	thinProcessInitMu.Lock()
-	needTZInit := !thinProcessInitDone
+	needPodInit := !thinProcessInitDone
 	thinProcessInitMu.Unlock()
-	if needTZInit {
+	if needPodInit {
 		tz, err := sess.getTableValue(ctx, mysql.TiDBTable, tidbSystemTZ)
 		if err != nil {
 			return err
 		}
 		thinProcessInitMu.Lock()
 		if !thinProcessInitDone {
+			// Synchronize charset default collations (e.g. gbk_chinese_ci /
+			// gb18030_chinese_ci) with the Pod's new-collation baseline, matching
+			// single-tenant initGlobalVarFromSystemDB.
+			collate.SetNewCollationEnabledForTest(podNewCollation)
 			timeutil.SetSystemTZ(tz)
+			if sysTZ, tzErr := timeutil.GetSystemTZ(); tzErr == nil {
+				variable.SetSysVar(vardef.SystemTimeZone, sysTZ)
+			}
 			thinProcessInitDone = true
 		}
 		thinProcessInitMu.Unlock()

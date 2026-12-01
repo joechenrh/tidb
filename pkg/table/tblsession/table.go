@@ -166,6 +166,11 @@ func (ctx *MutateContext) GetInfoSchemaToCheckExchangeConstraint() infoschema.Me
 	return ctx.Context.GetLatestInfoSchema()
 }
 
+// IsCheckConstraintEnabled implements the ExchangePartitionDMLSupport interface.
+func (ctx *MutateContext) IsCheckConstraintEnabled() bool {
+	return ctx.vars().GetKeyspaceVars().EnableCheckConstraint.Load()
+}
+
 // GetExchangePartitionDMLSupport implements the MutateContext interface.
 func (ctx *MutateContext) GetExchangePartitionDMLSupport() (tblctx.ExchangePartitionDMLSupport, bool) {
 	return ctx, true

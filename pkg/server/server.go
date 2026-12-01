@@ -354,7 +354,9 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
-	setSystemTimeZoneVariable()
+	if !cfg.MultiKeyspace.Enabled {
+		setSystemTimeZoneVariable()
+	}
 
 	tlsConfig, autoReload, err := util.LoadTLSCertificates(
 		s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,

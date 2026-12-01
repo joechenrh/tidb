@@ -35,6 +35,8 @@ type KeyspaceVars struct {
 
 	// DDL & schema cache parameters.
 	EnableFastCreateTable   atomic.Bool
+	EnableCheckConstraint   atomic.Bool
+	EnableForeignKey        atomic.Bool
 	DDLReorgMaxWriteSpeed   atomic.Int64
 	SchemaVersionCacheLimit atomic.Int64
 	TableCacheLease         atomic.Int64
@@ -49,6 +51,23 @@ type KeyspaceVars struct {
 	StatsLoadPseudoTimeout     atomic.Bool
 	StatsLoadSyncWait          atomic.Int64
 	GlobalSlowLogRules         atomic.Pointer[slowlogrule.GlobalSlowLogRules]
+
+	// Cloud external-workload (TTL & Auto-Analyze) tenant parameters.
+	EnableTTLJob                       atomic.Bool
+	TTLEnableIndexScan                 atomic.Bool
+	TTLScanBatchSize                   atomic.Int64
+	TTLDeleteBatchSize                 atomic.Int64
+	TTLDeleteRateLimit                 atomic.Int64
+	TTLJobScheduleWindowStartTime      atomic.Time
+	TTLJobScheduleWindowEndTime        atomic.Time
+	TTLScanWorkerCount                 atomic.Int32
+	TTLDeleteWorkerCount               atomic.Int32
+	TTLRunningTasks                    atomic.Int32
+	RunAutoAnalyze                     atomic.Bool
+	EnableAutoAnalyzePriorityQueue     atomic.Bool
+	AutoAnalyzePartitionBatchSize      atomic.Int64
+	MaxAutoAnalyzeTime                 atomic.Int64
+	AutoAnalyzeConcurrency             atomic.Int32
 
 	// Prepared statement, privilege & password policy parameters.
 	MaxPreparedStmtCountValue          atomic.Int64
@@ -74,6 +93,8 @@ func NewKeyspaceVars() *KeyspaceVars {
 	kv.EnableBatchDML.Store(false)
 
 	kv.EnableFastCreateTable.Store(DefTiDBEnableFastCreateTable)
+	kv.EnableCheckConstraint.Store(DefTiDBEnableCheckConstraint)
+	kv.EnableForeignKey.Store(true)
 	kv.DDLReorgMaxWriteSpeed.Store(DefTiDBDDLReorgMaxWriteSpeed)
 	kv.SchemaVersionCacheLimit.Store(DefTiDBSchemaVersionCacheLimit)
 	kv.TableCacheLease.Store(DefTiDBTableCacheLease)
@@ -89,6 +110,22 @@ func NewKeyspaceVars() *KeyspaceVars {
 	kv.GlobalSlowLogRules.Store(&slowlogrule.GlobalSlowLogRules{
 		RulesMap: make(map[int64]*slowlogrule.SlowLogRules),
 	})
+
+	kv.EnableTTLJob.Store(DefTiDBTTLJobEnable)
+	kv.TTLEnableIndexScan.Store(DefTiDBTTLEnableIndexScan)
+	kv.TTLScanBatchSize.Store(DefTiDBTTLScanBatchSize)
+	kv.TTLDeleteBatchSize.Store(DefTiDBTTLDeleteBatchSize)
+	kv.TTLDeleteRateLimit.Store(DefTiDBTTLDeleteRateLimit)
+	kv.TTLJobScheduleWindowStartTime.Store(mustParseTime(FullDayTimeFormat, DefTiDBTTLJobScheduleWindowStartTime))
+	kv.TTLJobScheduleWindowEndTime.Store(mustParseTime(FullDayTimeFormat, DefTiDBTTLJobScheduleWindowEndTime))
+	kv.TTLScanWorkerCount.Store(DefTiDBTTLScanWorkerCount)
+	kv.TTLDeleteWorkerCount.Store(DefTiDBTTLDeleteWorkerCount)
+	kv.TTLRunningTasks.Store(DefTiDBTTLRunningTasks)
+	kv.RunAutoAnalyze.Store(DefTiDBEnableAutoAnalyze)
+	kv.EnableAutoAnalyzePriorityQueue.Store(DefTiDBEnableAutoAnalyzePriorityQueue)
+	kv.AutoAnalyzePartitionBatchSize.Store(DefTiDBAutoAnalyzePartitionBatchSize)
+	kv.MaxAutoAnalyzeTime.Store(DefTiDBMaxAutoAnalyzeTime)
+	kv.AutoAnalyzeConcurrency.Store(DefTiDBAutoAnalyzeConcurrency)
 
 	kv.MaxPreparedStmtCountValue.Store(DefMaxPreparedStmtCount)
 	kv.PasswordValidationLength.Store(8)

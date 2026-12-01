@@ -2017,8 +2017,8 @@ const (
 // Process global variables.
 var (
 	ProcessGeneralLog              = atomic.NewBool(false)
-	RunAutoAnalyze                 = atomic.NewBool(DefTiDBEnableAutoAnalyze)
-	EnableAutoAnalyzePriorityQueue = atomic.NewBool(DefTiDBEnableAutoAnalyzePriorityQueue)
+	RunAutoAnalyze                 = &defaultKeyspaceVars.RunAutoAnalyze
+	EnableAutoAnalyzePriorityQueue = &defaultKeyspaceVars.EnableAutoAnalyzePriorityQueue
 	// AnalyzeColumnOptions is a global variable that indicates the default column choice for ANALYZE.
 	// The value of this variable is a string that can be one of the following values:
 	// "PREDICATE", "ALL".
@@ -2071,7 +2071,7 @@ var (
 	GCMaxWaitTime                        = atomic.NewInt64(DefTiDBGCMaxWaitTime)
 	StatsCacheMemQuota                   = atomic.NewInt64(DefTiDBStatsCacheMemQuota)
 	OOMAction                            = atomic.NewString(DefTiDBMemOOMAction)
-	MaxAutoAnalyzeTime                   = atomic.NewInt64(DefTiDBMaxAutoAnalyzeTime)
+	MaxAutoAnalyzeTime                   = &defaultKeyspaceVars.MaxAutoAnalyzeTime
 	// variables for plan cache
 	PreparedPlanCacheMemoryGuardRatio   = atomic.NewFloat64(DefTiDBPrepPlanCacheMemoryGuardRatio)
 	EnableInstancePlanCache             = atomic.NewBool(false)
@@ -2081,8 +2081,8 @@ var (
 	EnableFastCreateTable               = &defaultKeyspaceVars.EnableFastCreateTable
 	EnableNoopVariables                 = &defaultKeyspaceVars.EnableNoopVariables
 	enableMDL                           = atomic.NewBool(false)
-	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
-	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
+	AutoAnalyzePartitionBatchSize       = &defaultKeyspaceVars.AutoAnalyzePartitionBatchSize
+	AutoAnalyzeConcurrency              = &defaultKeyspaceVars.AutoAnalyzeConcurrency
 	// TODO: set value by session variable
 	EnableWorkloadBasedLearning   = atomic.NewBool(DefTiDBEnableWorkloadBasedLearning)
 	WorkloadBasedLearningInterval = atomic.NewDuration(DefTiDBWorkloadBasedLearningInterval)
@@ -2091,7 +2091,7 @@ var (
 	// DDLDiskQuota is the temporary variable for set disk quota for lightning
 	DDLDiskQuota = atomic.NewUint64(DefTiDBDDLDiskQuota)
 	// EnableForeignKey indicates whether to enable foreign key feature.
-	EnableForeignKey    = atomic.NewBool(true)
+	EnableForeignKey    = &defaultKeyspaceVars.EnableForeignKey
 	EnableRCReadCheckTS = atomic.NewBool(false)
 	// EnableRowLevelChecksum indicates whether to append checksum to row values.
 	EnableRowLevelChecksum         = atomic.NewBool(DefTiDBEnableRowLevelChecksum)
@@ -2105,37 +2105,27 @@ var (
 	PasswordValidationMixedCaseCount   = &defaultKeyspaceVars.PasswordValidationMixedCaseCount
 	PasswordValidtaionNumberCount      = &defaultKeyspaceVars.PasswordValidationNumberCount
 	PasswordValidationSpecialCharCount = &defaultKeyspaceVars.PasswordValidationSpecialCharCount
-	EnableTTLJob                       = atomic.NewBool(DefTiDBTTLJobEnable)
-	TTLEnableIndexScan                 = atomic.NewBool(DefTiDBTTLEnableIndexScan)
-	TTLScanBatchSize                   = atomic.NewInt64(DefTiDBTTLScanBatchSize)
-	TTLDeleteBatchSize                 = atomic.NewInt64(DefTiDBTTLDeleteBatchSize)
-	TTLDeleteRateLimit                 = atomic.NewInt64(DefTiDBTTLDeleteRateLimit)
-	TTLJobScheduleWindowStartTime      = atomic.NewTime(
-		mustParseTime(
-			FullDayTimeFormat,
-			DefTiDBTTLJobScheduleWindowStartTime,
-		),
-	)
-	TTLJobScheduleWindowEndTime = atomic.NewTime(
-		mustParseTime(
-			FullDayTimeFormat,
-			DefTiDBTTLJobScheduleWindowEndTime,
-		),
-	)
-	TTLScanWorkerCount        = atomic.NewInt32(DefTiDBTTLScanWorkerCount)
-	TTLDeleteWorkerCount      = atomic.NewInt32(DefTiDBTTLDeleteWorkerCount)
-	PasswordHistory           = &defaultKeyspaceVars.PasswordHistory
-	PasswordReuseInterval     = &defaultKeyspaceVars.PasswordReuseInterval
-	IsSandBoxModeEnabled      = atomic.NewBool(false)
-	MaxUserConnectionsValue   = atomic.NewUint32(DefMaxUserConnections)
-	MaxPreparedStmtCountValue = &defaultKeyspaceVars.MaxPreparedStmtCountValue
-	TTLRunningTasks           = atomic.NewInt32(DefTiDBTTLRunningTasks)
+	EnableTTLJob                       = &defaultKeyspaceVars.EnableTTLJob
+	TTLEnableIndexScan                 = &defaultKeyspaceVars.TTLEnableIndexScan
+	TTLScanBatchSize                   = &defaultKeyspaceVars.TTLScanBatchSize
+	TTLDeleteBatchSize                 = &defaultKeyspaceVars.TTLDeleteBatchSize
+	TTLDeleteRateLimit                 = &defaultKeyspaceVars.TTLDeleteRateLimit
+	TTLJobScheduleWindowStartTime      = &defaultKeyspaceVars.TTLJobScheduleWindowStartTime
+	TTLJobScheduleWindowEndTime        = &defaultKeyspaceVars.TTLJobScheduleWindowEndTime
+	TTLScanWorkerCount                 = &defaultKeyspaceVars.TTLScanWorkerCount
+	TTLDeleteWorkerCount               = &defaultKeyspaceVars.TTLDeleteWorkerCount
+	PasswordHistory                    = &defaultKeyspaceVars.PasswordHistory
+	PasswordReuseInterval              = &defaultKeyspaceVars.PasswordReuseInterval
+	IsSandBoxModeEnabled               = atomic.NewBool(false)
+	MaxUserConnectionsValue            = atomic.NewUint32(DefMaxUserConnections)
+	MaxPreparedStmtCountValue          = &defaultKeyspaceVars.MaxPreparedStmtCountValue
+	TTLRunningTasks                    = &defaultKeyspaceVars.TTLRunningTasks
 	// always set the default value to false because the resource control in kv-client is not inited
 	// It will be initialized to the right value after the first call of `rebuildSysVarCache`
 	EnableResourceControl           = atomic.NewBool(false)
 	EnableResourceControlStrictMode = atomic.NewBool(true)
 	PagingSizeBytes                 = &defaultKeyspaceVars.PagingSizeBytes
-	EnableCheckConstraint           = atomic.NewBool(DefTiDBEnableCheckConstraint)
+	EnableCheckConstraint           = &defaultKeyspaceVars.EnableCheckConstraint
 	SkipMissingPartitionStats       = atomic.NewBool(DefTiDBSkipMissingPartitionStats)
 	TiFlashEnablePipelineMode       = atomic.NewBool(DefTiDBEnableTiFlashPipelineMode)
 	MLogLogSlowPurge                = atomic.NewBool(DefTiDBMLogLogSlowPurge)

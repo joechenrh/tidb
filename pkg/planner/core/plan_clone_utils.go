@@ -41,7 +41,11 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	dst.TblInfo = src.TblInfo
 	dst.IndexInfo = src.IndexInfo
 	dst.PartitionIdx = nil // partition prune will be triggered during execution phase
-	dst.Handle = nil       // handle will be set during rebuild phase
+	if src.Handle != nil && src.HandleConstant == nil && src.AccessConditions == nil {
+		dst.Handle = src.Handle.Copy()
+	} else {
+		dst.Handle = nil // handle will be set during rebuild phase
+	}
 	if src.HandleConstant == nil {
 		dst.HandleConstant = nil
 	} else {
@@ -57,6 +61,13 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 		dst.IndexValues = make([]types.Datum, len(src.IndexValues))
 	} else {
 		dst.IndexValues = dst.IndexValues[:len(src.IndexValues)]
+	}
+	if src.AccessConditions == nil {
+		for i := range src.IndexValues {
+			if i >= len(src.IndexConstants) || src.IndexConstants[i] == nil {
+				src.IndexValues[i].Copy(&dst.IndexValues[i])
+			}
+		}
 	}
 	dst.IndexConstants = utilfuncp.CloneConstantsForPlanCache(src.IndexConstants, dst.IndexConstants)
 	dst.ColsFieldType = src.ColsFieldType

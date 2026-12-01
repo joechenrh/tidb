@@ -127,7 +127,11 @@ func (dc *ddlCtx) registerTTLTableIDToExternalWorkload(ctx context.Context, tabl
 	if !ok {
 		return nil
 	}
-	return manager.RegisterTTLTableInfo(ctx, tableID, vardef.EnableTTLJob.Load())
+	ksVars := dc.ksVars
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
+	return manager.RegisterTTLTableInfo(ctx, tableID, ksVars.EnableTTLJob.Load())
 }
 
 // tblInfo must be non-nil.

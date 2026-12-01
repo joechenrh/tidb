@@ -360,6 +360,9 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 	if sh == nil {
 		return
 	}
+	if tbl, ok := sh.Get(physicalID); ok && tbl != nil && !tbl.Pseudo && tbl.IsInitialized() {
+		return
+	}
 
 	now := time.Now()
 	do.thinStatsMu.Lock()
@@ -391,6 +394,10 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 		close(doneCh)
 	}()
 
+	if tbl, ok := sh.Get(physicalID); ok && tbl != nil && !tbl.Pseudo && tbl.IsInitialized() {
+		return
+	}
+
 	parentCtx := do.ctx
 	if parentCtx == nil {
 		parentCtx = ctx
@@ -421,29 +428,11 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 		return
 	}
 
-	now := time.Now()
-	var toLoad []model.StatsLoadItem
-	do.thinStatsMu.Lock()
-	if do.thinStatsItemAttempt == nil {
-		do.thinStatsItemAttempt = make(map[string]time.Time)
-	}
-	for _, item := range items {
-		k := item.Key()
-		if ts, attempted := do.thinStatsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
-			continue
-		}
-		toLoad = append(toLoad, item)
-	}
-	do.thinStatsMu.Unlock()
-
-	if len(toLoad) == 0 {
-		return
-	}
 	// CollectPredicateColumnsPoint runs before DataSource.initStats, so ensure
-	// each target table's base stats metadata is loaded before reading column
-	// histograms inline.
-	seenTables := make(map[int64]struct{}, len(toLoad))
-	for _, item := range toLoad {
+	// each target table's base stats metadata is loaded before checking item
+	// load status or reading column/index histograms inline.
+	seenTables := make(map[int64]struct{}, len(items))
+	for _, item := range items {
 		if item.TableID <= 0 {
 			continue
 		}
@@ -452,18 +441,68 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 			do.EnsureThinTableStatsLoaded(ctx, item.TableID)
 		}
 	}
+
+	now := time.Now()
+	var toLoad []model.StatsLoadItem
+	var negCacheItems []model.StatsLoadItem
+	for _, item := range items {
+		tbl, ok := sh.Get(item.TableID)
+		if ok && tbl != nil && !tbl.Pseudo {
+			if item.IsIndex {
+				_, loadNeeded := tbl.IndexIsLoadNeeded(item.ID)
+				if !loadNeeded {
+					continue
+				}
+				if tbl.ColAndIdxExistenceMap != nil && tbl.ColAndIdxExistenceMap.HasAnalyzed(item.ID, true) {
+					toLoad = append(toLoad, item)
+					continue
+				}
+			} else {
+				_, loadNeeded, analyzed := tbl.ColumnIsLoadNeeded(item.ID, item.FullLoad)
+				if !loadNeeded {
+					continue
+				}
+				if analyzed {
+					toLoad = append(toLoad, item)
+					continue
+				}
+			}
+		}
+		negCacheItems = append(negCacheItems, item)
+	}
+
+	if len(negCacheItems) > 0 {
+		do.thinStatsMu.Lock()
+		if do.thinStatsItemAttempt == nil {
+			do.thinStatsItemAttempt = make(map[string]time.Time)
+		}
+		for _, item := range negCacheItems {
+			k := item.Key()
+			if ts, attempted := do.thinStatsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
+				continue
+			}
+			toLoad = append(toLoad, item)
+		}
+		do.thinStatsMu.Unlock()
+	}
+
+	if len(toLoad) == 0 {
+		return
+	}
 	if err := sh.LoadItemsInline(toLoad); err != nil {
 		logutil.BgLogger().Warn("lazy thin column stats load failed",
 			zap.String("keyspace", do.store.GetKeyspace()),
 			zap.Int("itemCount", len(toLoad)),
 			zap.Error(err))
 	}
-	doneAt := time.Now()
-	do.thinStatsMu.Lock()
-	for _, item := range toLoad {
-		do.thinStatsItemAttempt[item.Key()] = doneAt
+	if len(negCacheItems) > 0 {
+		doneAt := time.Now()
+		do.thinStatsMu.Lock()
+		for _, item := range negCacheItems {
+			do.thinStatsItemAttempt[item.Key()] = doneAt
+		}
+		do.thinStatsMu.Unlock()
 	}
-	do.thinStatsMu.Unlock()
 }
 
 // LoadPrivilegeAndSysVarThin initializes privilege handling (when loadPriv is

@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -303,10 +304,10 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 		require.NoError(t, rs.Close())
 	}
 	require.False(t, dom.ThinDDLStarted(), "SELECT must not trigger lazy DDL activation")
-	require.Equal(t, 4, se.GetSessionVars().BatchSize.InitChunkSize)
-	require.Equal(t, 1024, se.GetSessionVars().BatchSize.MaxChunkSize)
-	require.Equal(t, 4, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
-	require.Equal(t, 2, se.GetSessionVars().Concurrency.ExecutorConcurrency)
+	require.Equal(t, vardef.DefInitChunkSize, se.GetSessionVars().BatchSize.InitChunkSize)
+	require.Equal(t, vardef.DefMaxChunkSize, se.GetSessionVars().BatchSize.MaxChunkSize)
+	require.Equal(t, vardef.DefDistSQLScanConcurrency, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
+	require.Equal(t, vardef.DefExecutorConcurrency, se.GetSessionVars().Concurrency.ExecutorConcurrency)
 	require.Equal(t, int64(64<<20), se.GetSessionVars().MemQuota.MemQuotaQuery)
 	require.True(t, se.GetSessionVars().EnablePreparedPlanCache)
 	require.False(t, se.GetSessionVars().EnableNonPreparedPlanCache)
@@ -404,7 +405,8 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	defer se2.Close()
 	rss, err := se2.Execute(context.Background(), "EXPLAIN SELECT id, amount FROM test.orders WHERE status = 'vip'")
 	require.NoError(t, err)
-	require.Equal(t, int64(0), se2.GetSessionVars().StatsLoadSyncWait.Load(), "thin sessions must not block on absent sync-load workers")
+	require.Equal(t, int64(vardef.DefTiDBStatsLoadSyncWait), se2.GetSessionVars().StatsLoadSyncWait.Load())
+	require.Empty(t, se2.GetSessionVars().StmtCtx.StatsLoad.NeededItems, "thin sessions must load inline without queueing onto absent sync-load workers")
 	var explainEstRows string
 	for _, rs := range rss {
 		chk := rs.NewChunk(nil)

@@ -147,7 +147,7 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, args)
+			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load(), jobCtx.infoCache, job, args)
 			if err != nil {
 				return ver, err
 			}
@@ -600,7 +600,7 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
-	err = checkTruncateTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, tblInfo, args.FKCheck)
+	err = checkTruncateTableHasForeignKeyReferredInOwner(jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load(), jobCtx.infoCache, job, tblInfo, args.FKCheck)
 	if err != nil {
 		return ver, err
 	}
@@ -986,7 +986,7 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		return ver, errors.Trace(err)
 	}
 	fkh := newForeignKeyHelper()
-	err = adjustForeignKeyChildTableInfoAfterRenameTable(jobCtx.infoCache, metaMut,
+	err = adjustForeignKeyChildTableInfoAfterRenameTable(jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load(), jobCtx.infoCache, metaMut,
 		job, &fkh, tblInfo, oldSchemaName, oldTableName, tableName, newSchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
@@ -1056,7 +1056,7 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 	err = adjustForeignKeyChildTableInfoAfterRenameTables(
-		is, metaMut, &fkh, firstRenameByTableID, finalRenameByTableID, renamedTableByID)
+		jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load(), is, metaMut, &fkh, firstRenameByTableID, finalRenameByTableID, renamedTableByID)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -1129,10 +1129,10 @@ func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, t
 }
 
 func adjustForeignKeyChildTableInfoAfterRenameTable(
-	infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
+	enableFK bool, infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
 	fkh *foreignKeyHelper, tblInfo *model.TableInfo,
 	oldSchemaName, oldTableName, newTableName ast.CIStr, newSchemaID int64) error {
-	if !vardef.EnableForeignKey.Load() || newTableName.L == oldTableName.L {
+	if !enableFK || newTableName.L == oldTableName.L {
 		return nil
 	}
 	is := infoCache.GetLatest()
@@ -1154,13 +1154,14 @@ func adjustForeignKeyChildTableInfoAfterRenameTable(
 }
 
 func adjustForeignKeyChildTableInfoAfterRenameTables(
+	enableFK bool,
 	is infoschema.InfoSchema,
 	t *meta.Mutator,
 	fkh *foreignKeyHelper,
 	firstRenameByTableID, finalRenameByTableID map[int64]*model.RenameTableArgs,
 	renamedTableByID map[int64]schemaIDAndTableInfo,
 ) error {
-	if !vardef.EnableForeignKey.Load() {
+	if !enableFK {
 		return nil
 	}
 

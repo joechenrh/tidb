@@ -356,6 +356,7 @@ type ddlCtx struct {
 	autoidCli    *autoid.ClientDiscover
 	schemaLoader SchemaLoader
 	extWorkload  extworkload.Manager
+	ksVars       *vardef.KeyspaceVars
 	thinMode     bool
 
 	// reorgCtx is used for reorganization.
@@ -366,6 +367,13 @@ type ddlCtx struct {
 		// jobCtxMap maps job ID to job's ctx.
 		jobCtxMap map[int64]*ReorgContext
 	}
+}
+
+func (dc *ddlCtx) keyspaceVars() *vardef.KeyspaceVars {
+	if dc != nil && dc.ksVars != nil {
+		return dc.ksVars
+	}
+	return vardef.DefaultKeyspaceVars()
 }
 
 // SchemaLoader is used to reload info schema, the only impl is domain currently.
@@ -833,6 +841,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	if ksVars == nil {
 		ksVars = vardef.DefaultKeyspaceVars()
 	}
+	d.ksVars = ksVars
 
 	submitter := &JobSubmitter{
 		ctx:               d.ctx,

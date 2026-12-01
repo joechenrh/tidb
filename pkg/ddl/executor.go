@@ -2266,7 +2266,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			case ast.ConstraintPrimaryKey:
 				err = e.CreatePrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintCheck:
-				if !vardef.EnableCheckConstraint.Load() {
+				if !sctx.GetSessionVars().GetKeyspaceVars().EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 				} else {
 					err = e.CreateCheckConstraint(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint)
@@ -2436,7 +2436,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		case ast.AlterTableIndexInvisible:
 			err = e.AlterIndexVisibility(sctx, ident, spec.IndexName, spec.Visibility)
 		case ast.AlterTableAlterCheck:
-			if !vardef.EnableCheckConstraint.Load() {
+			if !sctx.GetSessionVars().GetKeyspaceVars().EnableCheckConstraint.Load() {
 				sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 			} else {
 				err = e.AlterCheckConstraint(sctx, ident, ast.NewCIStr(spec.Constraint.Name), spec.Constraint.Enforced)
@@ -6075,7 +6075,7 @@ func buildIndexPreSplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 // LastReorgMetaFastReorgDisabled is used for test.
 var LastReorgMetaFastReorgDisabled bool
 
-func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef, cols []*table.Column) (*model.FKInfo, error) {
+func buildFKInfo(enableFK bool, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef, cols []*table.Column) (*model.FKInfo, error) {
 	if len(keys) != len(refer.IndexPartSpecifications) {
 		return nil, infoschema.ErrForeignKeyNotMatch.GenWithStackByArgs(fkName, "Key reference and table reference don't match")
 	}
@@ -6105,7 +6105,7 @@ func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *as
 		RefTable:  refer.Table.Name,
 		Cols:      make([]ast.CIStr, len(keys)),
 	}
-	if vardef.EnableForeignKey.Load() {
+	if enableFK {
 		fkInfo.Version = model.FKVersion1
 	}
 
@@ -6193,12 +6193,13 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 	if err != nil {
 		return err
 	}
-	fkInfo, err := buildFKInfo(fkName, keys, refer, t.Cols())
+	enableFK := ctx.GetSessionVars().GetKeyspaceVars().EnableForeignKey.Load()
+	fkInfo, err := buildFKInfo(enableFK, fkName, keys, refer, t.Cols())
 	if err != nil {
 		return errors.Trace(err)
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
-	err = checkAddForeignKeyValid(is, schema.Name.L, t.Meta(), fkInfo, fkCheck)
+	err = checkAddForeignKeyValid(enableFK, is, schema.Name.L, t.Meta(), fkInfo, fkCheck)
 	if err != nil {
 		return err
 	}

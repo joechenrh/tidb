@@ -129,6 +129,28 @@ func TestMetaBuildContext(t *testing.T) {
 			testVals: []any{true, false},
 		},
 		{
+			name: "enableCheckConstraint",
+			getter: func(ctx *metabuild.Context) any {
+				return ctx.EnableCheckConstraint()
+			},
+			checkDefault: vardef.DefTiDBEnableCheckConstraint,
+			option: func(val any) metabuild.Option {
+				return metabuild.WithEnableCheckConstraint(val.(bool))
+			},
+			testVals: []any{true, false},
+		},
+		{
+			name: "enableForeignKey",
+			getter: func(ctx *metabuild.Context) any {
+				return ctx.EnableForeignKey()
+			},
+			checkDefault: vardef.EnableForeignKey.Load(),
+			option: func(val any) metabuild.Option {
+				return metabuild.WithEnableForeignKey(val.(bool))
+			},
+			testVals: []any{true, false},
+		},
+		{
 			name: "is",
 			getter: func(ctx *metabuild.Context) any {
 				is, ok := ctx.GetInfoSchema()

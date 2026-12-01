@@ -98,6 +98,20 @@ func WithInfoSchema(schema infoschemactx.MetaOnlyInfoSchema) Option {
 	})
 }
 
+// WithEnableCheckConstraint sets whether CHECK constraints are enabled.
+func WithEnableCheckConstraint(enable bool) Option {
+	return funcOpt(func(ctx *Context) {
+		ctx.enableCheckConstraint = enable
+	})
+}
+
+// WithEnableForeignKey sets whether foreign key constraints are enabled.
+func WithEnableForeignKey(enable bool) Option {
+	return funcOpt(func(ctx *Context) {
+		ctx.enableForeignKey = enable
+	})
+}
+
 // Context is used to build meta like `TableInfo`, `IndexInfo`, etc...
 type Context struct {
 	exprCtx                        exprctx.ExprContext
@@ -107,6 +121,8 @@ type Context struct {
 	shardRowIDBits                 uint64
 	preSplitRegions                uint64
 	suppressTooLongIndexErr        bool
+	enableCheckConstraint          bool
+	enableForeignKey               bool
 	is                             infoschemactx.MetaOnlyInfoSchema
 }
 
@@ -119,6 +135,8 @@ func NewContext(opts ...Option) *Context {
 		shardRowIDBits:                 vardef.DefShardRowIDBits,
 		preSplitRegions:                vardef.DefPreSplitRegions,
 		suppressTooLongIndexErr:        false,
+		enableCheckConstraint:          vardef.EnableCheckConstraint.Load(),
+		enableForeignKey:               vardef.EnableForeignKey.Load(),
 	}
 
 	for _, opt := range opts {
@@ -176,6 +194,16 @@ func (ctx *Context) EnableAutoIncrementInGenerated() bool {
 // PrimaryKeyRequired returns whether primary key is required.
 func (ctx *Context) PrimaryKeyRequired() bool {
 	return ctx.primaryKeyRequired
+}
+
+// EnableCheckConstraint returns whether CHECK constraint enforcement is enabled.
+func (ctx *Context) EnableCheckConstraint() bool {
+	return ctx.enableCheckConstraint
+}
+
+// EnableForeignKey returns whether foreign key enforcement is enabled.
+func (ctx *Context) EnableForeignKey() bool {
+	return ctx.enableForeignKey
 }
 
 // GetClusteredIndexDefMode returns the clustered index mode.

@@ -1726,6 +1726,13 @@ func (t *partitionTableWithGivenSets) GetPartitionByRow(ctx expression.EvalConte
 	return t.partitions[pid], nil
 }
 
+func isExchangeCheckConstraintEnabled(ctx table.MutateContext) bool {
+	if support, ok := ctx.GetExchangePartitionDMLSupport(); ok {
+		return support.IsCheckConstraintEnabled()
+	}
+	return vardef.EnableCheckConstraint.Load()
+}
+
 // checkConstraintForExchangePartition is only used for ExchangePartition by partitionTable during write only state.
 // It check if rowData inserted or updated violate checkConstraints of non-partitionTable.
 func checkConstraintForExchangePartition(ctx table.MutateContext, row []types.Datum, partID, ntID int64) error {
@@ -1778,7 +1785,7 @@ func partitionedTableAddRecord(ctx table.MutateContext, txn kv.Transaction, t *p
 	}
 	exchangePartitionInfo := t.Meta().ExchangePartitionInfo
 	if exchangePartitionInfo != nil && exchangePartitionInfo.ExchangePartitionDefID == pid &&
-		vardef.EnableCheckConstraint.Load() {
+		isExchangeCheckConstraintEnabled(ctx) {
 		err = checkConstraintForExchangePartition(ctx, r, pid, exchangePartitionInfo.ExchangePartitionTableID)
 		if err != nil {
 			return nil, errors.WithStack(err)
@@ -1950,7 +1957,7 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 	// TODO: Remove this and require EXCHANGE PARTITION to have same CONSTRAINTs on the tables!
 	exchangePartitionInfo := t.Meta().ExchangePartitionInfo
 	if exchangePartitionInfo != nil && exchangePartitionInfo.ExchangePartitionDefID == to &&
-		vardef.EnableCheckConstraint.Load() {
+		isExchangeCheckConstraintEnabled(ctx) {
 		err = checkConstraintForExchangePartition(ctx, newData, to, exchangePartitionInfo.ExchangePartitionTableID)
 		if err != nil {
 			return errors.WithStack(err)

@@ -415,6 +415,9 @@ func (do *Domain) LogSlowQuery(query *SlowQueryInfo) {
 
 // ShowSlowQuery returns the slow queries.
 func (do *Domain) ShowSlowQuery(showSlow *ast.ShowSlow) []*SlowQueryInfo {
+	if do.IsThinMode() {
+		return nil
+	}
 	msg := &showSlowMessage{
 		request: showSlow,
 	}
@@ -714,10 +717,12 @@ func newDomainImpl(
 	do.infoCache = infoschema.NewCache(do.store, infoCacheLimit)
 	do.stopAutoAnalyze.Store(false)
 	do.wg = util.NewWaitGroupEnhancedWrapper("domain", do.exit, config.GetGlobalConfig().TiDBEnableExitCheck)
-	do.expensiveQueryHandle = expensivequery.NewExpensiveQueryHandle(do.exit)
-	do.memoryUsageAlarmHandle = memoryusagealarm.NewMemoryUsageAlarmHandle(do.exit,
-		&memoryusagealarm.TiDBConfigProvider{})
-	do.serverMemoryLimitHandle = servermemorylimit.NewServerMemoryLimitHandle(do.exit)
+	if !do.thinMode {
+		do.expensiveQueryHandle = expensivequery.NewExpensiveQueryHandle(do.exit)
+		do.memoryUsageAlarmHandle = memoryusagealarm.NewMemoryUsageAlarmHandle(do.exit,
+			&memoryusagealarm.TiDBConfigProvider{})
+		do.serverMemoryLimitHandle = servermemorylimit.NewServerMemoryLimitHandle(do.exit)
+	}
 	do.sysProcesses = SysProcesses{mu: &sync.RWMutex{}, procMap: make(map[uint64]sysproctrack.TrackProc)}
 	do.expiredTimeStamp4PC.expiredTimeStamp = types.NewTime(types.ZeroCoreTime, mysql.TypeTimestamp, types.DefaultFsp)
 	do.etcdClient = etcdClient

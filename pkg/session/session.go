@@ -1485,10 +1485,18 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 		return err
 	}
 	// SysVar.SetGlobal is also called while rebuilding the sysvar cache. Keep
-	// the external notification on the explicit global update path.
-	if sv.Name == vardef.TiDBTTLJobEnable && variable.UpdateExternalWorkloadTTLJobEnable != nil {
-		if err = variable.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
-			return err
+	// the external notification on the explicit global update path, routing
+	// through the session's own Domain in thin multi-keyspace mode instead of
+	// relying on a single-tenant process-wide callback.
+	if sv.Name == vardef.TiDBTTLJobEnable {
+		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
+			if err = dom.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
+				return err
+			}
+		} else if variable.UpdateExternalWorkloadTTLJobEnable != nil {
+			if err = variable.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
+				return err
+			}
 		}
 	}
 	if err = sv.SetGlobalFromHook(ctx, s.sessionVars, value, false); err != nil {
@@ -5424,31 +5432,21 @@ func (s *session) loadCommonGlobalVariablesIfNeeded() error {
 				}
 			}
 		}
-		// Apply lightweight defaults tuned for multi-tenant Agentic workloads
-		// when the tenant has not overridden them globally:
-		// - Adaptive chunks: start at 4 rows (tiny OLTP footprint) and grow up
-		//   to 1024 rows automatically on large scans/joins.
-		// - Bounded operator concurrency & per-query memory quota to prevent a
-		//   single heavy query from starving co-hosted tenants.
+		// Preserve TiDB's canonical execution/CBO defaults and any tenant-persisted
+		// mysql.global_variables (including tidb_stats_load_sync_wait so inline
+		// stats loading works seamlessly), applying only explicit multi-keyspace
+		// memory and plan-cache guardrails.
 		mk := config.GetGlobalConfig().MultiKeyspace
-		if vars.BatchSize.InitChunkSize == vardef.DefInitChunkSize {
-			_ = vars.SetSystemVar(vardef.TiDBInitChunkSize, "4")
+		if mk.PerQueryMemQuotaMB > 0 {
+			defMemStr := strconv.FormatInt(vardef.DefTiDBMemQuotaQuery, 10)
+			if cachedMem, ok := sessionCache[vardef.TiDBMemQuotaQuery]; (!ok || cachedMem == defMemStr) && vars.MemQuota.MemQuotaQuery == vardef.DefTiDBMemQuotaQuery {
+				_ = vars.SetSystemVar(vardef.TiDBMemQuotaQuery, strconv.FormatInt(mk.PerQueryMemQuotaMB<<20, 10))
+			}
 		}
-		if vars.Concurrency.DistSQLScanConcurrency() == vardef.DefDistSQLScanConcurrency {
-			_ = vars.SetSystemVar(vardef.TiDBDistSQLScanConcurrency, "4")
+		if mk.SharedPlanCacheMB <= 0 {
+			vars.EnablePreparedPlanCache = false
 		}
-		if vars.Concurrency.ExecutorConcurrency == vardef.DefExecutorConcurrency {
-			_ = vars.SetSystemVar(vardef.TiDBExecutorConcurrency, "2")
-		}
-		if mk.PerQueryMemQuotaMB > 0 && vars.MemQuota.MemQuotaQuery == vardef.DefTiDBMemQuotaQuery {
-			_ = vars.SetSystemVar(vardef.TiDBMemQuotaQuery, strconv.FormatInt(mk.PerQueryMemQuotaMB<<20, 10))
-		}
-		// Keep per-session plan cache disabled when shared instance plan cache
-		// is disabled; when SharedPlanCacheMB > 0, prepared queries route to
-		// the process-wide keyspace-isolated InstancePlanCache instead.
-		vars.EnablePreparedPlanCache = mk.SharedPlanCacheMB > 0
 		vars.EnableNonPreparedPlanCache = false
-		_ = vars.SetSystemVar(vardef.TiDBStatsLoadSyncWait, "0")
 	} else {
 		// Deep copy sessionvar cache
 		sessionCache, err := domain.GetDomain(s).GetSessionCache()

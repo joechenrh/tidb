@@ -73,6 +73,14 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 		}
 		tblID2TblInfo[int64(physicalTblID)] = tblInfo
 	})
+	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.IsThinMode() && !plan.SCtx().GetSessionVars().InRestrictedSQL {
+		visitedPhysTblIDs.ForEach(func(physicalTblID int) {
+			dom.EnsureThinTableStatsLoaded(context.Background(), int64(physicalTblID))
+			for _, pid := range tid2pids[int64(physicalTblID)] {
+				dom.EnsureThinTableStatsLoaded(context.Background(), pid)
+			}
+		})
+	}
 
 	c.markAtLeastOneFullStatsLoadForEachTable(plan.SCtx(), visitedPhysTblIDs, tblID2TblInfo, predicateColumns, syncLoadEnabled)
 	histNeededColumns := make([]model.StatsLoadItem, 0, len(predicateColumns))

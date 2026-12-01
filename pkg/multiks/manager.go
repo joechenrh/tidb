@@ -25,8 +25,10 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
 	kvstore "github.com/pingcap/tidb/pkg/store"
@@ -291,8 +293,10 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *d
 	if err != nil {
 		return nil, nil, errors.Trace(err)
 	}
+	initStoreExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	if m.cfg.RunDDL {
 		if err := ddl.StartOwnerManager(m.ctx, store); err != nil {
+			closeStoreExternalWorkloadManager(store)
 			_ = store.Close()
 			return nil, nil, errors.Trace(err)
 		}
@@ -302,6 +306,7 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *d
 		if m.cfg.RunDDL {
 			ddl.CloseOwnerManager(store)
 		}
+		closeStoreExternalWorkloadManager(store)
 		_ = store.Close()
 		return nil, nil, errors.Trace(err)
 	}
@@ -315,12 +320,46 @@ func (m *Manager) defaultCloseRuntime(store kv.Storage, dom *domain.Domain) {
 	if m.cfg.RunDDL && store != nil {
 		ddl.CloseOwnerManager(store)
 	}
+	closeStoreExternalWorkloadManager(store)
 	if store != nil {
 		if err := store.Close(); err != nil {
 			logutil.BgLogger().Warn("failed to close evicted keyspace store",
 				zap.String("keyspace", store.GetKeyspace()),
 				zap.Error(err))
 		}
+	}
+}
+
+func initStoreExternalWorkloadManager(ctx context.Context, store kv.Storage, cfg config.ExternalWorkload) {
+	if !deploymode.IsStarter() || !cfg.Enable || store == nil {
+		return
+	}
+	meta := store.GetCodec().GetKeyspaceMeta()
+	if meta == nil {
+		logutil.BgLogger().Warn("external workload controller enabled but keyspace meta is unavailable; continuing without external workload coordination",
+			zap.String("keyspace", store.GetKeyspace()))
+		return
+	}
+	mgr, err := extworkload.NewManager(ctx, meta, cfg)
+	if err != nil {
+		logutil.BgLogger().Warn("failed to initialize external workload manager for keyspace; continuing without external workload coordination",
+			zap.String("keyspace", store.GetKeyspace()),
+			zap.Error(err))
+		return
+	}
+	extworkload.SetManagerForStore(store, mgr)
+}
+
+func closeStoreExternalWorkloadManager(store kv.Storage) {
+	mgr := extworkload.GetManagerFromStore(store)
+	if mgr == nil {
+		return
+	}
+	extworkload.SetManagerForStore(store, nil)
+	if err := mgr.Close(); err != nil {
+		logutil.BgLogger().Warn("failed to close keyspace external workload manager",
+			zap.String("keyspace", store.GetKeyspace()),
+			zap.Error(err))
 	}
 }
 

@@ -874,7 +874,16 @@ func (cc *clientConn) openSession() error {
 	)
 	if cc.server.multiKSDriver != nil {
 		ksName, bareUser := ExtractKeyspaceAndUser(cc.user, cc.attrs)
-		if ksName == "" {
+		if cc.keyspaceName != "" {
+			// On an already-bound connection (e.g. COM_CHANGE_USER), preserve the
+			// existing keyspace for bare usernames and forbid cross-keyspace hops.
+			if ksName == "" {
+				ksName = cc.keyspaceName
+				bareUser = cc.user
+			} else if ksName != cc.keyspaceName {
+				return errors.Errorf("cannot switch keyspace from %q to %q via COM_CHANGE_USER", cc.keyspaceName, ksName)
+			}
+		} else if ksName == "" {
 			return errors.New("keyspace is required in multi-keyspace mode: specify username as '<keyspace>.<user>' or connection attribute 'keyspace'")
 		}
 		cc.keyspaceName = ksName
@@ -2802,6 +2811,7 @@ func (cc *clientConn) upgradeToTLS(tlsConfig *tls.Config) error {
 func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	oldResourceGroup := cc.currentResourceGroupName()
 	oldUser, oldDBName, oldAuthPlugin := cc.user, cc.dbname, cc.authPlugin
+	oldKeyspaceName, oldBareUser := cc.keyspaceName, cc.bareUser
 	oldCtx := cc.getCtx()
 	user, data := util2.ParseNullTermString(data)
 	newUser := string(hack.String(user))
@@ -2845,6 +2855,8 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		cc.user = oldUser
 		cc.dbname = oldDBName
 		cc.authPlugin = oldAuthPlugin
+		cc.keyspaceName = oldKeyspaceName
+		cc.bareUser = oldBareUser
 	}
 	if err != nil {
 		restoreOldSession()

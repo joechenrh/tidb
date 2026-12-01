@@ -1509,7 +1509,7 @@ func BuildTableInfo(
 			if model.FindFKInfoByName(tbInfo.ForeignKeys, fkName.L) != nil {
 				return nil, infoschema.ErrCannotAddForeign
 			}
-			fk, err := buildFKInfo(fkName, constr.Keys, constr.Refer, cols)
+			fk, err := buildFKInfo(ctx.EnableForeignKey(), fkName, constr.Keys, constr.Refer, cols)
 			if err != nil {
 				return nil, err
 			}
@@ -1582,7 +1582,7 @@ func BuildTableInfo(
 
 		// check constraint
 		if constr.Tp == ast.ConstraintCheck {
-			if !vardef.EnableCheckConstraint.Load() {
+			if !ctx.EnableCheckConstraint() {
 				ctx.AppendWarning(errCheckConstraintIsOff)
 				continue
 			}

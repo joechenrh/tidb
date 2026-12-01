@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
@@ -52,7 +51,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	}
 	switch job.SchemaState {
 	case model.StateNone:
-		err = checkAddForeignKeyValidInOwner(jobCtx.infoCache, job.SchemaName, tblInfo, fkInfo, fkCheck)
+		err = checkAddForeignKeyValidInOwner(jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load(), jobCtx.infoCache, job.SchemaName, tblInfo, fkInfo, fkCheck)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
@@ -149,7 +148,7 @@ func allocateFKIndexID(tblInfo *model.TableInfo) int64 {
 }
 
 func checkTableForeignKeysValid(sctx sessionctx.Context, is infoschema.InfoSchema, schema string, tbInfo *model.TableInfo) error {
-	if !vardef.EnableForeignKey.Load() {
+	if !sctx.GetSessionVars().GetKeyspaceVars().EnableForeignKey.Load() {
 		return nil
 	}
 	//nolint:forbidigo
@@ -269,7 +268,7 @@ func checkTableForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *
 }
 
 func checkTableForeignKeyValidInOwner(jobCtx *jobContext, job *model.Job, tbInfo *model.TableInfo, fkCheck bool) (retryable bool, _ error) {
-	if !vardef.EnableForeignKey.Load() {
+	if !jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load() {
 		return false, nil
 	}
 	is := jobCtx.infoCache.GetLatest()
@@ -458,15 +457,15 @@ func checkTableHasForeignKeyReferred(is infoschemactx.MetaOnlyInfoSchema, schema
 	return nil
 }
 
-func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, job *model.Job, args *model.DropTableArgs) error {
-	if !vardef.EnableForeignKey.Load() {
+func checkDropTableHasForeignKeyReferredInOwner(enableFK bool, infoCache *infoschema.InfoCache, job *model.Job, args *model.DropTableArgs) error {
+	if !enableFK {
 		return nil
 	}
 	// DROP TABLE jobs commit independently. Only a self-reference is safe to
 	// ignore; another table named in the statement may survive a later job.
 	objectIdents := []ast.Ident{{Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName)}}
 	fkCheck := args.FKCheck
-	referredFK, err := checkTableHasForeignKeyReferredInOwner(infoCache, job.SchemaName, job.TableName, objectIdents, fkCheck)
+	referredFK, err := checkTableHasForeignKeyReferredInOwner(enableFK, infoCache, job.SchemaName, job.TableName, objectIdents, fkCheck)
 	if err != nil {
 		return err
 	}
@@ -478,8 +477,8 @@ func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache,
 	return nil
 }
 
-func checkTruncateTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, job *model.Job, tblInfo *model.TableInfo, fkCheck bool) error {
-	referredFK, err := checkTableHasForeignKeyReferredInOwner(infoCache, job.SchemaName, job.TableName, []ast.Ident{{Name: tblInfo.Name, Schema: ast.NewCIStr(job.SchemaName)}}, fkCheck)
+func checkTruncateTableHasForeignKeyReferredInOwner(enableFK bool, infoCache *infoschema.InfoCache, job *model.Job, tblInfo *model.TableInfo, fkCheck bool) error {
+	referredFK, err := checkTableHasForeignKeyReferredInOwner(enableFK, infoCache, job.SchemaName, job.TableName, []ast.Ident{{Name: tblInfo.Name, Schema: ast.NewCIStr(job.SchemaName)}}, fkCheck)
 	if err != nil {
 		return err
 	}
@@ -491,8 +490,8 @@ func checkTruncateTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCa
 	return nil
 }
 
-func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, schema, tbl string, ignoreTables []ast.Ident, fkCheck bool) (_ *model.ReferredFKInfo, _ error) {
-	if !vardef.EnableForeignKey.Load() {
+func checkTableHasForeignKeyReferredInOwner(enableFK bool, infoCache *infoschema.InfoCache, schema, tbl string, ignoreTables []ast.Ident, fkCheck bool) (_ *model.ReferredFKInfo, _ error) {
+	if !enableFK {
 		return nil, nil
 	}
 	is := infoCache.GetLatest()
@@ -547,8 +546,8 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 	return nil
 }
 
-func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *model.Job, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
-	if !vardef.EnableForeignKey.Load() {
+func checkIndexNeededInForeignKeyInOwner(enableFK bool, infoCache *infoschema.InfoCache, job *model.Job, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
+	if !enableFK {
 		return nil
 	}
 	is := infoCache.GetLatest()
@@ -579,8 +578,8 @@ func checkDropColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName st
 	return nil
 }
 
-func checkDropColumnWithForeignKeyConstraintInOwner(infoCache *infoschema.InfoCache, job *model.Job, tbInfo *model.TableInfo, colName string) error {
-	if !vardef.EnableForeignKey.Load() {
+func checkDropColumnWithForeignKeyConstraintInOwner(enableFK bool, infoCache *infoschema.InfoCache, job *model.Job, tbInfo *model.TableInfo, colName string) error {
+	if !enableFK {
 		return nil
 	}
 	is := infoCache.GetLatest()
@@ -661,7 +660,7 @@ func checkDatabaseHasForeignKeyReferred(ctx context.Context, is infoschema.InfoS
 }
 
 func checkDatabaseHasForeignKeyReferredInOwner(jobCtx *jobContext, job *model.Job) error {
-	if !vardef.EnableForeignKey.Load() {
+	if !jobCtx.oldDDLCtx.keyspaceVars().EnableForeignKey.Load() {
 		return nil
 	}
 	args, err := model.GetDropSchemaArgs(job)
@@ -690,8 +689,8 @@ func checkFKDupName(tbInfo *model.TableInfo, fkName ast.CIStr) error {
 	return nil
 }
 
-func checkAddForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
-	if !vardef.EnableForeignKey.Load() {
+func checkAddForeignKeyValid(enableFK bool, is infoschema.InfoSchema, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
+	if !enableFK {
 		return nil
 	}
 	err := checkTableForeignKeyValid(is, schema, tbInfo, fk, fkCheck)
@@ -701,16 +700,16 @@ func checkAddForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *mo
 	return nil
 }
 
-func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
+func checkAddForeignKeyValidInOwner(enableFK bool, infoCache *infoschema.InfoCache, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
 	err := checkFKDupName(tbInfo, fk.Name)
 	if err != nil {
 		return err
 	}
-	if !vardef.EnableForeignKey.Load() {
+	if !enableFK {
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err = checkAddForeignKeyValid(is, schema, tbInfo, fk, fkCheck)
+	err = checkAddForeignKeyValid(enableFK, is, schema, tbInfo, fk, fkCheck)
 	if err != nil {
 		return errors.Trace(err)
 	}

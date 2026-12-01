@@ -40,21 +40,29 @@ type mockStorage struct {
 	memCache  kv.MemManager
 	LockWaits []*deadlockpb.WaitForEntry
 
-	keyspaceMeta *keyspacepb.KeyspaceMeta
+	keyspaceMeta    *keyspacepb.KeyspaceMeta
+	logicalKeyspace string
 }
 
 // NewMockStorage wraps tikv.KVStore as kv.Storage.
 func NewMockStorage(tikvStore *tikv.KVStore, keyspaceMeta *keyspacepb.KeyspaceMeta) (kv.Storage, error) {
+	return NewMockStorageWithLogicalKeyspace(tikvStore, keyspaceMeta, "")
+}
+
+// NewMockStorageWithLogicalKeyspace wraps tikv.KVStore as kv.Storage with an
+// optional logical keyspace name when keyspaceMeta is nil (e.g. Classic V1 unistore).
+func NewMockStorageWithLogicalKeyspace(tikvStore *tikv.KVStore, keyspaceMeta *keyspacepb.KeyspaceMeta, logicalKeyspace string) (kv.Storage, error) {
 	coprConfig := config.DefaultConfig().TiKVClient.CoprCache
 	coprStore, err := copr.NewStore(tikvStore, &coprConfig)
 	if err != nil {
 		return nil, err
 	}
 	return &mockStorage{
-		KVStore:      tikvStore,
-		Store:        coprStore,
-		memCache:     kv.NewCacheDB(),
-		keyspaceMeta: keyspaceMeta,
+		KVStore:         tikvStore,
+		Store:           coprStore,
+		memCache:        kv.NewCacheDB(),
+		keyspaceMeta:    keyspaceMeta,
+		logicalKeyspace: logicalKeyspace,
 	}, nil
 }
 
@@ -196,8 +204,8 @@ func (s *mockStorage) GetClusterID() uint64 {
 }
 
 func (s *mockStorage) GetKeyspace() string {
-	if s.keyspaceMeta == nil {
-		return ""
+	if s.keyspaceMeta != nil {
+		return s.keyspaceMeta.Name
 	}
-	return s.keyspaceMeta.Name
+	return s.logicalKeyspace
 }

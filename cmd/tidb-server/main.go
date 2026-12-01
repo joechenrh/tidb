@@ -76,16 +76,19 @@ import (
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/disk"
 	"github.com/pingcap/tidb/pkg/util/domainutil"
+	"github.com/pingcap/tidb/pkg/util/expensivequery"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/memoryusagealarm"
 	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
 	"github.com/pingcap/tidb/pkg/util/printer"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
+	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/signal"
 	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
 	"github.com/pingcap/tidb/pkg/util/sys/linux"
@@ -1311,6 +1314,11 @@ func runMultiKeyspaceServer() {
 		log.Fatal("failed to create multi-keyspace server", zap.Error(err), zap.Stack("stack"))
 	}
 
+	podBgExit := make(chan struct{})
+	go expensivequery.NewExpensiveQueryHandle(podBgExit).SetSessionManager(svr).Run()
+	go memoryusagealarm.NewMemoryUsageAlarmHandle(podBgExit, &memoryusagealarm.TiDBConfigProvider{}).SetSessionManager(svr).Run()
+	go servermemorylimit.NewServerMemoryLimitHandle(podBgExit).SetSessionManager(svr).Run()
+
 	exited := make(chan struct{})
 	exitCode := exitCodeOK
 	signal.SetupSignalHandler(func(sig os.Signal) {
@@ -1318,6 +1326,7 @@ func runMultiKeyspaceServer() {
 		resourcemanager.InstanceResourceManager.Stop()
 		drainClientWait := time.Duration(cfg.GracefulCloseConnectionsTimeout) * time.Second
 		svr.DrainClients(drainClientWait, time.Second)
+		close(podBgExit)
 		podRuntime.Close()
 		disk.CleanUp()
 		closeStmtSummary()

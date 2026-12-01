@@ -101,6 +101,8 @@ type ExchangePartitionDMLSupport interface {
 	// GetInfoSchemaToCheckExchangeConstraint is used by DML to get the exchanged table to check
 	// constraints when exchanging partition.
 	GetInfoSchemaToCheckExchangeConstraint() infoschema.MetaOnlyInfoSchema
+	// IsCheckConstraintEnabled reports whether CHECK constraint validation is enabled for this tenant.
+	IsCheckConstraintEnabled() bool
 }
 
 // MutateContext is used to when mutating a table.

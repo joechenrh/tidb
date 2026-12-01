@@ -32,6 +32,8 @@ func NewMetaBuildContextWithSctx(sctx sessionctx.Context, otherOpts ...metabuild
 		metabuild.WithClusteredIndexDefMode(sessVars.EnableClusteredIndex),
 		metabuild.WithShardRowIDBits(sessVars.ShardRowIDBits),
 		metabuild.WithPreSplitRegions(sessVars.PreSplitRegions),
+		metabuild.WithEnableCheckConstraint(sessVars.GetKeyspaceVars().EnableCheckConstraint.Load()),
+		metabuild.WithEnableForeignKey(sessVars.GetKeyspaceVars().EnableForeignKey.Load()),
 		metabuild.WithInfoSchema(sctx.GetLatestInfoSchema()),
 	}
 
