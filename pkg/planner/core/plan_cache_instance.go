@@ -423,6 +423,8 @@ func (s *scopedInstancePlanCache) GetLimits() (int64, int64) {
 	return s.shared.GetLimits()
 }
 
-func (s *scopedInstancePlanCache) SetLimits(softLimit, hardLimit int64) {
-	s.shared.SetLimits(softLimit, hardLimit)
+func (s *scopedInstancePlanCache) SetLimits(_, _ int64) {
+	// The process-wide shared multi-keyspace plan cache budget is governed by
+	// [multi-keyspace].shared-plan-cache-mb; individual tenant views must not
+	// overwrite the global budget for co-hosted keyspaces.
 }

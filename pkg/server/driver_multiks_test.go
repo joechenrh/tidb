@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +50,44 @@ func TestExtractKeyspaceAndUser(t *testing.T) {
 	ks, user = server.ExtractKeyspaceAndUser("root", nil)
 	require.Equal(t, "", ks)
 	require.Equal(t, "root", user)
+}
+
+func FuzzExtractKeyspaceAndUser(f *testing.F) {
+	f.Add("ks1.root", "")
+	f.Add("ks1.app.user", "")
+	f.Add(".root", "")
+	f.Add("root.", "")
+	f.Add("root", "ks_attr")
+	f.Add("ks_attr.root", "  ks_attr  ")
+	f.Add("other_ks.root", "ks_attr")
+	f.Add("ks1.u1", "   ")
+
+	f.Fuzz(func(t *testing.T, user string, attrKS string) {
+		var attrs map[string]string
+		if attrKS != "" {
+			attrs = map[string]string{"keyspace": attrKS}
+		}
+		ks, bareUser := server.ExtractKeyspaceAndUser(user, attrs)
+		trimmedAttr := strings.TrimSpace(attrKS)
+		if trimmedAttr != "" {
+			require.Equal(t, trimmedAttr, ks)
+			if strings.HasPrefix(user, trimmedAttr+".") && len(user) > len(trimmedAttr)+1 {
+				require.Equal(t, user[len(trimmedAttr)+1:], bareUser)
+			} else {
+				require.Equal(t, user, bareUser)
+			}
+			return
+		}
+		idx := strings.IndexByte(user, '.')
+		if idx > 0 && idx < len(user)-1 {
+			require.Equal(t, user[:idx], ks)
+			require.Equal(t, user[idx+1:], bareUser)
+			require.Equal(t, user, ks+"."+bareUser)
+		} else {
+			require.Empty(t, ks)
+			require.Equal(t, user, bareUser)
+		}
+	})
 }
 
 func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
@@ -183,4 +222,45 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	require.NoError(t, dbAlpha2.QueryRow("SELECT body FROM notes WHERE id = 1").Scan(&reloaded))
 	require.Equal(t, "from-alpha", reloaded)
 	require.Equal(t, int64(3), mgr.SnapshotStatus().TotalHydrations)
+
+	// Audit regression: KillNonFlashbackClusterConn on an idle keyspace connection
+	// (where ShowProcess() or StmtCtx is nil) must NOT panic, and concurrent
+	// CheckOldRunningTxn calls across keyspace session managers must be race-free.
+	hAlpha, err := mgr.Acquire(context.Background(), "ks_alpha")
+	require.NoError(t, err)
+	defer hAlpha.Release()
+	hBeta, err := mgr.Acquire(context.Background(), "ks_beta")
+	require.NoError(t, err)
+	defer hBeta.Release()
+
+	dbBetaIdle, err := sql.Open("mysql", fmt.Sprintf("ks_beta.root@tcp(%s)/", addr))
+	require.NoError(t, err)
+	defer dbBetaIdle.Close()
+	var one int
+	require.NoError(t, dbBetaIdle.QueryRow("SELECT 1").Scan(&one))
+
+	smAlpha := hAlpha.Domain().InfoSyncer().GetSessionManager()
+	smBeta := hBeta.Domain().InfoSyncer().GetSessionManager()
+	require.NotNil(t, smAlpha)
+	require.NotNil(t, smBeta)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			smAlpha.CheckOldRunningTxn(nil)
+		}()
+		go func() {
+			defer wg.Done()
+			smBeta.CheckOldRunningTxn(nil)
+		}()
+	}
+	wg.Wait()
+
+	require.NotPanics(t, func() {
+		smAlpha.KillNonFlashbackClusterConn()
+	})
+	// Beta's idle connection must remain alive after Alpha's KillNonFlashbackClusterConn.
+	require.NoError(t, dbBetaIdle.QueryRow("SELECT 1").Scan(&one))
 }

@@ -340,8 +340,9 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	}
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
-	if _, ok := driver.(*MultiKeyspaceDriver); ok {
+	if mkDriver, ok := driver.(*MultiKeyspaceDriver); ok {
 		infosync.SetDefaultSessionManager(s)
+		mkDriver.AttachServer(s)
 	}
 	setSystemTimeZoneVariable()
 
@@ -1359,6 +1360,10 @@ func (s *Server) KillNonFlashbackClusterConn() {
 	for _, client := range s.clients {
 		if client.ctx.Session != nil {
 			processInfo := client.ctx.Session.ShowProcess()
+			if processInfo == nil || processInfo.StmtCtx == nil {
+				connIDs = append(connIDs, client.connectionID)
+				continue
+			}
 			ddl, ok := processInfo.StmtCtx.GetPlan().(*core.DDL)
 			if !ok {
 				connIDs = append(connIDs, client.connectionID)

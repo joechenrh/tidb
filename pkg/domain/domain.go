@@ -972,31 +972,37 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	do.wg.Run(func() {
 		do.isSyncer.MDLCheckLoop(do.ctx)
 	}, "mdlCheckLoop")
-	do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
+	if !do.thinMode {
+		do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
+	}
 	do.wg.Run(func() {
 		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
 	}, "infoSyncerKeeper")
-	do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
-	do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
-	do.wg.Run(do.runawayManager.RunawayWatchSyncLoop, "runawayWatchSyncLoop")
-	do.wg.Run(do.requestUnitsWriterLoop, "requestUnitsWriterLoop")
-	skipRegisterToDashboard := gCfg.SkipRegisterToDashboard
-	if !skipRegisterToDashboard {
-		do.wg.Run(func() {
-			do.info.ServerInfoSyncer().TopologySyncLoop(do.exit)
-		}, "topologySyncerKeeper")
-	}
-	pdCli := do.GetPDClient()
-	if pdCli != nil {
-		do.wg.Run(func() {
-			do.closestReplicaReadCheckLoop(do.ctx, pdCli)
-		}, "closestReplicaReadCheckLoop")
-	}
+	if !do.thinMode {
+		do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
+		if do.runawayManager != nil {
+			do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
+			do.wg.Run(do.runawayManager.RunawayWatchSyncLoop, "runawayWatchSyncLoop")
+		}
+		do.wg.Run(do.requestUnitsWriterLoop, "requestUnitsWriterLoop")
+		skipRegisterToDashboard := gCfg.SkipRegisterToDashboard
+		if !skipRegisterToDashboard {
+			do.wg.Run(func() {
+				do.info.ServerInfoSyncer().TopologySyncLoop(do.exit)
+			}, "topologySyncerKeeper")
+		}
+		pdCli := do.GetPDClient()
+		if pdCli != nil {
+			do.wg.Run(func() {
+				do.closestReplicaReadCheckLoop(do.ctx, pdCli)
+			}, "closestReplicaReadCheckLoop")
+		}
 
-	if startMode != ddl.BR {
-		err = do.initLogBackup(do.ctx, pdCli)
-		if err != nil {
-			return err
+		if startMode != ddl.BR {
+			err = do.initLogBackup(do.ctx, pdCli)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

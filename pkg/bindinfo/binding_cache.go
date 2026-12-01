@@ -404,17 +404,37 @@ func (c *thinBindingCache) SetBinding(sqlDigest string, binding *Binding) error 
 		return err
 	}
 	_, noDBDigest := NormalizeStmtForBinding(stmt, "", true)
+	newSize := int64(binding.size())
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.maxCost > 0 && newSize > c.maxCost {
+		return nil
+	}
 	if c.bindings == nil {
 		c.bindings = make(map[string]*Binding)
 		c.digestBiMap = newDigestBiMap()
 	}
-	if old, ok := c.bindings[sqlDigest]; ok && old != nil {
-		c.memUsage -= int64(old.size())
+	if old, ok := c.bindings[sqlDigest]; ok {
+		if old != nil {
+			c.memUsage -= int64(old.size())
+		}
+		delete(c.bindings, sqlDigest)
+		c.digestBiMap.Del(sqlDigest)
+	}
+	if c.maxCost > 0 {
+		for victimDigest, victim := range c.bindings {
+			if c.memUsage+newSize <= c.maxCost {
+				break
+			}
+			if victim != nil {
+				c.memUsage -= int64(victim.size())
+			}
+			delete(c.bindings, victimDigest)
+			c.digestBiMap.Del(victimDigest)
+		}
 	}
 	c.bindings[sqlDigest] = binding
-	c.memUsage += int64(binding.size())
+	c.memUsage += newSize
 	c.digestBiMap.Add(noDBDigest, sqlDigest)
 	return nil
 }
@@ -436,6 +456,20 @@ func (c *thinBindingCache) RemoveBinding(sqlDigest string) {
 func (c *thinBindingCache) SetMemCapacity(capacity int64) {
 	c.mu.Lock()
 	c.maxCost = capacity
+	if capacity > 0 {
+		for victimDigest, victim := range c.bindings {
+			if c.memUsage <= capacity {
+				break
+			}
+			if victim != nil {
+				c.memUsage -= int64(victim.size())
+			}
+			delete(c.bindings, victimDigest)
+			if c.digestBiMap != nil {
+				c.digestBiMap.Del(victimDigest)
+			}
+		}
+	}
 	c.mu.Unlock()
 }
 

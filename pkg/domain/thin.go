@@ -16,6 +16,7 @@ package domain
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
@@ -326,11 +327,12 @@ func (do *Domain) InitInstancePlanCacheThin() {
 	if mk.SharedPlanCacheMB > 0 && NewScopedInstancePlanCache != nil {
 		hardLimit := mk.SharedPlanCacheMB << 20
 		softLimit := int64(float64(hardLimit) * 0.8)
-		prefix := do.store.GetKeyspace()
-		if prefix == "" {
-			prefix = do.store.UUID()
+		var ksID uint32
+		if codec := do.store.GetCodec(); codec != nil {
+			ksID = uint32(codec.GetKeyspaceID())
 		}
-		cache, cleanup := NewScopedInstancePlanCache(prefix+"\x00", softLimit, hardLimit)
+		prefix := do.store.UUID() + "\x00" + strconv.FormatUint(uint64(ksID), 10) + "\x00" + do.store.GetKeyspace() + "\x00"
+		cache, cleanup := NewScopedInstancePlanCache(prefix, softLimit, hardLimit)
 		do.instancePlanCache = cache
 		do.thinPlanCacheCleanup = cleanup
 		return

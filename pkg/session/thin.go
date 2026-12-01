@@ -144,21 +144,25 @@ func classifyThinQuery(stmtNode ast.StmtNode) (guard bool, heavy bool) {
 	case *ast.ShowStmt, *ast.ExplainStmt:
 		return true, false
 	case *ast.SelectStmt:
+		if containsSubqueryOrAgg(st) {
+			return true, true
+		}
 		if st.From == nil || st.From.TableRefs == nil {
 			return true, false
 		}
 		if st.From.TableRefs.Right != nil || st.GroupBy != nil || st.Having != nil || st.OrderBy != nil || st.Distinct || len(st.WindowSpecs) > 0 {
 			return true, true
 		}
-		// Subquery in FROM (derived table) or non-simple table source -> heavy.
+		// Unbounded full-table scan without WHERE or LIMIT -> heavy.
+		if st.Where == nil && st.Limit == nil {
+			return true, true
+		}
+		// Subquery in FROM (derived table), TABLESAMPLE, or non-simple table source -> heavy.
 		if ts, ok := st.From.TableRefs.Left.(*ast.TableSource); ok {
-			if _, isTable := ts.Source.(*ast.TableName); !isTable {
+			tn, isTable := ts.Source.(*ast.TableName)
+			if !isTable || tn.TableSample != nil {
 				return true, true
 			}
-		}
-		// Any subquery in WHERE -> heavy.
-		if st.Where != nil && containsSubquery(st.Where) {
-			return true, true
 		}
 		return true, false
 	case *ast.InsertStmt:
@@ -185,13 +189,20 @@ func classifyThinQuery(stmtNode ast.StmtNode) (guard bool, heavy bool) {
 }
 
 type subqueryFinder struct {
-	found bool
+	found    bool
+	checkAgg bool
 }
 
 func (f *subqueryFinder) Enter(n ast.Node) (ast.Node, bool) {
-	if _, ok := n.(*ast.SubqueryExpr); ok {
+	switch n.(type) {
+	case *ast.SubqueryExpr:
 		f.found = true
 		return n, true
+	case *ast.AggregateFuncExpr, *ast.WindowFuncExpr:
+		if f.checkAgg {
+			f.found = true
+			return n, true
+		}
 	}
 	return n, f.found
 }
@@ -203,6 +214,12 @@ func (f *subqueryFinder) Leave(n ast.Node) (ast.Node, bool) {
 func containsSubquery(expr ast.ExprNode) bool {
 	var f subqueryFinder
 	expr.Accept(&f)
+	return f.found
+}
+
+func containsSubqueryOrAgg(node ast.Node) bool {
+	f := subqueryFinder{checkAgg: true}
+	node.Accept(&f)
 	return f.found
 }
 

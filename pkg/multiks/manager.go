@@ -201,6 +201,7 @@ type Manager struct {
 	cfg            Config
 	hydrateFn      HydrateFunc
 	closeRuntimeFn CloseRuntimeFunc
+	onHydrateFn    func(keyspace string, dom *domain.Domain)
 	customHydrator bool
 
 	mu        sync.Mutex
@@ -392,6 +393,13 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			store, dom, err := m.hydrateFn(hydrateCtx, keyspaceName)
 			cancelHydrate()
 			elapsed := time.Since(start)
+
+			m.mu.Lock()
+			hook := m.onHydrateFn
+			m.mu.Unlock()
+			if err == nil && hook != nil && dom != nil {
+				hook(keyspaceName, dom)
+			}
 
 			m.mu.Lock()
 			delete(m.hydrating, keyspaceName)
@@ -626,12 +634,35 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 	return snap
 }
 
+// SetOnHydrateHook registers a callback invoked whenever a keyspace Domain is
+// hydrated (and immediately for any runtimes already hydrated).
+func (m *Manager) SetOnHydrateHook(fn func(keyspace string, dom *domain.Domain)) {
+	type pair struct {
+		ks  string
+		dom *domain.Domain
+	}
+	m.mu.Lock()
+	m.onHydrateFn = fn
+	var existing []pair
+	if fn != nil {
+		for ks, e := range m.entries {
+			if !e.evicting && e.dom != nil {
+				existing = append(existing, pair{ks: ks, dom: e.dom})
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, p := range existing {
+		fn(p.ks, p.dom)
+	}
+}
+
 // AcquireHydratedForRPC pins an already-hydrated keyspace runtime matching
 // keyspaceName or keyspaceID (falling back to any currently hydrated runtime
-// when unspecified) so TiDB's internal gRPC Coprocessor service (e.g. cluster
-// system-table queries during ANALYZE TABLE) can serve requests safely without
-// racing against idle eviction. Callers must call Release() on the returned
-// Handle when done.
+// ONLY when both keyspaceName and keyspaceID are unspecified) so TiDB's
+// internal gRPC Coprocessor service can serve requests safely without racing
+// against idle eviction or leaking cross-tenant Domains. Callers must call
+// Release() on the returned Handle when done.
 func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) (*Handle, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -640,24 +671,26 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	}
 
 	var chosen *runtimeEntry
-	if keyspaceName != "" {
+	switch {
+	case keyspaceName != "":
 		if e, ok := m.entries[keyspaceName]; ok && !e.evicting && e.dom != nil {
 			chosen = e
 		}
-	}
-	if chosen == nil {
+	case keyspaceID != 0:
 		for _, e := range m.entries {
-			if e.evicting || e.dom == nil {
+			if e.evicting || e.dom == nil || e.store == nil {
 				continue
 			}
-			if keyspaceID != 0 && e.store != nil {
-				if codec := e.store.GetCodec(); codec != nil && uint32(codec.GetKeyspaceID()) == keyspaceID {
-					chosen = e
-					break
-				}
-			}
-			if chosen == nil {
+			if codec := e.store.GetCodec(); codec != nil && uint32(codec.GetKeyspaceID()) == keyspaceID {
 				chosen = e
+				break
+			}
+		}
+	default:
+		for _, e := range m.entries {
+			if !e.evicting && e.dom != nil {
+				chosen = e
+				break
 			}
 		}
 	}

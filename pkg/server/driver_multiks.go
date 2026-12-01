@@ -20,6 +20,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -65,6 +66,18 @@ func NewMultiKeyspaceDriver(mgr *multiks.Manager) *MultiKeyspaceDriver {
 // Manager returns the underlying multi-keyspace runtime Manager.
 func (d *MultiKeyspaceDriver) Manager() *multiks.Manager {
 	return d.mgr
+}
+
+// AttachServer binds s to d's runtime manager so every hydrated keyspace
+// Domain receives a strictly keyspace-scoped SessionManager on its InfoSyncer
+// rather than the unscoped global Server.
+func (d *MultiKeyspaceDriver) AttachServer(s *Server) {
+	if d == nil || d.mgr == nil || s == nil {
+		return
+	}
+	d.mgr.SetOnHydrateHook(func(keyspace string, dom *domain.Domain) {
+		s.ensureDomainKeyspaceSessionManager(keyspace, dom)
+	})
 }
 
 // OpenCtx implements IDriver. Multi-keyspace connections must use
@@ -145,9 +158,10 @@ func ExtractKeyspaceAndUser(user string, attrs map[string]string) (keyspaceName 
 // KILL, and MDL/flashback checks so co-hosted tenants can never observe or kill
 // sibling keyspaces' connections.
 type keyspaceSessionManager struct {
-	server   *Server
-	keyspace string
-	dom      *domain.Domain
+	server              *Server
+	keyspace            string
+	dom                 *domain.Domain
+	lastPrintMDLLogNano atomic.Int64
 }
 
 var (
@@ -155,16 +169,30 @@ var (
 	_ sessmgr.NormalCloseKiller = (*keyspaceSessionManager)(nil)
 )
 
+func (s *Server) ensureDomainKeyspaceSessionManager(keyspace string, dom *domain.Domain) *keyspaceSessionManager {
+	if dom != nil && dom.InfoSyncer() != nil {
+		if existing, ok := dom.InfoSyncer().GetSessionManager().(*keyspaceSessionManager); ok && existing.server == s && existing.keyspace == keyspace && existing.dom == dom {
+			return existing
+		}
+	}
+	ksm := &keyspaceSessionManager{
+		server:   s,
+		keyspace: keyspace,
+		dom:      dom,
+	}
+	ksm.lastPrintMDLLogNano.Store(time.Now().UnixNano())
+	if dom != nil && dom.InfoSyncer() != nil {
+		dom.InfoSyncer().SetSessionManager(ksm)
+	}
+	return ksm
+}
+
 func (s *Server) newKeyspaceSessionManager(keyspace string, se sessionctx.Context) sessmgr.Manager {
 	var dom *domain.Domain
 	if se != nil {
 		dom = domain.GetDomain(se)
 	}
-	return &keyspaceSessionManager{
-		server:   s,
-		keyspace: keyspace,
-		dom:      dom,
-	}
+	return s.ensureDomainKeyspaceSessionManager(keyspace, dom)
 }
 
 func (m *keyspaceSessionManager) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
@@ -324,9 +352,10 @@ func (m *keyspaceSessionManager) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMD
 	m.server.rwlock.RLock()
 	defer m.server.rwlock.RUnlock()
 	printLog := false
-	if time.Since(m.server.printMDLLogTime) > 10*time.Second {
+	nowNano := time.Now().UnixNano()
+	lastNano := m.lastPrintMDLLogNano.Load()
+	if nowNano-lastNano > int64(10*time.Second) && m.lastPrintMDLLogNano.CompareAndSwap(lastNano, nowNano) {
 		printLog = true
-		m.server.printMDLLogTime = time.Now()
 	}
 	for _, client := range m.server.clients {
 		if client.keyspaceName != m.keyspace {
@@ -348,6 +377,10 @@ func (m *keyspaceSessionManager) KillNonFlashbackClusterConn() {
 		}
 		if client.ctx.Session != nil {
 			processInfo := client.ctx.Session.ShowProcess()
+			if processInfo == nil || processInfo.StmtCtx == nil {
+				connIDs = append(connIDs, client.connectionID)
+				continue
+			}
 			ddlPlan, ok := processInfo.StmtCtx.GetPlan().(*core.DDL)
 			if !ok {
 				connIDs = append(connIDs, client.connectionID)
