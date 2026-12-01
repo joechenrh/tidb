@@ -295,6 +295,31 @@ func TestRegisterMetricsNonStarter(t *testing.T) {
 			require.NotContains(t, metricscommon.GetConstLabels(), keyspaceIDLabel)
 		})
 	}
+
+	if kerneltype.IsNextGen() {
+		t.Run("starter-multi-keyspace", func(t *testing.T) {
+			require.NoError(t, deploymode.Set(deploymode.Starter))
+			defer config.RestoreFunc()()
+			oldRegisterer, oldGatherer := prometheus.DefaultRegisterer, prometheus.DefaultGatherer
+			oldLabels := cloneConstLabels()
+			t.Cleanup(func() {
+				prometheus.DefaultRegisterer, prometheus.DefaultGatherer = oldRegisterer, oldGatherer
+				setConstLabels(oldLabels)
+			})
+			registry := prometheus.NewRegistry()
+			prometheus.DefaultRegisterer, prometheus.DefaultGatherer = registry, registry
+			metricscommon.SetConstLabels()
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.KeyspaceName = ""
+				conf.MultiKeyspace.Enabled = true
+				conf.KeyspaceObservabilityValues = config.KeyspaceObservabilityValues{}
+			})
+			require.NoError(t, RegisterMetrics())
+			SetKeyspaceID(42)
+			require.True(t, prometheus.DefaultGatherer == registry, "multi-keyspace Starter registration must preserve the default gatherer")
+			require.NotContains(t, metricscommon.GetConstLabels(), keyspaceIDLabel)
+		})
+	}
 }
 
 type metricsPDServer struct {

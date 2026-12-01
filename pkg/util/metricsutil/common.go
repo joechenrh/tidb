@@ -151,7 +151,7 @@ type keyspaceGatherer struct {
 }
 
 func initMetricsGatherer() *keyspaceGatherer {
-	if !deploymode.IsStarter() {
+	if !deploymode.IsStarter() || config.GetGlobalConfig().MultiKeyspace.Enabled {
 		return nil
 	}
 	if gatherer, ok := prometheus.DefaultGatherer.(*keyspaceGatherer); ok {

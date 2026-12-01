@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package multiks manages the lifecycle of co-hosted keyspace runtimes inside a
-// single multi-keyspace TiDB server process.
+// single Starter-only (deploy-mode = "starter") multi-keyspace TiDB server process.
 //
 // Each keyspace runtime is lazily hydrated on first client connection using a
 // thin Domain backed by a shared PD/TiKV/etcd transport, reference-counted while

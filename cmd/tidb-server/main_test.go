@@ -424,3 +424,42 @@ func TestSetupKeyspaceObservabilityForStarterSkipsNonTiKV(t *testing.T) {
 	require.NoError(t, prepareKeyspaceObservabilityForStarter(nil))
 	require.Empty(t, config.GetGlobalConfig().GetKeyspaceObservabilityMetricLabels())
 }
+
+func TestValidateMultiKeyspaceRuntime(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.KeyspaceName = ""
+	require.NoError(t, validateMultiKeyspaceRuntime(cfg))
+
+	cfg.MultiKeyspace.Enabled = true
+	if kerneltype.IsClassic() {
+		require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
+		return
+	}
+
+	restore := config.RestoreFunc()
+	defer restore()
+	originalMode := deploymode.Get()
+	t.Cleanup(func() {
+		require.NoError(t, deploymode.Set(originalMode))
+	})
+
+	require.NoError(t, deploymode.Set(deploymode.Premium))
+	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
+
+	require.NoError(t, deploymode.Set(deploymode.PremiumReserved))
+	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
+
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	require.NoError(t, validateMultiKeyspaceRuntime(cfg))
+
+	cfg.KeyspaceName = "ks1"
+	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "keyspace name cannot be set when multi-keyspace mode is enabled")
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Store = config.StoreTypeTiKV
+		conf.KeyspaceName = ""
+		conf.MultiKeyspace.Enabled = true
+	})
+	require.NoError(t, prepareKeyspaceObservabilityForStarter(nil))
+	require.Empty(t, config.GetGlobalConfig().GetKeyspaceObservabilityMetricLabels())
+}

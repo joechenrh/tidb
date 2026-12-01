@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/multiks"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
@@ -79,6 +80,13 @@ func mustQuerySingleString(ctx context.Context, t *testing.T, se sessionapi.Sess
 	val, err := d.ToString()
 	require.NoError(t, err)
 	return val
+}
+
+func mockStoreTypeForKeyspaceTest() mockstore.StoreType {
+	if kerneltype.IsNextGen() {
+		return mockstore.EmbedUnistore
+	}
+	return mockstore.MockTiKV
 }
 
 func enableMultiKSConfigForTest(t *testing.T) {
@@ -129,7 +137,7 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 		},
 		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
 			st, err := mockstore.NewMockStore(
-				mockstore.WithStoreType(mockstore.MockTiKV),
+				mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
 				mockstore.WithPath(backingPaths[ks]),
 				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
 					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
@@ -493,10 +501,12 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 		"SET GLOBAL tidb_mem_oom_action = 'LOG'",
 		"SET GLOBAL tidb_store_limit = 100",
 		"SET GLOBAL tidb_enable_gogc_tuner = OFF",
-		"SET GLOBAL tidb_enable_metadata_lock = OFF",
 		"SET GLOBAL tidb_external_ts = 100",
 		"SET GLOBAL tidb_gc_max_wait_time = 1200",
 		"SET GLOBAL tidb_enable_stmt_summary = OFF",
+	}
+	if !kerneltype.IsNextGen() {
+		podScopedStmts = append(podScopedStmts, "SET GLOBAL tidb_enable_metadata_lock = OFF")
 	}
 	for _, sql := range podScopedStmts {
 		sErr := execSQLErr(ctx, se, sql)
@@ -554,7 +564,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 
 	openStore := func(ks string) (kv.Storage, error) {
 		return mockstore.NewMockStore(
-			mockstore.WithStoreType(mockstore.MockTiKV),
+			mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
 			mockstore.WithPath(paths[ks]),
 			mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
 				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ids[ks]},
@@ -586,20 +596,27 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	}
 
 	// Seed ks_corrupt_upgrade at bootstrap version 318 with missing mysql.analyze_options
-	// table so upgradeToVer319's doReentrantDDL fails mid-upgrade.
+	// table metadata so upgradeToVer319's doReentrantDDL fails mid-upgrade.
 	{
 		stCorrupt, err := openStore("ks_corrupt_upgrade")
 		require.NoError(t, err)
 		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stCorrupt, true, true)
 		require.NoError(t, err)
+		mysqlDB, ok := domTmp.InfoSchema().SchemaByName(ast.NewCIStr("mysql"))
+		require.True(t, ok)
+		analyzeOptTbl, err := domTmp.InfoSchema().TableByName(ctx, ast.NewCIStr("mysql"), ast.NewCIStr("analyze_options"))
+		require.NoError(t, err)
 		seTmp, err := session.CreateSession(stCorrupt)
 		require.NoError(t, err)
-		mustExecSQL(ctx, t, seTmp, "DROP TABLE mysql.analyze_options")
 		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
 		seTmp.Close()
 		domTmp.Close()
 		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stCorrupt, true, func(_ context.Context, txn kv.Transaction) error {
-			return meta.NewMutator(txn).FinishBootstrap(oldVer)
+			m := meta.NewMutator(txn)
+			if err := m.DropTableOrView(mysqlDB.ID, analyzeOptTbl.Meta().ID); err != nil {
+				return err
+			}
+			return m.FinishBootstrap(oldVer)
 		})
 		require.NoError(t, err)
 		require.NoError(t, stCorrupt.Close())

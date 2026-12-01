@@ -2224,6 +2224,58 @@ func TestExternalWorkloadValid(t *testing.T) {
 	require.Equal(t, RoleGCV2Worker, conf.ExternalWorkload.Role)
 }
 
+func TestMultiKeyspaceValid(t *testing.T) {
+	conf := NewConfig()
+	require.NoError(t, conf.Valid())
+
+	conf.MultiKeyspace.Enabled = true
+	require.ErrorContains(t, conf.Valid(), "multi-keyspace can only be configured when deploy-mode is starter")
+
+	conf = NewConfig()
+	conf.MultiKeyspace.MaxActiveKeyspaces = 2000
+	require.ErrorContains(t, conf.Valid(), "multi-keyspace can only be configured when deploy-mode is starter")
+
+	conf = NewConfig()
+	confFile := filepath.Join(t.TempDir(), "tidb.toml")
+	require.NoError(t, os.WriteFile(confFile, []byte("[multi-keyspace]\nenabled = false\n"), 0644))
+	require.ErrorContains(t, conf.Load(confFile), "multi-keyspace can only be configured when deploy-mode is starter")
+
+	if kerneltype.IsClassic() {
+		t.Skip("only for nextgen kernel")
+	}
+
+	conf = NewConfig()
+	conf.DeployMode = deploymode.PremiumReserved
+	conf.MultiKeyspace.Enabled = true
+	require.ErrorContains(t, conf.Valid(), "multi-keyspace can only be configured when deploy-mode is starter")
+
+	conf = NewConfig()
+	require.NoError(t, os.WriteFile(confFile, []byte("deploy-mode = \"starter\"\n[multi-keyspace]\nenabled = true\nmax-active-keyspaces = 500\n"), 0644))
+	require.NoError(t, conf.Load(confFile))
+	require.NoError(t, conf.Valid())
+	require.True(t, conf.MultiKeyspace.Enabled)
+	require.Equal(t, 500, conf.MultiKeyspace.MaxActiveKeyspaces)
+
+	conf.Standby.StandByMode = true
+	require.ErrorContains(t, conf.Valid(), "can't set multi-keyspace mode with standby or keyspace-activate mode at the same time")
+	conf.Standby.StandByMode = false
+
+	conf.KeyspaceActivateMode = true
+	require.ErrorContains(t, conf.Valid(), "can't set multi-keyspace mode with standby or keyspace-activate mode at the same time")
+	conf.KeyspaceActivateMode = false
+
+	conf.MultiKeyspace.IdleTimeout = "bad-duration"
+	require.ErrorContains(t, conf.Valid(), `invalid multi-keyspace.idle-timeout "bad-duration"`)
+	conf.MultiKeyspace.IdleTimeout = "5m"
+
+	conf.MultiKeyspace.DDLIdleTimeout = "-1s"
+	require.ErrorContains(t, conf.Valid(), `invalid multi-keyspace.ddl-idle-timeout "-1s"`)
+	conf.MultiKeyspace.DDLIdleTimeout = "30s"
+
+	conf.MultiKeyspace.MaxActiveKeyspaces = -1
+	require.ErrorContains(t, conf.Valid(), "multi-keyspace.max-active-keyspaces should not be negative")
+}
+
 func TestGetGlobalKeyspaceName(t *testing.T) {
 	conf := NewConfig()
 	require.Empty(t, conf.KeyspaceName)

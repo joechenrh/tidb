@@ -343,6 +343,19 @@ func initDeployMode(cfg *config.Config) error {
 	return deploymode.Set(cfg.DeployMode)
 }
 
+func validateMultiKeyspaceRuntime(cfg *config.Config) error {
+	if !cfg.MultiKeyspace.Enabled {
+		return nil
+	}
+	if !deploymode.IsStarter() {
+		return errors.New("multi-keyspace mode can only run when deploy-mode is starter")
+	}
+	if len(cfg.KeyspaceName) > 0 {
+		return errors.New("keyspace name cannot be set when multi-keyspace mode is enabled")
+	}
+	return nil
+}
+
 func initExternalWorkloadManager(ctx context.Context, storage kv.Storage) extworkload.Manager {
 	if !deploymode.IsStarter() {
 		return nil
@@ -445,6 +458,10 @@ func main() {
 		fmt.Println(printer.GetTiDBInfo())
 		os.Exit(0)
 	}
+	if err := validateMultiKeyspaceRuntime(config.GetGlobalConfig()); err != nil {
+		fmt.Fprintln(os.Stderr, "invalid config:", err)
+		os.Exit(1)
+	}
 	// we cannot add this check inside config.Valid(), as previous '-V' also relies
 	// on initialized global config.
 	if kerneltype.IsNextGen() && len(config.GetGlobalConfig().KeyspaceName) == 0 &&
@@ -452,9 +469,9 @@ func main() {
 		!config.GetGlobalConfig().MultiKeyspace.Enabled {
 		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode, or multi-keyspace mode is required for nextgen TiDB")
 		os.Exit(0)
-	} else if kerneltype.IsClassic() && !config.GetGlobalConfig().MultiKeyspace.Enabled &&
-		(len(config.GetGlobalConfig().KeyspaceName) > 0 || config.GetGlobalConfig().Standby.StandByMode || config.GetGlobalConfig().KeyspaceActivateMode) {
-		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode or keyspace-activate mode is not supported for classic TiDB")
+	} else if kerneltype.IsClassic() &&
+		(len(config.GetGlobalConfig().KeyspaceName) > 0 || config.GetGlobalConfig().Standby.StandByMode || config.GetGlobalConfig().KeyspaceActivateMode || config.GetGlobalConfig().MultiKeyspace.Enabled) {
+		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode, keyspace-activate mode or multi-keyspace mode is not supported for classic TiDB")
 		os.Exit(0)
 	}
 
@@ -1306,6 +1323,9 @@ func printInfo() {
 
 func runMultiKeyspaceServer() {
 	cfg := config.GetGlobalConfig()
+	if err := validateMultiKeyspaceRuntime(cfg); err != nil {
+		log.Fatal("invalid multi-keyspace runtime configuration", zap.Error(err))
+	}
 	podRuntime := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
 	mkDriver := server.NewMultiKeyspaceDriver(podRuntime.Manager())
 	svr, err := server.NewMultiKeyspaceServer(cfg, mkDriver)
@@ -1468,7 +1488,7 @@ const (
 func prepareKeyspaceObservabilityForStarter(metadata map[string]string) error {
 	cfg := config.GetGlobalConfig()
 
-	if cfg.Store != config.StoreTypeTiKV {
+	if cfg.Store != config.StoreTypeTiKV || cfg.MultiKeyspace.Enabled {
 		return nil
 	}
 

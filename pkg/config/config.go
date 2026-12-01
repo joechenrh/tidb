@@ -340,7 +340,7 @@ type Config struct {
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
 	// Standby is the config for standby mode.
 	Standby Standby `toml:"standby" json:"standby"`
-	// MultiKeyspace configures native multi-keyspace thin-runtime pool mode.
+	// MultiKeyspace configures Starter-only native multi-keyspace thin-runtime pool mode.
 	MultiKeyspace MultiKeyspace `toml:"multi-keyspace" json:"multi-keyspace"`
 	// StarterParams contains Starter-only extension parameters.
 	StarterParams StarterParams `toml:"starter-params" json:"starter-params"`
@@ -1110,9 +1110,9 @@ type Standby struct {
 	EnableZeroBackend bool `toml:"enable-zero-backend" json:"enable-zero-backend"`
 }
 
-// MultiKeyspace configures native multi-keyspace thin-runtime pool mode where a
-// single tidb-server process serves client connections for multiple TiKV API v2
-// keyspaces with lazy hydration, idle eviction, and shared PD/TiKV/etcd transport.
+// MultiKeyspace configures the Starter-only [multi-keyspace] thin-runtime pool mode
+// where a single tidb-server process serves client connections for multiple TiKV
+// API v2 keyspaces with lazy hydration, idle eviction, and shared PD/TiKV/etcd transport.
 type MultiKeyspace struct {
 	// Enabled enables native multi-keyspace thin-runtime pool mode.
 	Enabled bool `toml:"enabled" json:"enabled"`
@@ -1152,6 +1152,66 @@ type MultiKeyspace struct {
 	// LazyStats enables on-demand per-table statistics loading when CBO compiles
 	// non-PointGet queries on an uncached user table in multi-keyspace mode.
 	LazyStats bool `toml:"lazy-stats" json:"lazy-stats"`
+}
+
+func defaultMultiKeyspace() MultiKeyspace {
+	return MultiKeyspace{
+		Enabled:                   false,
+		IdleTimeout:               "5m",
+		MaxActiveKeyspaces:        1000,
+		SharedTransport:           true,
+		RunDDL:                    true,
+		LazyDDL:                   true,
+		DDLIdleTimeout:            "30s",
+		PerQueryMemQuotaMB:        64,
+		PerKeyspaceMemQuotaMB:     256,
+		PerKeyspaceMaxConcurrency: 8,
+		SharedCoprCacheMB:         64,
+		SharedPlanCacheMB:         64,
+		LazyStats:                 true,
+	}
+}
+
+func (m MultiKeyspace) isConfigured() bool {
+	return m != defaultMultiKeyspace()
+}
+
+// Valid validates an enabled [multi-keyspace] configuration.
+func (m MultiKeyspace) Valid() error {
+	if !m.Enabled {
+		return nil
+	}
+	if m.IdleTimeout != "" {
+		d, err := time.ParseDuration(m.IdleTimeout)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid multi-keyspace.idle-timeout %q", m.IdleTimeout)
+		}
+	}
+	if m.DDLIdleTimeout != "" {
+		d, err := time.ParseDuration(m.DDLIdleTimeout)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid multi-keyspace.ddl-idle-timeout %q", m.DDLIdleTimeout)
+		}
+	}
+	if m.MaxActiveKeyspaces < 0 {
+		return fmt.Errorf("multi-keyspace.max-active-keyspaces should not be negative")
+	}
+	if m.PerQueryMemQuotaMB < 0 {
+		return fmt.Errorf("multi-keyspace.per-query-mem-quota-mb should not be negative")
+	}
+	if m.PerKeyspaceMemQuotaMB < 0 {
+		return fmt.Errorf("multi-keyspace.per-keyspace-mem-quota-mb should not be negative")
+	}
+	if m.PerKeyspaceMaxConcurrency < 0 {
+		return fmt.Errorf("multi-keyspace.per-keyspace-max-concurrency should not be negative")
+	}
+	if m.SharedCoprCacheMB < 0 {
+		return fmt.Errorf("multi-keyspace.shared-copr-cache-mb should not be negative")
+	}
+	if m.SharedPlanCacheMB < 0 {
+		return fmt.Errorf("multi-keyspace.shared-plan-cache-mb should not be negative")
+	}
+	return nil
 }
 
 // StarterParams contains Starter-only extension parameters.
@@ -1382,21 +1442,7 @@ var defaultConf = Config{
 		ColumnarStoreType:      "tiflash",
 		ColumnarCollectTimeout: 5 * time.Second,
 	},
-	MultiKeyspace: MultiKeyspace{
-		Enabled:                   false,
-		IdleTimeout:               "5m",
-		MaxActiveKeyspaces:        1000,
-		SharedTransport:           true,
-		RunDDL:                    true,
-		LazyDDL:                   true,
-		DDLIdleTimeout:            "30s",
-		PerQueryMemQuotaMB:        64,
-		PerKeyspaceMemQuotaMB:     256,
-		PerKeyspaceMaxConcurrency: 8,
-		SharedCoprCacheMB:         64,
-		SharedPlanCacheMB:         64,
-		LazyStats:                 true,
-	},
+	MultiKeyspace: defaultMultiKeyspace(),
 }
 
 var (
@@ -1682,6 +1728,9 @@ func (c *Config) Load(confFile string) error {
 	if metaData.IsDefined("external-workload") && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("external-workload can only be configured when deploy-mode is starter")
 	}
+	if metaData.IsDefined("multi-keyspace") && c.DeployMode != deploymode.Starter {
+		return fmt.Errorf("multi-keyspace can only be configured when deploy-mode is starter")
+	}
 	if metaData.IsDefined("starter-params", "bootstrap-file") && c.StarterParams.BootstrapFile != "" && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("starter-params.bootstrap-file can only be configured for starter deploy mode")
 	}
@@ -1831,6 +1880,9 @@ func (c *Config) Valid() error {
 	if c.Standby.StandByMode && c.KeyspaceActivateMode {
 		return fmt.Errorf("can't set standby and keyspace-activate mode at the same time")
 	}
+	if c.MultiKeyspace.Enabled && (c.Standby.StandByMode || c.KeyspaceActivateMode) {
+		return fmt.Errorf("can't set multi-keyspace mode with standby or keyspace-activate mode at the same time")
+	}
 	if c.KeyspaceActivateMode && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("keyspace-activate can only be configured for starter deploy mode")
 	}
@@ -1914,8 +1966,14 @@ func (c *Config) Valid() error {
 		if c.ExternalWorkload.isConfigured() {
 			return fmt.Errorf("external-workload can only be configured when deploy-mode is starter")
 		}
+		if c.MultiKeyspace.isConfigured() {
+			return fmt.Errorf("multi-keyspace can only be configured when deploy-mode is starter")
+		}
 	} else {
 		if err := c.ExternalWorkload.Valid(); err != nil {
+			return err
+		}
+		if err := c.MultiKeyspace.Valid(); err != nil {
 			return err
 		}
 	}
