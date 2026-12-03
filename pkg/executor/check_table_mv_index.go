@@ -506,6 +506,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 	evalCtx := se.GetExprCtx().GetEvalCtx()
 	chk := chunk.New(colFieldTypes, se.GetSessionVars().InitChunkSize, se.GetSessionVars().MaxChunkSize)
 	idxVals := make([]types.Datum, len(idxInfo.Columns))
+	rowSeenKeys := make(map[string]struct{})
 	var keyBuf []byte
 
 	var ranges []*ranger.Range
@@ -586,6 +587,13 @@ func (w *checkIndexWorker) scanMVTableSide(
 						}
 					}
 
+					// Deduplicate encoded index keys within a single row. Although getIndexedValue
+					// deduplicates by BinaryJSON.HashValue, distinct JSON values (e.g. -0.0 and 0.0
+					// for DOUBLE ARRAY, or collation-equivalent strings) can still encode to the
+					// exact same index KV key and overwrite each other in storage.
+					if len(rowSeenKeys) > 0 {
+						clear(rowSeenKeys)
+					}
 					kvIter := target.idx.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), idxVals, handle, nil)
 					for kvIter.Valid() {
 						var entryVals []types.Datum
@@ -597,6 +605,10 @@ func (w *checkIndexWorker) scanMVTableSide(
 							return err
 						}
 						keyBuf = key
+						if _, dup := rowSeenKeys[string(key)]; dup {
+							continue
+						}
+						rowSeenKeys[string(key)] = struct{}{}
 						if err := cb(handle, handleHash, key, entryVals); err != nil {
 							return err
 						}

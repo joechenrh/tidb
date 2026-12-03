@@ -1029,7 +1029,7 @@ func TestFastAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 		index idx_path ((cast(j_obj->'$.tags' as char(16) array)))
 	) charset=utf8mb4 collate=utf8mb4_general_ci`)
 	tk.MustExec(`insert into t_types values
-		(1, '[-10, 0, 10, 10]', '[0, 1, 2]', '["Abc", "def", "abc"]', json_array(date '2024-01-01', date '2024-12-31'), json_array(timestamp '2024-01-01 12:34:56'), '[1.25, 3.5]', '{"tags": ["go", "tidb"]}'),
+		(1, '[-10, 0, 10, 10]', '[0, 1, 2]', '["Abc", "def", "abc", "a", "a "]', json_array(date '2024-01-01', date '2024-12-31'), json_array(timestamp '2024-01-01 12:34:56'), '[1.25, 3.5, -0.0, 0.0]', '{"tags": ["go", "tidb"]}'),
 		(2, '[]', '[]', '[]', '[]', '[]', '[]', '{"tags": []}'),
 		(3, null, null, null, null, null, null, null),
 		(4, '[42]', '[99, 100]', '["hello"]', json_array(date '2025-06-15'), json_array(timestamp '2025-06-15 00:00:00'), '[0.0, -5.5]', '{"tags": ["mv"]}')`)
