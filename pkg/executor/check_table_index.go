@@ -496,6 +496,10 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 		return fpErr
 	}
 
+	if idxInfo.MVIndex {
+		return w.checkMVIndex(ctx, se, idxInfo)
+	}
+
 	tblMeta := w.table.Meta()
 	tblName := TableName(w.e.dbName, tblMeta.Name.String())
 
