@@ -68,13 +68,27 @@ func (s *stmtLogStorage) persist(w *stmtWindow, end time.Time) {
 		s.log(r.StmtRecord)
 		r.Unlock()
 	}
-	w.evicted.Lock()
-	if w.evicted.otherForPersist.ExecCount > 0 {
-		w.evicted.otherForPersist.Begin = begin
-		w.evicted.otherForPersist.End = end.Unix()
-		s.log(w.evicted.otherForPersist)
+	ksEvicted := w.snapshotEvictedByKS()
+	if len(ksEvicted) == 0 {
+		w.evicted.Lock()
+		if w.evicted.otherForPersist.ExecCount > 0 {
+			w.evicted.otherForPersist.Begin = begin
+			w.evicted.otherForPersist.End = end.Unix()
+			s.log(w.evicted.otherForPersist)
+		}
+		w.evicted.Unlock()
+		return
 	}
-	w.evicted.Unlock()
+	for _, item := range ksEvicted {
+		item.evicted.Lock()
+		if item.evicted.otherForPersist.ExecCount > 0 {
+			item.evicted.otherForPersist.KeyspaceName = item.keyspaceName
+			item.evicted.otherForPersist.Begin = begin
+			item.evicted.otherForPersist.End = end.Unix()
+			s.log(item.evicted.otherForPersist)
+		}
+		item.evicted.Unlock()
+	}
 }
 
 func (s *stmtLogStorage) sync() error {

@@ -40,6 +40,8 @@ type stmtSummaryReader struct {
 	columnValueFactories []columnValueFactory
 	checker              *stmtSummaryChecker
 	tz                   *time.Location
+	keyspaceName         string
+	filterByKeyspace     bool
 }
 
 // NewStmtSummaryReader return a new statement summaries reader.
@@ -74,6 +76,9 @@ func (ssr *stmtSummaryReader) GetStmtSummaryCumulativeRows() [][]types.Datum {
 	rows := make([][]types.Datum, 0, len(values))
 	for _, value := range values {
 		ssbd := value.(*stmtSummaryByDigest)
+		if !ssr.matchKeyspace(ssbd) {
+			continue
+		}
 		if ssr.checker != nil && !ssr.checker.isDigestValid(ssbd.digest) {
 			continue
 		}
@@ -91,12 +96,20 @@ func (ssr *stmtSummaryReader) GetStmtSummaryCurrentRows() [][]types.Datum {
 	ssMap.Lock()
 	values := ssMap.summaryMap.Values()
 	beginTime := ssMap.beginTimeForCurInterval
-	other := ssMap.other
+	var other *stmtSummaryByDigestEvicted
+	if ssr.filterByKeyspace {
+		other = ssMap.otherForKeyspaceLocked(ssr.keyspaceName)
+	} else {
+		other = ssMap.other
+	}
 	ssMap.Unlock()
 
 	rows := make([][]types.Datum, 0, len(values))
 	for _, value := range values {
 		ssbd := value.(*stmtSummaryByDigest)
+		if !ssr.matchKeyspace(ssbd) {
+			continue
+		}
 		if ssr.checker != nil && !ssr.checker.isDigestValid(ssbd.digest) {
 			continue
 		}
@@ -118,13 +131,22 @@ func (ssr *stmtSummaryReader) GetStmtSummaryHistoryRows() [][]types.Datum {
 	ssMap := ssr.ssMap
 	ssMap.Lock()
 	values := ssMap.summaryMap.Values()
-	other := ssMap.other
+	var other *stmtSummaryByDigestEvicted
+	if ssr.filterByKeyspace {
+		other = ssMap.otherForKeyspaceLocked(ssr.keyspaceName)
+	} else {
+		other = ssMap.other
+	}
 	ssMap.Unlock()
 
 	historySize := ssMap.historySize()
 	rows := make([][]types.Datum, 0, len(values)*historySize)
 	for _, value := range values {
-		records := ssr.getStmtByDigestHistoryRow(value.(*stmtSummaryByDigest), historySize)
+		ssbd := value.(*stmtSummaryByDigest)
+		if !ssr.matchKeyspace(ssbd) {
+			continue
+		}
+		records := ssr.getStmtByDigestHistoryRow(ssbd, historySize)
 		rows = append(rows, records...)
 	}
 
@@ -137,6 +159,19 @@ func (ssr *stmtSummaryReader) GetStmtSummaryHistoryRows() [][]types.Datum {
 
 func (ssr *stmtSummaryReader) SetChecker(checker *stmtSummaryChecker) {
 	ssr.checker = checker
+}
+
+// SetKeyspaceFilter restricts the reader to rows belonging to keyspaceName.
+func (ssr *stmtSummaryReader) SetKeyspaceFilter(keyspaceName string) {
+	ssr.filterByKeyspace = true
+	ssr.keyspaceName = keyspaceName
+}
+
+func (ssr *stmtSummaryReader) matchKeyspace(ssbd *stmtSummaryByDigest) bool {
+	if !ssr.filterByKeyspace {
+		return true
+	}
+	return ssbd.keyspaceName == ssr.keyspaceName
 }
 
 func (ssr *stmtSummaryReader) isAuthed(ssStats *stmtSummaryStats) bool {
@@ -207,6 +242,9 @@ func (ssr *stmtSummaryReader) getStmtByDigestHistoryRow(ssbd *stmtSummaryByDiges
 }
 
 func (ssr *stmtSummaryReader) getStmtEvictedOtherRow(ssbde *stmtSummaryByDigestEvicted, beginTimeForCurInterval int64) []types.Datum {
+	if ssbde == nil {
+		return nil
+	}
 	var seElement *stmtSummaryByDigestEvictedElement
 
 	ssbde.Lock()
@@ -225,6 +263,9 @@ func (ssr *stmtSummaryReader) getStmtEvictedOtherRow(ssbde *stmtSummaryByDigestE
 }
 
 func (ssr *stmtSummaryReader) getStmtEvictedOtherHistoryRow(ssbde *stmtSummaryByDigestEvicted, historySize int) [][]types.Datum {
+	if ssbde == nil {
+		return nil
+	}
 	// Collect all history summaries to an array.
 	ssbde.Lock()
 	seElements := ssbde.collectHistorySummaries(historySize)

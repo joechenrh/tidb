@@ -43,7 +43,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
@@ -3012,7 +3011,12 @@ func (e *memtableRetriever) setDataForTrxSummary(ctx sessionctx.Context) error {
 	if !hasProcessPriv {
 		return nil
 	}
-	rows := txninfo.Recorder.DumpTrxSummary()
+	var rows [][]types.Datum
+	if ctx.GetSessionVars().InMultiKSThinMode {
+		rows = txninfo.Recorder.DumpTrxSummaryForKeyspace(kv.StoreKeyspaceName(ctx.GetStore()))
+	} else {
+		rows = txninfo.Recorder.DumpTrxSummary()
+	}
 	e.rows = rows
 	for _, row := range rows {
 		e.recordMemoryConsume(row)
@@ -3445,7 +3449,11 @@ func (r *deadlocksTableRetriever) retrieve(ctx context.Context, sctx sessionctx.
 		}
 
 		r.initialized = true
-		r.deadlocks = deadlockhistory.GlobalDeadlockHistory.GetAll()
+		if sctx.GetSessionVars().InMultiKSThinMode {
+			r.deadlocks = deadlockhistory.GlobalDeadlockHistory.GetAllForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+		} else {
+			r.deadlocks = deadlockhistory.GlobalDeadlockHistory.GetAll()
+		}
 
 		r.batchRetrieverHelper.totalRows = 0
 		for _, d := range r.deadlocks {
@@ -3654,9 +3662,8 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 
 	var filters []string
 	// Add filter for keyspace_id if tidb is running in the keyspace mode.
-	if keyspace.GetKeyspaceNameBySettings() != "" {
-		keyspaceID := uint32(sctx.GetStore().GetCodec().GetKeyspaceID())
-		filters = append(filters, fmt.Sprintf("keyspace_id=%d", keyspaceID))
+	if ksName, ksID := kv.StoreKeyspaceInfo(sctx.GetStore()); ksName != "" && sctx.GetStore().GetCodec() != nil && len(sctx.GetStore().GetCodec().GetKeyspace()) > 0 {
+		filters = append(filters, fmt.Sprintf("keyspace_id=%d", ksID))
 	}
 	if len(tidbDatabases) > 0 {
 		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", strings.ReplaceAll(tidbDatabases, "\"", "'")))

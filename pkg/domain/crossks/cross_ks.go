@@ -201,7 +201,7 @@ func (m *Manager) getOrCreateEntryWithoutLock(
 	return entry, nil
 }
 
-func (*Manager) createSessionManager(
+func (m *Manager) createSessionManager(
 	ks string,
 	ksSessFactoryGetter func(string, validatorapi.Validator) pools.Factory,
 ) (_ *SessionManager, err error) {
@@ -283,6 +283,7 @@ func (*Manager) createSessionManager(
 		etcdCli,
 		&minStartTSReporter{},
 		ks,
+		serverinfo.WithKeyspace(m.store.GetKeyspace()),
 	)
 	if err = svrInfoSyncer.NewSessionAndStoreServerInfo(ctx); err != nil {
 		return nil, errors.Trace(err)

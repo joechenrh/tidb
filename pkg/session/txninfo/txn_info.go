@@ -157,6 +157,8 @@ type TxnInfo struct {
 	CurrentSQLDigest string
 	// Digests of all SQLs executed in the transaction.
 	AllSQLDigests []string
+	// KeyspaceName identifies the tenant keyspace that owns this transaction.
+	KeyspaceName string
 
 	// The following fields are mutable and needs to be read or written by atomic operations. But since only the
 	// transaction's thread can modify its value, it's ok for the transaction's thread to read it without atomic

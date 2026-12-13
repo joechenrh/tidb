@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/sortexec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -352,6 +351,8 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 		lockCtx.MaxExecutionDeadline = deadline
 	}
 
+	ksBytes := kv.StoreKeyspaceBytes(sctx.GetStore())
+	ksName := kv.StoreKeyspaceName(sctx.GetStore())
 	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
 		if req == nil {
 			return nil
@@ -366,7 +367,7 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 			}
 			_, planDigest := seVars.StmtCtx.GetPlanDigest()
 
-			return kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).
+			return kv.NewResourceGroupTagBuilder(ksBytes).
 				SetPlanDigest(planDigest).
 				SetSQLDigest(digest).
 				EncodeTagWithKey(mutation.Key)
@@ -379,6 +380,7 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 			return
 		}
 		rec := deadlockhistory.ErrDeadlockToDeadlockRecord(deadlock)
+		rec.KeyspaceName = ksName
 		deadlockhistory.GlobalDeadlockHistory.Push(rec)
 	}
 	if lockCtx.ForUpdateTS > 0 && seVars.AssertionLevel != variable.AssertionLevelOff {
@@ -970,6 +972,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc = vars.InitStatementContext()
 	}
 	sc.SetTimeZone(vars.Location())
+	sc.SetKeyspaceBytes(kv.StoreKeyspaceBytes(ctx.GetStore()))
 	sc.TaskID = stmtctx.AllocateTaskID()
 	if sc.CTEStorageMap == nil {
 		sc.CTEStorageMap = map[int]*CTEStorages{}

@@ -952,12 +952,28 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 	return nil
 }
 
-func (*clientConn) checkUserVariantMismatch(ctx context.Context, user string) error {
-	policy := keyspace.GetUsernamePolicy()
+func (cc *clientConn) effectiveKeyspaceName() string {
+	if cc.keyspaceName != "" {
+		return cc.keyspaceName
+	}
+	if ctx := cc.getCtx(); ctx != nil && ctx.Session != nil {
+		if ks := kv.StoreKeyspaceName(ctx.GetStore()); ks != "" {
+			return ks
+		}
+	}
+	if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+		return ""
+	}
+	return keyspace.GetKeyspaceNameBySettings()
+}
+
+func (cc *clientConn) checkUserVariantMismatch(ctx context.Context, user string) error {
+	ks := cc.effectiveKeyspaceName()
+	policy := keyspace.GetUsernamePolicyForKeyspace(ks)
 	if policy.ValidateUsername(user) != nil && policy.ValidateUsernameFormat(user) {
 		logutil.Logger(ctx).Warn("username variants mismatch",
 			zap.String("user", user),
-			zap.String("assigned-keyspace", keyspace.GetKeyspaceNameBySettings()),
+			zap.String("assigned-keyspace", ks),
 		)
 		return servererr.ErrUserPrefixMismatch
 	}
@@ -965,7 +981,8 @@ func (*clientConn) checkUserVariantMismatch(ctx context.Context, user string) er
 }
 
 func (cc *clientConn) matchIdentityWithVariants(ctx context.Context, host string) (*auth.UserIdentity, error) {
-	for _, variant := range keyspace.GetUsernamePolicy().GetUsernameVariants(cc.user) {
+	policy := keyspace.GetUsernamePolicyForKeyspace(cc.effectiveKeyspaceName())
+	for _, variant := range policy.GetUsernameVariants(cc.user) {
 		identity, err := cc.ctx.MatchIdentity(ctx, variant, host)
 		if err != nil {
 			if errors.Cause(err) != sessionapi.ErrIdentityNotFound {
@@ -1310,7 +1327,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 					} else {
 						idleTime := time.Since(start)
 						tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
-						cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
+						cc.server.SetNormalClosedConn(cc.effectiveKeyspaceName(), tidbGatewayConnID, "read packet timeout")
 						logutil.Logger(ctx).Info("read packet timeout, close this connection",
 							zap.Duration("idle", idleTime),
 							zap.Uint64("waitTimeout", waitTimeout),
@@ -2182,7 +2199,11 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 	clearConnectionAlive := cc.setSQLKillerConnectionAlive()
 	defer clearConnectionAlive()
 	snapshot := txn.GetSnapshot()
-	setResourceGroupTaggerForMultiStmtPrefetch(snapshot, sqls)
+	var keyspaceBytes []byte
+	if ctx := cc.getCtx(); ctx != nil && ctx.Session != nil {
+		keyspaceBytes = kv.StoreKeyspaceBytes(ctx.GetStore())
+	}
+	setResourceGroupTaggerForMultiStmtPrefetch(snapshot, sqls, keyspaceBytes)
 	idxVals, err1 := snapshot.BatchGet(ctx, idxKeys)
 	if err1 != nil {
 		return nil, err1
@@ -2214,14 +2235,14 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 	return pointPlans, nil
 }
 
-func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls string) {
+func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls string, keyspaceBytes []byte) {
 	if !topsqlstate.TopProfilingEnabled() {
 		return
 	}
 	normalized, digest := parser.NormalizeDigest(sqls)
 	topsql.AttachAndRegisterSQLInfo(context.Background(), normalized, digest, false)
 	if len(normalized) != 0 {
-		snapshot.SetOption(kv.ResourceGroupTagger, kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).SetSQLDigest(digest))
+		snapshot.SetOption(kv.ResourceGroupTagger, kv.NewResourceGroupTagBuilder(keyspaceBytes).SetSQLDigest(digest))
 	}
 }
 

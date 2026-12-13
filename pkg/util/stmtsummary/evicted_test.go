@@ -706,3 +706,55 @@ func TestToEvictedCountDatumConcurrent(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestMapToEvictedCountDatumForKeyspace(t *testing.T) {
+	ssMap := newStmtSummaryByDigestMap()
+	ssMap.Clear()
+	now := time.Now().Unix()
+	interval := ssMap.refreshInterval()
+	ssMap.beginTimeForCurInterval = now + interval
+	require.NoError(t, ssMap.summaryMap.SetCapacity(1))
+	ssMap.Clear()
+
+	seiA1 := generateAnyExecInfo()
+	seiA1.KeyspaceName = "ks_a"
+	seiA1.Digest = "digest_a1"
+	ssMap.AddStatement(seiA1)
+
+	seiA2 := generateAnyExecInfo()
+	seiA2.KeyspaceName = "ks_a"
+	seiA2.Digest = "digest_a2"
+	ssMap.AddStatement(seiA2) // evicts digest_a1 (ks_a)
+
+	seiB1 := generateAnyExecInfo()
+	seiB1.KeyspaceName = "ks_b"
+	seiB1.Digest = "digest_b1"
+	ssMap.AddStatement(seiB1) // evicts digest_a2 (ks_a)
+
+	require.Len(t, ssMap.ToEvictedCountDatumForKeyspace("ks_a"), 1)
+	require.Equal(t, int64(2), ssMap.ToEvictedCountDatumForKeyspace("ks_a")[0][2].GetInt64())
+	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_b"))
+	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_c"))
+
+	readerA := newStmtSummaryReaderForTest(ssMap)
+	readerA.hasProcessPriv = true
+	readerA.SetKeyspaceFilter("ks_a")
+	rowsA := readerA.GetStmtSummaryCurrentRows()
+	require.Len(t, rowsA, 1) // ks_a evicted row only (ks_a has no active entry in LRU)
+	require.Len(t, readerA.GetStmtSummaryHistoryRows(), 1)
+
+	readerB := newStmtSummaryReaderForTest(ssMap)
+	readerB.hasProcessPriv = true
+	readerB.SetKeyspaceFilter("ks_b")
+	rowsB := readerB.GetStmtSummaryCurrentRows()
+	require.Len(t, rowsB, 1) // digest_b1 active, no evicted row for ks_b
+
+	readerC := newStmtSummaryReaderForTest(ssMap)
+	readerC.hasProcessPriv = true
+	readerC.SetKeyspaceFilter("ks_c")
+	require.Empty(t, readerC.GetStmtSummaryCurrentRows())
+	require.Empty(t, readerC.GetStmtSummaryHistoryRows())
+
+	ssMap.Clear()
+	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_a"))
+}

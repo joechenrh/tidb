@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/slowlogrule"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -231,11 +231,7 @@ func SetSlowLogItems(a *ExecStmt, txnTS uint64, hasMoreResults bool, items *vari
 		}
 	}
 
-	var keyspaceID uint32
-	keyspaceName := keyspace.GetKeyspaceNameBySettings()
-	if !keyspace.IsKeyspaceNameEmpty(keyspaceName) {
-		keyspaceID = uint32(a.Ctx.GetStore().GetCodec().GetKeyspaceID())
-	}
+	keyspaceName, keyspaceID := kv.StoreKeyspaceInfo(a.Ctx.GetStore())
 	if txnTS == 0 {
 		// TODO: txnTS maybe ambiguous, consider logging stale-read-ts with a new field in the slow log.
 		txnTS = sessVars.TxnCtx.StaleReadTs

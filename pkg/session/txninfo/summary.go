@@ -37,16 +37,22 @@ func digest(digests []string) uint64 {
 	return hash.Sum64()
 }
 
+type trxSummaryKey struct {
+	keyspaceName string
+	trxDigest    uint64
+}
+
 type trxSummaryEntry struct {
-	trxDigest uint64
-	digests   []string
+	keyspaceName string
+	trxDigest    uint64
+	digests      []string
 }
 
 type trxSummaries struct {
 	capacity uint
 
-	// lru cache for digest -> trxSummaryEntry
-	elements map[uint64]*list.Element
+	// lru cache for (keyspaceName, digest) -> trxSummaryEntry
+	elements map[trxSummaryKey]*list.Element
 	cache    *list.List
 }
 
@@ -54,35 +60,42 @@ func newTrxSummaries(capacity uint) trxSummaries {
 	return trxSummaries{
 		capacity: capacity,
 		cache:    list.New(),
-		elements: make(map[uint64]*list.Element),
+		elements: make(map[trxSummaryKey]*list.Element),
 	}
 }
 
-func (s *trxSummaries) onTrxEnd(digests []string) {
-	key := digest(digests)
+func (s *trxSummaries) onTrxEnd(keyspaceName string, digests []string) {
+	trxDigest := digest(digests)
+	key := trxSummaryKey{keyspaceName: keyspaceName, trxDigest: trxDigest}
 	element, exists := s.elements[key]
 	if exists {
 		s.cache.MoveToFront(element)
 		return
 	}
 	e := trxSummaryEntry{
-		trxDigest: key,
-		digests:   digests,
+		keyspaceName: keyspaceName,
+		trxDigest:    trxDigest,
+		digests:      digests,
 	}
 	s.elements[key] = s.cache.PushFront(e)
 	if uint(s.cache.Len()) > s.capacity {
 		last := s.cache.Back()
-		delete(s.elements, last.Value.(trxSummaryEntry).trxDigest)
+		lastEntry := last.Value.(trxSummaryEntry)
+		delete(s.elements, trxSummaryKey{keyspaceName: lastEntry.keyspaceName, trxDigest: lastEntry.trxDigest})
 		s.cache.Remove(last)
 	}
 }
 
-func (s *trxSummaries) dumpTrxSummary() [][]types.Datum {
+func (s *trxSummaries) dumpTrxSummary(keyspaceName string, filterByKeyspace bool) [][]types.Datum {
 	var result [][]types.Datum
 	for element := s.cache.Front(); element != nil; element = element.Next() {
-		sqls := element.Value.(trxSummaryEntry).digests
+		entry := element.Value.(trxSummaryEntry)
+		if filterByKeyspace && entry.keyspaceName != keyspaceName {
+			continue
+		}
+		sqls := entry.digests
 		// for consistency with other digests in TiDB, we calculate sum256 here to generate varchar(64) digest
-		digest := fmt.Sprintf("%x", element.Value.(trxSummaryEntry).trxDigest)
+		digest := fmt.Sprintf("%x", entry.trxDigest)
 
 		res, err := json.Marshal(sqls)
 		if err != nil {
@@ -101,7 +114,8 @@ func (s *trxSummaries) resize(capacity uint) {
 	s.capacity = capacity
 	for uint(s.cache.Len()) > s.capacity {
 		last := s.cache.Back()
-		delete(s.elements, last.Value.(trxSummaryEntry).trxDigest)
+		lastEntry := last.Value.(trxSummaryEntry)
+		delete(s.elements, trxSummaryKey{keyspaceName: lastEntry.keyspaceName, trxDigest: lastEntry.trxDigest})
 		s.cache.Remove(last)
 	}
 }
@@ -117,7 +131,14 @@ type TrxHistoryRecorder struct {
 func (recorder *TrxHistoryRecorder) DumpTrxSummary() [][]types.Datum {
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
-	return recorder.summaries.dumpTrxSummary()
+	return recorder.summaries.dumpTrxSummary("", false)
+}
+
+// DumpTrxSummaryForKeyspace dumps transaction summaries belonging to keyspaceName.
+func (recorder *TrxHistoryRecorder) DumpTrxSummaryForKeyspace(keyspaceName string) [][]types.Datum {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	return recorder.summaries.dumpTrxSummary(keyspaceName, true)
 }
 
 // OnTrxEnd should be called when a transaction ends, ie. leaves `TIDB_TRX` table.
@@ -129,7 +150,7 @@ func (recorder *TrxHistoryRecorder) OnTrxEnd(info *TxnInfo) {
 	if now.Sub(startTime) < recorder.minDuration {
 		return
 	}
-	recorder.summaries.onTrxEnd(info.AllSQLDigests)
+	recorder.summaries.onTrxEnd(info.KeyspaceName, info.AllSQLDigests)
 }
 
 func newTrxHistoryRecorder(summariesCap uint) TrxHistoryRecorder {
@@ -141,7 +162,10 @@ func newTrxHistoryRecorder(summariesCap uint) TrxHistoryRecorder {
 
 // Clean clears the history recorder. For test only.
 func (recorder *TrxHistoryRecorder) Clean() {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
 	recorder.summaries.cache = list.New()
+	recorder.summaries.elements = make(map[trxSummaryKey]*list.Element)
 }
 
 // SetMinDuration sets the minimum duration for a transaction to be recorded.

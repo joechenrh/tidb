@@ -26,11 +26,9 @@ import (
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -173,12 +171,10 @@ func SetTaskManager(is *TaskManager) {
 
 // GetDXFSvcTaskMgr returns the task manager to access DXF service.
 func GetDXFSvcTaskMgr() (*TaskManager, error) {
-	if kerneltype.IsNextGen() && config.GetGlobalKeyspaceName() != keyspace.System {
-		v := dxfSvcTaskMgr.Load()
-		if v == nil {
-			return nil, errors.New("DXF service task manager is not initialized")
+	if kerneltype.IsNextGen() {
+		if v := dxfSvcTaskMgr.Load(); v != nil {
+			return v, nil
 		}
-		return v, nil
 	}
 	return GetTaskManager()
 }

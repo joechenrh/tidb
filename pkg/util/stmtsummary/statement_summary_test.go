@@ -2159,6 +2159,19 @@ func TestStmtDigestKeyBoundary(t *testing.T) {
 	legacy = append(legacy, hack.Slice("plan")...)
 	legacy = append(legacy, hack.Slice("rg")...)
 	require.Equal(t, legacy, off.Hash())
+
+	// Keyspace boundary checks: (user="a", ks="") vs (user="", ks="a") and
+	// (rg="rg", user="", ks="a") vs (rg="rga", user="", ks="") must never collide.
+	ksOnly := &StmtDigestKey{}
+	ksOnly.InitWithKeyspace("schema", "digest", "prev", "plan", "rg", "", "a")
+	userOnly := &StmtDigestKey{}
+	userOnly.InitWithKeyspace("schema", "digest", "prev", "plan", "rg", "a", "")
+	require.NotEqual(t, userOnly.Hash(), ksOnly.Hash())
+	require.NotEqual(t, legacy, ksOnly.Hash())
+
+	rgExtended := &StmtDigestKey{}
+	rgExtended.InitWithKeyspace("schema", "digest", "prev", "plan", "rga", "", "")
+	require.NotEqual(t, rgExtended.Hash(), ksOnly.Hash())
 }
 
 type mockLazyInfoPlanError struct {
@@ -2198,4 +2211,59 @@ func TestAddStatementPlanEncodeError(t *testing.T) {
 	require.Equal(t, plancodec.PlanDiscardedEncoded, elem.samplePlan)
 	require.Equal(t, int64(1), elem.execCount)
 	ssbd.Unlock()
+}
+
+func TestStmtSummaryKeyspaceIsolation(t *testing.T) {
+	ssMap := newStmtSummaryByDigestMap()
+	now := time.Now().Unix()
+	ssMap.beginTimeForCurInterval = now + 60
+
+	seiA := generateAnyExecInfo()
+	seiA.Digest = "shared_digest"
+	seiA.KeyspaceName = "ks_a"
+	seiA.User = "ks_a.user"
+	seiA.LazyInfo.(*mockLazyInfo).originalSQL = "select 'alpha'"
+	ssMap.AddStatement(seiA)
+
+	seiB := generateAnyExecInfo()
+	seiB.Digest = "shared_digest"
+	seiB.KeyspaceName = "ks_b"
+	seiB.User = "ks_b.user"
+	seiB.LazyInfo.(*mockLazyInfo).originalSQL = "select 'beta'"
+	ssMap.AddStatement(seiB)
+	ssMap.AddStatement(seiB)
+
+	require.Equal(t, 2, ssMap.summaryMap.Size())
+
+	readerA := newStmtSummaryReaderForTest(ssMap)
+	readerA.hasProcessPriv = true
+	readerA.SetKeyspaceFilter("ks_a")
+
+	readerB := newStmtSummaryReaderForTest(ssMap)
+	readerB.hasProcessPriv = true
+	readerB.SetKeyspaceFilter("ks_b")
+
+	// Current, History, and Cumulative must all isolate by keyspace even with PROCESS privilege.
+	rowsA := readerA.GetStmtSummaryCurrentRows()
+	require.Len(t, rowsA, 1)
+	rowsB := readerB.GetStmtSummaryCurrentRows()
+	require.Len(t, rowsB, 1)
+
+	require.Len(t, readerA.GetStmtSummaryHistoryRows(), 1)
+	require.Len(t, readerB.GetStmtSummaryHistoryRows(), 1)
+
+	cumReaderA := NewStmtSummaryReader(nil, true, []*model.ColumnInfo{{Name: ast.NewCIStr(DigestStr)}}, "", time.UTC)
+	cumReaderA.ssMap = ssMap
+	cumReaderA.SetKeyspaceFilter("ks_a")
+	require.Len(t, cumReaderA.GetStmtSummaryCumulativeRows(), 1)
+
+	cumReaderB := NewStmtSummaryReader(nil, true, []*model.ColumnInfo{{Name: ast.NewCIStr(DigestStr)}}, "", time.UTC)
+	cumReaderB.ssMap = ssMap
+	cumReaderB.SetKeyspaceFilter("ks_b")
+	require.Len(t, cumReaderB.GetStmtSummaryCumulativeRows(), 1)
+
+	// Unfiltered reader sees both.
+	readerAll := newStmtSummaryReaderForTest(ssMap)
+	readerAll.hasProcessPriv = true
+	require.Len(t, readerAll.GetStmtSummaryCurrentRows(), 2)
 }

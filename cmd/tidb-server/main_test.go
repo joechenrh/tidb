@@ -28,11 +28,15 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
+	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
 	"github.com/stretchr/testify/require"
+	tikvutil "github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
 	"go.opencensus.io/stats/view"
 	"go.uber.org/goleak"
@@ -462,4 +466,52 @@ func TestValidateMultiKeyspaceRuntime(t *testing.T) {
 	})
 	require.NoError(t, prepareKeyspaceObservabilityForStarter(nil))
 	require.Empty(t, config.GetGlobalConfig().GetKeyspaceObservabilityMetricLabels())
+}
+
+type stubStmtLazyInfo struct{}
+
+func (stubStmtLazyInfo) GetOriginalSQL() string                   { return "select 1" }
+func (stubStmtLazyInfo) GetEncodedPlan() (string, string, any)    { return "", "", nil }
+func (stubStmtLazyInfo) GetBinaryPlan() string                    { return "" }
+func (stubStmtLazyInfo) GetPlanDigest() string                    { return "" }
+func (stubStmtLazyInfo) GetBindingSQLAndDigest() (string, string) { return "", "" }
+
+func TestSetGlobalVarsAppliesStmtSummaryMaxStmtCount(t *testing.T) {
+	restore := config.RestoreFunc()
+	defer restore()
+
+	origSysVar := *variable.GetSysVar(vardef.TiDBStmtSummaryMaxStmtCount)
+	t.Cleanup(func() {
+		variable.RegisterSysVar(&origSysVar)
+		stmtsummary.StmtSummaryByDigestMap.Clear()
+		require.NoError(t, stmtsummaryv2.SetMaxStmtCount(vardef.DefTiDBStmtSummaryMaxStmtCount))
+	})
+
+	stmtsummary.StmtSummaryByDigestMap.Clear()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Instance.StmtSummaryEnablePersistent = false
+		conf.Instance.StmtSummaryMaxStmtCount = 2
+	})
+
+	setGlobalVars()
+
+	require.Equal(t, "2", variable.GetSysVar(vardef.TiDBStmtSummaryMaxStmtCount).Value)
+
+	now := time.Now()
+	sc := stmtctx.NewStmtCtx()
+	sc.StmtType = "Select"
+	for i := range 3 {
+		stmtsummary.StmtSummaryByDigestMap.AddStatement(&stmtsummary.StmtExecInfo{
+			NormalizedSQL:   string(rune('a' + i)),
+			Digest:          string(rune('a' + i)),
+			User:            "root",
+			StartTime:       now,
+			StmtCtx:         sc,
+			TiKVExecDetails: &tikvutil.ExecDetails{},
+			RUDetail:        tikvutil.NewRUDetails(),
+			LazyInfo:        stubStmtLazyInfo{},
+		})
+	}
+	rows := stmtsummary.NewStmtSummaryReader(nil, true, nil, "", time.UTC).GetStmtSummaryCumulativeRows()
+	require.Len(t, rows, 2)
 }

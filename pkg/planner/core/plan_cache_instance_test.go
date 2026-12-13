@@ -293,8 +293,8 @@ func testInstancePlanCacheConcurrentWriteRead(t *testing.T) {
 }
 
 func TestScopedInstancePlanCacheIsolationAndCleanup(t *testing.T) {
-	pcA, cleanupA := domain.NewScopedInstancePlanCache("ks_alpha\x00", 1024, 2048)
-	pcB, cleanupB := domain.NewScopedInstancePlanCache("ks_beta\x00", 1024, 2048)
+	pcA, cleanupA := NewScopedInstancePlanCache("ks_alpha\x00", 1024, 2048)
+	pcB, cleanupB := NewScopedInstancePlanCache("ks_beta\x00", 1024, 2048)
 	defer cleanupB()
 
 	vA := &PlanCacheValue{testKey: 101, Memory: 128}

@@ -230,6 +230,21 @@ func (ssMap *stmtSummaryByDigestMap) ToEvictedCountDatum() [][]types.Datum {
 	return ssMap.other.ToEvictedCountDatum()
 }
 
+func (ssMap *stmtSummaryByDigestMap) otherForKeyspaceLocked(keyspaceName string) *stmtSummaryByDigestEvicted {
+	return ssMap.otherByKS[keyspaceName]
+}
+
+// ToEvictedCountDatumForKeyspace converts evicted counts for the given keyspace to Datum rows.
+func (ssMap *stmtSummaryByDigestMap) ToEvictedCountDatumForKeyspace(keyspaceName string) [][]types.Datum {
+	ssMap.Lock()
+	ssbde := ssMap.otherForKeyspaceLocked(keyspaceName)
+	ssMap.Unlock()
+	if ssbde == nil {
+		return nil
+	}
+	return ssbde.ToEvictedCountDatum()
+}
+
 func (ssbde *stmtSummaryByDigestEvicted) collectHistorySummaries(historySize int) []*stmtSummaryByDigestEvictedElement {
 	lst := make([]*stmtSummaryByDigestEvictedElement, 0, min(ssbde.history.Len(), historySize))
 	for element := ssbde.history.Back(); element != nil && len(lst) < historySize; element = element.Prev() {

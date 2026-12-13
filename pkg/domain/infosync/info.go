@@ -288,6 +288,15 @@ func initInfoSyncer(
 	if sm := getDefaultSessionManager(); sm != nil {
 		is.SetSessionManager(sm)
 	}
+	if keyspaceName == "" && codec != nil && len(codec.GetKeyspace()) > 0 {
+		keyspaceName = string(codec.GetKeyspace())
+	}
+	hasKeyspace := keyspaceName != ""
+	if hasKeyspace {
+		serverInfoOptions = append([]serverinfo.SyncerOption{serverinfo.WithKeyspace(keyspaceName)}, serverInfoOptions...)
+	} else if !overwriteGlobal {
+		serverInfoOptions = append([]serverinfo.SyncerOption{serverinfo.WithKeyspace("")}, serverInfoOptions...)
+	}
 	is.svrInfoSyncer = serverinfo.NewSyncer(uuid, serverIDGetter, etcdCli, is, serverInfoOptions...)
 	err := is.init(ctx, skipRegisterToDashBoard)
 	if err != nil {
@@ -298,10 +307,6 @@ func initInfoSyncer(
 	is.initScheduleManager()
 	is.initTiFlashReplicaManager(codec)
 	is.initResourceManagerClient(pdCli)
-	if keyspaceName == "" && codec != nil && len(codec.GetKeyspace()) > 0 {
-		keyspaceName = string(codec.GetKeyspace())
-	}
-	hasKeyspace := keyspaceName != ""
 	if hasKeyspace {
 		keyspaceSyncers.Lock()
 		keyspaceSyncers.byKS[keyspaceName] = is
@@ -343,7 +348,7 @@ func newPodSharedInfoSyncer(unprefixedEtcdCli *clientv3.Client, pdCli pd.Client,
 	if sm := getDefaultSessionManager(); sm != nil {
 		podIS.SetSessionManager(sm)
 	}
-	podIS.svrInfoSyncer = serverinfo.NewSyncer("pod-shared", func() uint64 { return 0 }, unprefixedEtcdCli, podIS)
+	podIS.svrInfoSyncer = serverinfo.NewSyncer("pod-shared", func() uint64 { return 0 }, unprefixedEtcdCli, podIS, serverinfo.WithKeyspace(""))
 	podIS.initLabelRuleManager()
 	podIS.initPlacementManager()
 	podIS.initScheduleManager()

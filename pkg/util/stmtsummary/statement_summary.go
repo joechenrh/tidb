@@ -60,9 +60,21 @@ type StmtDigestKey struct {
 // unambiguous and pairs like ("rg", "alice") and ("rga", "lice") cannot
 // collide.
 func (key *StmtDigestKey) Init(schemaName, digest, prevDigest, planDigest, resourceGroupName, user string) {
-	length := len(schemaName) + len(digest) + len(prevDigest) + len(planDigest) + len(resourceGroupName) + len(user)
-	if len(user) > 0 {
-		length += 4
+	key.InitWithKeyspace(schemaName, digest, prevDigest, planDigest, resourceGroupName, user, "")
+}
+
+// InitWithKeyspace initializes the hash key including the keyspace dimension.
+// When both user and keyspaceName are empty, the hash is byte-identical to the
+// legacy 5-field layout. When either is non-empty, user is length-prefixed and
+// keyspaceName (when non-empty) follows with its own 4-byte length prefix so
+// (user="a", keyspaceName="") and (user="", keyspaceName="a") cannot collide.
+func (key *StmtDigestKey) InitWithKeyspace(schemaName, digest, prevDigest, planDigest, resourceGroupName, user, keyspaceName string) {
+	length := len(schemaName) + len(digest) + len(prevDigest) + len(planDigest) + len(resourceGroupName)
+	if len(user) > 0 || len(keyspaceName) > 0 {
+		length += 4 + len(user)
+	}
+	if len(keyspaceName) > 0 {
+		length += 4 + len(keyspaceName)
 	}
 	if cap(key.hash) < length {
 		key.hash = make([]byte, 0, length)
@@ -74,11 +86,17 @@ func (key *StmtDigestKey) Init(schemaName, digest, prevDigest, planDigest, resou
 	key.hash = append(key.hash, hack.Slice(prevDigest)...)
 	key.hash = append(key.hash, hack.Slice(planDigest)...)
 	key.hash = append(key.hash, hack.Slice(resourceGroupName)...)
-	if len(user) > 0 {
+	if len(user) > 0 || len(keyspaceName) > 0 {
 		var buf [4]byte
 		binary.BigEndian.PutUint32(buf[:], uint32(len(user)))
 		key.hash = append(key.hash, buf[:]...)
 		key.hash = append(key.hash, hack.Slice(user)...)
+	}
+	if len(keyspaceName) > 0 {
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], uint32(len(keyspaceName)))
+		key.hash = append(key.hash, buf[:]...)
+		key.hash = append(key.hash, hack.Slice(keyspaceName)...)
 	}
 }
 
@@ -108,7 +126,8 @@ type stmtSummaryByDigestMap struct {
 	optGroupByUser         *atomic2.Bool
 
 	// other stores summary of evicted data.
-	other *stmtSummaryByDigestEvicted
+	other     *stmtSummaryByDigestEvicted
+	otherByKS map[string]*stmtSummaryByDigestEvicted
 	// currentWindowEvictedCount counts LRU evictions observed in the current interval.
 	currentWindowEvictedCount int64
 }
@@ -133,6 +152,7 @@ type stmtSummaryByDigest struct {
 	stmtType      string
 	normalizedSQL string
 	tableNames    string
+	keyspaceName  string
 	isInternal    bool
 	bindingSQL    string
 	bindingDigest string
@@ -350,11 +370,24 @@ func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
 		optMaxSQLLength:        atomic2.NewInt32(32768),
 		optGroupByUser:         atomic2.NewBool(false),
 		other:                  ssbde,
+		otherByKS:              make(map[string]*stmtSummaryByDigestEvicted),
 	}
 	newSsMap.summaryMap.SetOnEvict(func(k kvcache.Key, v kvcache.Value) {
 		newSsMap.currentWindowEvictedCount++
 		historySize := newSsMap.historySize()
-		newSsMap.other.AddEvicted(k.(*StmtDigestKey), v.(*stmtSummaryByDigest), historySize)
+		evictedKey := k.(*StmtDigestKey)
+		evictedVal := v.(*stmtSummaryByDigest)
+		newSsMap.other.AddEvicted(evictedKey, evictedVal, historySize)
+		ks := ""
+		if evictedVal != nil {
+			ks = evictedVal.keyspaceName
+		}
+		ksEvicted, ok := newSsMap.otherByKS[ks]
+		if !ok {
+			ksEvicted = newStmtSummaryByDigestEvicted()
+			newSsMap.otherByKS[ks] = ksEvicted
+		}
+		ksEvicted.AddEvicted(evictedKey, evictedVal, historySize)
 	})
 	return newSsMap
 }
@@ -402,7 +435,7 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	if ssMap.optGroupByUser.Load() {
 		userForKey = sei.User
 	}
-	key.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
+	key.InitWithKeyspace(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey, sei.KeyspaceName)
 
 	// Check again. Statements could be added before disabling the flag and after Clear().
 	if !ssMap.Enabled() {
@@ -427,6 +460,7 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 		// Lazy initialize it to release ssMap.mutex ASAP.
 		summary = new(stmtSummaryByDigest)
 		summary.isInternal = sei.IsInternal
+		summary.keyspaceName = sei.KeyspaceName
 		ssMap.summaryMap.Put(key, summary)
 	} else {
 		summary = value.(*stmtSummaryByDigest)
@@ -453,6 +487,7 @@ func (ssMap *stmtSummaryByDigestMap) Clear() {
 func (ssMap *stmtSummaryByDigestMap) clearLocked() {
 	ssMap.summaryMap.DeleteAll()
 	ssMap.other.Clear()
+	clear(ssMap.otherByKS)
 	ssMap.beginTimeForCurInterval = 0
 	ssMap.currentWindowEvictedCount = 0
 	ssMap.updateMetricsLocked()
@@ -648,6 +683,7 @@ func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int
 	ssbd.stmtType = sei.StmtCtx.StmtType
 	ssbd.normalizedSQL = formatSQL(sei.NormalizedSQL)
 	ssbd.tableNames = tableNames.String()
+	ssbd.keyspaceName = sei.KeyspaceName
 	ssbd.history = list.New()
 	ssbd.initialized = true
 	ssbd.bindingSQL, ssbd.bindingDigest = sei.LazyInfo.GetBindingSQLAndDigest()

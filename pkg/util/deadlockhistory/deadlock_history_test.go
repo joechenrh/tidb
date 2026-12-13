@@ -352,3 +352,23 @@ func TestResize(t *testing.T) {
 	assert.Equal(t, 0, h.head)
 	assert.Equal(t, 1, h.size)
 }
+
+func TestDeadlockHistoryKeyspaceIsolation(t *testing.T) {
+	h := NewDeadlockHistory(10)
+	h.Push(&DeadlockRecord{KeyspaceName: "ks_a", IsRetryable: false})
+	h.Push(&DeadlockRecord{KeyspaceName: "ks_b", IsRetryable: true})
+	h.Push(&DeadlockRecord{KeyspaceName: "ks_a", IsRetryable: true})
+	h.Push(&DeadlockRecord{KeyspaceName: "", IsRetryable: false})
+
+	assert.Len(t, h.GetAll(), 4)
+	resA := h.GetAllForKeyspace("ks_a")
+	assert.Len(t, resA, 2)
+	assert.Equal(t, uint64(1), resA[0].ID)
+	assert.Equal(t, uint64(3), resA[1].ID)
+
+	resB := h.GetAllForKeyspace("ks_b")
+	assert.Len(t, resB, 1)
+	assert.Equal(t, uint64(2), resB[0].ID)
+
+	assert.Empty(t, h.GetAllForKeyspace("ks_c"))
+}

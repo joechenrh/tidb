@@ -70,10 +70,20 @@ func serverInfoKeyPath(id string) string {
 type syncerOptions struct {
 	skipStatusEndpointClaim bool
 	disableRPC              bool
+	keyspace                string
+	keyspaceSet             bool
 }
 
 // SyncerOption configures a Syncer during construction.
 type SyncerOption func(*syncerOptions)
+
+// WithKeyspace sets the keyspace reported in ServerInfo.StaticInfo.Keyspace.
+func WithKeyspace(keyspaceName string) SyncerOption {
+	return func(options *syncerOptions) {
+		options.keyspace = keyspaceName
+		options.keyspaceSet = true
+	}
+}
 
 // WithoutStatusEndpointClaim prevents the Syncer from claiming the configured status endpoint.
 // It is intended only for the non-serving Domain created while initializing global variables.
@@ -110,8 +120,9 @@ func NewCrossKSSyncer(
 	etcdCli *clientv3.Client,
 	reporter MinStartTSReporter,
 	targetKS string,
+	options ...SyncerOption,
 ) *Syncer {
-	return newSyncer(uuid, serverIDGetter, etcdCli, reporter, targetKS)
+	return newSyncer(uuid, serverIDGetter, etcdCli, reporter, targetKS, options...)
 }
 
 func newSyncer(
@@ -126,7 +137,11 @@ func newSyncer(
 	for _, option := range options {
 		option(args)
 	}
-	info := getServerInfo(uuid, serverIDGetter, assumedKS, args.disableRPC)
+	ks := args.keyspace
+	if !args.keyspaceSet && !config.GetGlobalConfig().MultiKeyspace.Enabled {
+		ks = config.GetGlobalKeyspaceName()
+	}
+	info := getServerInfo(uuid, serverIDGetter, ks, assumedKS, args.disableRPC)
 	claimEnabled := config.GetGlobalConfig().Status.ReportStatus && !args.skipStatusEndpointClaim
 	is := &Syncer{
 		etcdCli:        etcdCli,
@@ -284,7 +299,7 @@ func (s *Syncer) GetAllServerInfo(ctx context.Context) (map[string]*ServerInfo, 
 	allInfo := make(map[string]*ServerInfo)
 	if s.etcdCli == nil {
 		info := s.info.Load()
-		allInfo[info.ID] = getServerInfo(info.ID, info.ServerIDGetter, "", info.DisableRPC)
+		allInfo[info.ID] = getServerInfo(info.ID, info.ServerIDGetter, info.Keyspace, "", info.DisableRPC)
 		return allInfo, nil
 	}
 	allInfo, err := getInfo(ctx, s.etcdCli, ServerInformationPath, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout, clientv3.WithPrefix())
@@ -604,7 +619,7 @@ func getInfo(ctx context.Context, etcdCli *clientv3.Client, key string, retryCnt
 }
 
 // getServerInfo gets self tidb server information.
-func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, disableRPC bool) *ServerInfo {
+func getServerInfo(id string, serverIDGetter func() uint64, keyspaceName, assumedKS string, disableRPC bool) *ServerInfo {
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
@@ -614,7 +629,7 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 			StatusPort:      cfg.Status.StatusPort,
 			Lease:           cfg.Lease,
 			StartTimestamp:  time.Now().Unix(),
-			Keyspace:        config.GetGlobalKeyspaceName(),
+			Keyspace:        keyspaceName,
 			AssumedKeyspace: assumedKS,
 			ServerIDGetter:  serverIDGetter,
 			DisableRPC:      disableRPC,

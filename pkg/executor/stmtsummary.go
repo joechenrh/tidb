@@ -19,6 +19,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
@@ -125,7 +126,12 @@ func (e *stmtSummaryRetriever) initEvictedRowsReader(sctx sessionctx.Context) (*
 		return nil, err
 	}
 
-	rows := stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatum()
+	var rows [][]types.Datum
+	if sctx.GetSessionVars().InMultiKSThinMode {
+		rows = stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatumForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+	} else {
+		rows = stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatum()
+	}
 	if !isClusterTable(e.table.Name.O) {
 		// rows are full-columned, so we need to adjust them to the required columns.
 		return newSimpleRowsReader(adjustColumns(rows, e.columns, e.table)), nil
@@ -152,6 +158,9 @@ func (e *stmtSummaryRetriever) initSummaryRowsReader(sctx sessionctx.Context) (*
 	}
 
 	reader := stmtsummary.NewStmtSummaryReader(user, priv, columns, instanceAddr, tz)
+	if vars.InMultiKSThinMode {
+		reader.SetKeyspaceFilter(kv.StoreKeyspaceName(sctx.GetStore()))
+	}
 	if e.digests != nil {
 		// set checker to filter out statements not matching the given digests
 		checker := stmtsummary.NewStmtSummaryChecker(e.digests)
@@ -222,7 +231,12 @@ func (r *stmtSummaryRetrieverV2) initEvictedRowsReader(sctx sessionctx.Context) 
 
 	var rows [][]types.Datum
 
-	row := r.stmtSummary.Evicted()
+	var row []types.Datum
+	if sctx.GetSessionVars().InMultiKSThinMode {
+		row = r.stmtSummary.EvictedForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+	} else {
+		row = r.stmtSummary.Evicted()
+	}
 	if row != nil {
 		rows = append(rows, row)
 	}
@@ -260,6 +274,12 @@ func (r *stmtSummaryRetrieverV2) initSummaryRowsReader(ctx context.Context, sctx
 	}
 
 	mem := stmtsummaryv2.NewMemReader(stmtSummary, columns, instanceAddr, tz, user, priv, digests, timeRanges)
+	var historyOpts []stmtsummaryv2.HistoryReaderOption
+	if vars.InMultiKSThinMode {
+		ksName := kv.StoreKeyspaceName(sctx.GetStore())
+		mem.SetKeyspaceFilter(ksName)
+		historyOpts = append(historyOpts, stmtsummaryv2.WithHistoryKeyspaceFilter(ksName))
+	}
 	memRows := mem.Rows()
 
 	var rowsReader *rowsReader
@@ -269,7 +289,7 @@ func (r *stmtSummaryRetrieverV2) initSummaryRowsReader(ctx context.Context, sctx
 	if isHistoryTable(r.table.Name.O) {
 		// history table should return all rows including mem and disk
 		concurrent := sctx.GetSessionVars().Concurrency.DistSQLScanConcurrency()
-		history, err := stmtsummaryv2.NewHistoryReader(ctx, columns, instanceAddr, tz, user, priv, digests, timeRanges, concurrent)
+		history, err := stmtsummaryv2.NewHistoryReader(ctx, columns, instanceAddr, tz, user, priv, digests, timeRanges, concurrent, historyOpts...)
 		if err != nil {
 			return nil, err
 		}

@@ -1181,7 +1181,7 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 
 	users := make([]*auth.UserIdentity, 0, len(s.Specs))
 	for _, spec := range s.Specs {
-		if err := keyspace.GetUsernamePolicy().ValidateUsername(spec.User.Username); err != nil {
+		if err := usernamePolicy(e.Ctx()).ValidateUsername(spec.User.Username); err != nil {
 			return err
 		}
 		if len(spec.User.Username) > auth.UserNameMaxLength {
@@ -1916,7 +1916,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 		// needs the account's current plugin. The "user does not exist" outcome
 		// is still handled only after the privilege checks below, so an
 		// unprivileged caller cannot probe account existence.
-		exists, currentAuthPlugin, currentAuthString, err := userExistsInternalWithRetryVariants(ctx, sqlExecutor, &spec.User.Username, spec.User.Hostname)
+		exists, currentAuthPlugin, currentAuthString, err := userExistsInternalWithRetryVariants(ctx, sqlExecutor, usernamePolicy(e.Ctx()), &spec.User.Username, spec.User.Hostname)
 		if err != nil {
 			return err
 		}
@@ -2394,7 +2394,7 @@ func (e *SimpleExec) executeRenameUser(s *ast.RenameUserStmt) error {
 	}
 	for _, userToUser := range s.UserToUsers {
 		oldUser, newUser := userToUser.OldUser, userToUser.NewUser
-		if err := keyspace.GetUsernamePolicy().ValidateUsername(newUser.Username); err != nil {
+		if err := usernamePolicy(e.Ctx()).ValidateUsername(newUser.Username); err != nil {
 			return err
 		}
 		if len(newUser.Username) > auth.UserNameMaxLength {
@@ -2710,10 +2710,18 @@ func userExists(ctx context.Context, sctx sessionctx.Context, name string, host 
 	return len(rows) > 0, nil
 }
 
+func usernamePolicy(sctx sessionctx.Context) keyspace.UsernamePolicy {
+	if sctx == nil {
+		return keyspace.GetUsernamePolicyForKeyspace("")
+	}
+	return keyspace.GetUsernamePolicyForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+}
+
 // userExistsWithRetryVariants reports whether (*name, host) exists in mysql.user.
 // If a username policy variant matches, it rewrites *name to the resolved variant.
 func userExistsWithRetryVariants(ctx context.Context, sctx sessionctx.Context, name *string, host string) (bool, error) {
-	for _, variant := range keyspace.GetUsernamePolicy().GetUsernameVariants(*name) {
+	policy := usernamePolicy(sctx)
+	for _, variant := range policy.GetUsernameVariants(*name) {
 		exists, err := userExists(ctx, sctx, variant, host)
 		if err != nil {
 			return false, err
@@ -2723,7 +2731,7 @@ func userExistsWithRetryVariants(ctx context.Context, sctx sessionctx.Context, n
 			return true, nil
 		}
 	}
-	if skipExactUsernameLookup(*name) {
+	if skipExactUsernameLookup(policy, *name) {
 		return false, nil
 	}
 	return userExists(ctx, sctx, *name, host)
@@ -2733,8 +2741,8 @@ func userExistsWithRetryVariants(ctx context.Context, sctx sessionctx.Context, n
 // but reads through the supplied SQL executor (so the lookup happens inside
 // the caller's transaction) and, like userExistsInternal, also returns the
 // account's auth plugin and authentication_string.
-func userExistsInternalWithRetryVariants(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name *string, host string) (exists bool, authPlugin string, authString string, err error) {
-	for _, variant := range keyspace.GetUsernamePolicy().GetUsernameVariants(*name) {
+func userExistsInternalWithRetryVariants(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, policy keyspace.UsernamePolicy, name *string, host string) (exists bool, authPlugin string, authString string, err error) {
+	for _, variant := range policy.GetUsernameVariants(*name) {
 		exists, authPlugin, authString, err := userExistsInternal(ctx, sqlExecutor, variant, host)
 		if err != nil {
 			return false, "", "", err
@@ -2744,14 +2752,13 @@ func userExistsInternalWithRetryVariants(ctx context.Context, sqlExecutor sqlexe
 			return true, authPlugin, authString, nil
 		}
 	}
-	if skipExactUsernameLookup(*name) {
+	if skipExactUsernameLookup(policy, *name) {
 		return false, "", "", nil
 	}
 	return userExistsInternal(ctx, sqlExecutor, *name, host)
 }
 
-func skipExactUsernameLookup(name string) bool {
-	policy := keyspace.GetUsernamePolicy()
+func skipExactUsernameLookup(policy keyspace.UsernamePolicy, name string) bool {
 	return policy.ValidateUsername(name) != nil && policy.ValidateUsernameFormat(name)
 }
 

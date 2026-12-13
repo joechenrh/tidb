@@ -61,7 +61,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -1139,7 +1138,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 		}
 		if normalCloseMsg != "" && s.StandbyController != nil {
 			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
-			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
+			s.SetNormalClosedConn(conn.effectiveKeyspaceName(), tidbGatewayConnID, normalCloseMsg)
 		}
 	}
 	killQuery(conn, maxExecutionTime, runaway)

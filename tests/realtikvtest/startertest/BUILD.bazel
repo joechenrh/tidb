@@ -10,19 +10,22 @@ go_test(
     name = "startertest_test",
     timeout = "moderate",
     srcs = [
+        "multiks_external_test.go",
         "starter_external_test.go",
         "txn_file_conflict_test.go",
         "txn_file_metrics_test.go",
         "txn_file_test.go",
     ],
     flaky = True,
-    shard_count = 16,
+    shard_count = 17,
     deps = [
         "@com_github_go_sql_driver_mysql//:mysql",
+        "@com_github_pingcap_kvproto//pkg/externalworkloadpb",
         "@com_github_prometheus_client_model//go",
         "@com_github_prometheus_common//expfmt",
         "@com_github_prometheus_common//model",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
     ],
 )

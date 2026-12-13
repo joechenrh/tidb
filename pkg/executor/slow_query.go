@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -134,8 +135,10 @@ func (e *slowQueryRetriever) initialize(ctx context.Context, sctx sessionctx.Con
 	}
 	// initialize checker.
 	e.checker = &slowLogChecker{
-		hasProcessPriv: hasProcessPriv,
-		user:           sctx.GetSessionVars().User,
+		hasProcessPriv:   hasProcessPriv,
+		user:             sctx.GetSessionVars().User,
+		filterByKeyspace: sctx.GetSessionVars().InMultiKSThinMode,
+		keyspaceName:     kv.StoreKeyspaceName(sctx.GetStore()),
 	}
 	e.stats = &slowQueryRuntimeStats{}
 	if e.extractor != nil {
@@ -331,6 +334,9 @@ type slowLogChecker struct {
 	// Below fields is used to check slow log time valid.
 	enableTimeCheck bool
 	timeRanges      []*timeRange
+	// Below fields isolate multi-keyspace thin pool tenants.
+	filterByKeyspace bool
+	keyspaceName     string
 }
 
 type timeRange struct {
@@ -340,6 +346,13 @@ type timeRange struct {
 
 func (sc *slowLogChecker) hasPrivilege(userName string) bool {
 	return sc.hasProcessPriv || sc.user == nil || userName == sc.user.Username
+}
+
+func (sc *slowLogChecker) hasKeyspaceAccess(entryKeyspace string) bool {
+	if !sc.filterByKeyspace {
+		return true
+	}
+	return entryKeyspace == sc.keyspaceName
 }
 
 func (sc *slowLogChecker) isTimeValid(t types.Time) bool {
@@ -983,6 +996,7 @@ func (e *slowQueryRetriever) parseLog(ctx context.Context, sctx sessionctx.Conte
 	var row []types.Datum
 	var key slowQueryKey
 	user := ""
+	entryKeyspace := ""
 	tz := sctx.GetSessionVars().Location()
 	startFlag := false
 	for index, line := range log {
@@ -994,6 +1008,7 @@ func (e *slowQueryRetriever) parseLog(ctx context.Context, sctx sessionctx.Conte
 			row = make([]types.Datum, len(e.outputCols))
 			key = slowQueryKey{}
 			user = ""
+			entryKeyspace = ""
 			valid := e.setColumnValue(sctx, row, tz, variable.SlowLogTimeStr, line[len(variable.SlowLogStartPrefixStr):], e.checker, fileLine)
 			if valid {
 				startFlag = true
@@ -1038,6 +1053,13 @@ func (e *slowQueryRetriever) parseLog(ctx context.Context, sctx sessionctx.Conte
 				} else {
 					fields, values := splitByColon(line)
 					for i := range fields {
+						if fields[i] == variable.SlowLogKeyspaceName {
+							entryKeyspace = values[i]
+							if e.checker != nil && !e.checker.hasKeyspaceAccess(entryKeyspace) {
+								startFlag = false
+								break
+							}
+						}
 						updateSlowQueryKey(&key, fields[i], values[i])
 						valid := e.setColumnValue(sctx, row, tz, fields[i], values[i], e.checker, fileLine)
 						if !valid {
@@ -1056,7 +1078,7 @@ func (e *slowQueryRetriever) parseLog(ctx context.Context, sctx sessionctx.Conte
 					// please see https://github.com/pingcap/tidb/issues/17846 for more details.
 					continue
 				}
-				if e.checker != nil && !e.checker.hasPrivilege(user) {
+				if e.checker != nil && (!e.checker.hasPrivilege(user) || !e.checker.hasKeyspaceAccess(entryKeyspace)) {
 					startFlag = false
 					continue
 				}
@@ -1090,6 +1112,8 @@ func updateSlowQueryKey(key *slowQueryKey, field, value string) {
 		if len(key.digest) > 10 {
 			key.digest = key.digest[:10]
 		}
+	case variable.SlowLogKeyspaceName:
+		key.keyspaceName = value
 	}
 }
 

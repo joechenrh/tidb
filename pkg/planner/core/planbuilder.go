@@ -4930,13 +4930,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 					return nil, err
 				}
 			}
-			if err := checkNextGenS3PathWithSem(u); err != nil {
+			ksName := kv.StoreKeyspaceName(b.ctx.GetStore())
+			if err := checkNextGenS3PathWithSemForKeyspace(u, ksName); err != nil {
 				return nil, err
 			}
 			// Non-Starter deployments derive the external ID from the keyspace.
 			if !isStarter {
 				values := u.Query()
-				values.Set(s3like.S3ExternalID, config.GetGlobalKeyspaceName())
+				values.Set(s3like.S3ExternalID, ksName)
 				u.RawQuery = values.Encode()
 				ld.Path = u.String()
 			}
@@ -6742,8 +6743,11 @@ func checkStarterS3Path(u *url.URL) error {
 // For nextgen IMPORT INTO with SEM, require explicit S3 authentication. For
 // non-Starter deployments, only allow the keyspace name as the external ID.
 func checkNextGenS3PathWithSem(u *url.URL) error {
+	return checkNextGenS3PathWithSemForKeyspace(u, config.GetGlobalKeyspaceName())
+}
+
+func checkNextGenS3PathWithSemForKeyspace(u *url.URL, expectedExternalID string) error {
 	values := u.Query()
-	expectedExternalID := config.GetGlobalKeyspaceName()
 	isStarter := deploymode.IsStarter()
 	hasAccessKey := false
 	hasSecretAccessKey := false

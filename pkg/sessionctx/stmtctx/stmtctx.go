@@ -30,7 +30,6 @@ import (
 	"github.com/pingcap/failpoint"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/errctx"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -579,6 +578,9 @@ type StatementContext struct {
 
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
+
+	// keyspaceBytes holds the API-v2 keyspace name bytes for the session's store.
+	keyspaceBytes []byte
 }
 
 // DefaultStmtErrLevels is the default error levels for statement
@@ -967,9 +969,14 @@ func (sc *StatementContext) SetBinaryPlan(binaryPlan string) {
 	sc.binaryPlan = binaryPlan
 }
 
+// SetKeyspaceBytes sets the API-v2 keyspace name bytes for resource group tagging.
+func (sc *StatementContext) SetKeyspaceBytes(ks []byte) {
+	sc.keyspaceBytes = ks
+}
+
 // GetResourceGroupTagger returns the implementation of kv.ResourceGroupTagBuilder related to self.
 func (sc *StatementContext) GetResourceGroupTagger() *kv.ResourceGroupTagBuilder {
-	tagger := kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).SetPlanDigest(sc.planDigest)
+	tagger := kv.NewResourceGroupTagBuilder(sc.keyspaceBytes).SetPlanDigest(sc.planDigest)
 	normalized, digest := sc.SQLDigest()
 	if len(normalized) > 0 {
 		tagger.SetSQLDigest(digest)

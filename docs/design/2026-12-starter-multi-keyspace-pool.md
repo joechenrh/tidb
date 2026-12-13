@@ -1,0 +1,288 @@
+# Starter Multi-Keyspace Thin-Runtime Pool
+
+- Author(s): [Ruihao Chen](https://github.com/joechenrh)
+- Discussion PR: TBD
+- Tracking Issue: TBD
+
+## Table of Contents
+
+* [Introduction](#introduction)
+* [Motivation or Background](#motivation-or-background)
+    * [Agentic Workload Characteristics](#agentic-workload-characteristics)
+    * [Empirical Failure Modes of Naive Alternatives](#empirical-failure-modes-of-naive-alternatives)
+    * [Multi-Tenant Cost and SLO Comparison](#multi-tenant-cost-and-slo-comparison)
+* [Detailed Design](#detailed-design)
+    * [Deployment Positioning and Configuration Gate](#deployment-positioning-and-configuration-gate)
+    * [Explicit Runtime Separation: PodRuntime and TenantRuntime](#explicit-runtime-separation-podruntime-and-tenantruntime)
+    * [Shared Cluster Transport and Etcd Watch Demultiplexing](#shared-cluster-transport-and-etcd-watch-demultiplexing)
+    * [Lifecycle Management, MySQL Routing, and Internal RPCs](#lifecycle-management-mysql-routing-and-internal-rpcs)
+    * [Thin Domain, LazyDDL, LazyStats, and Shared Isolated Caches](#thin-domain-lazyddl-lazystats-and-shared-isolated-caches)
+    * [Noisy-Neighbor Guardrails and Intra-Tenant Admission](#noisy-neighbor-guardrails-and-intra-tenant-admission)
+    * [Three-Tier System Variable Isolation and Homogeneous Admission](#three-tier-system-variable-isolation-and-homogeneous-admission)
+    * [External Workload Coordination and DXF Offload](#external-workload-coordination-and-dxf-offload)
+    * [Global-State Elimination and Diagnostic Table Isolation](#global-state-elimination-and-diagnostic-table-isolation)
+    * [Two-Tier Promotion Between Shared Pool and Dedicated Pods](#two-tier-promotion-between-shared-pool-and-dedicated-pods)
+    * [Compatibility Checklist](#compatibility-checklist)
+* [Test Design](#test-design)
+    * [Functional Tests](#functional-tests)
+    * [Scenario Tests](#scenario-tests)
+    * [Compatibility Tests](#compatibility-tests)
+    * [Benchmark Tests](#benchmark-tests)
+* [Impacts & Risks](#impacts--risks)
+* [Investigation & Alternatives](#investigation--alternatives)
+* [Unresolved Questions](#unresolved-questions)
+
+## Introduction
+
+This document specifies the **Starter Multi-Keyspace Thin-Runtime Pool** architecture for TiDB NextGen (`deploy-mode = "starter"`). It enables a single stateless `tidb-server` process to simultaneously serve standard MySQL client connections for hundreds to thousands of independent TiKV API v2 keyspaces over a single MySQL port, while sharing one underlying PD/TiKV/etcd transport and bounded process-wide caches. Each tenant keyspace retains full keyspace-level storage, schema, privilege, transaction, and system-variable isolation, hydrates lazily on demand in ~70 ms, enforces per-tenant memory and concurrency guardrails, and automatically evicts its in-memory runtime when idle so dormant tenants consume zero compute and zero TiDB memory.
+
+## Motivation or Background
+
+### Agentic Workload Characteristics
+
+AI agent and ephemeral sandbox workloads differ structurally from traditional SaaS OLTP tenants:
+
+1. **Massive cardinality with extreme sparsity**: Platforms host 10,000 to 1,000,000+ isolated agent workspaces, of which >95–99% are idle at any instant and many live for only 2–30 minutes. Idle compute and memory cost per tenant must approach zero.
+2. **Low mean QPS with sharp bursts**: An active agent averages 0.05–0.5 QPS across 1–3 connections, punctuated by 5–30 QPS tool-call bursts. Statistical multiplexing across multi-core processes absorbs bursts far better than rigid per-tenant CPU quotas.
+3. **High DDL and metadata ratio**: Agents frequently run `SHOW TABLES`, `DESCRIBE`, `CREATE TABLE`, and `ALTER TABLE` during exploration, requiring isolated namespaces without cross-tenant DDL lock contention.
+4. **Sub-200 ms wake latency and rapid lifecycle**: Cold-wake latency directly adds to the agent's first tool call; a 2.33 s full SQL bootstrap or 2.5 s cold Pod start degrades interactive responsiveness.
+5. **Keyspace-native storage lifecycle**: Independent keyspace prefixes naturally support instant branching/forking, per-tenant PITR/backup, keyspace-level GC, and zero-data-copy promotion.
+
+### Empirical Failure Modes of Naive Alternatives
+
+Benchmarks against a live local API v2 PD + TiKV cluster (16 vCPU, 62 GiB RAM, Linux cgroup v2) ruled out both single-tenant micro-Pods and naive in-process multi-domain hosting:
+
+* **0.1C cgroup-throttled micro-Pods fail SLOs**: Hard-capping a lightweight TiDB container at 0.1 CPU (`CPUQuota=10%` on a 100 ms CFS period) leaves only 10 ms of CPU time per 100 ms window. Whenever SQL compilation, GC marking, or background polling exceeds 10 ms, the kernel freezes the process for the remaining 90 ms. Even at 50% average quota utilization, DML P99 degraded **30x** (4.84 ms -> 144.37 ms; 268.3 ms under 53 QPS burst), warm startup slowed **9.0x** (279 ms -> 2,498 ms), and a 160 MiB memory limit triggered kernel OOM kills (`SIGKILL`).
+* **Baseline idle overheads**: A default TiDB server spends **2,331 ms** on initial SQL bootstrap and idles at 37.2 mC CPU / 283.7 MiB RSS (41.5 MiB live Go heap, 340 goroutines). CPU profiling of idle single-tenant nodes showed that 75% of lightweight idle CPU came from periodic internal SQL loops (`dxf/framework/taskexecutor` polling and `runaway.Manager.RunawayWatchSyncLoop`), while heap profiling showed fixed per-instance allocations (`LockFreeCircularPool` 8.2 MiB, `ristretto` cache counters, slow-query cache, and static virtual schema copies).
+* **Naive multi-`Domain` panics and leaks**: Opening a second full `Domain` in one process immediately panicked in DXF Prometheus metric registration, mutated shared `vardef` process-global atomics and `globalInfoSyncer`, and created unshared `TiKVDriver` instances costing **+38 goroutines, +1.60–1.77 MiB heap/stack, and +0.75–1.0 mC idle CPU per keyspace**.
+* **Single-keyspace logical multi-tenancy (`DATABASE`-per-agent)**: Testing 200 to 600 databases (3,000 tables) inside one keyspace degraded 8-way concurrent DDL P50 latency by **3x** (80.5 ms -> 240.0 ms), doubled restart time (356 ms -> 718 ms), caused namespace collisions (`CREATE DATABASE`), and prevented keyspace-level branching, independent GC, and zero-copy promotion.
+
+### Multi-Tenant Cost and SLO Comparison
+
+Extrapolating from the measured pure-SQL compute constant (~2.55 mC/QPS) for 10,000 agents (1,000 in a 10-minute active window at 0.2 QPS average, 200 QPS aggregate):
+
+| Architecture | Pods | Reserved CPU | Reserved RAM | Cold Wake | Active DML P99 / DDL | Keyspace Isolation & Zero-Copy Promotion |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A. Baseline 1 Pod/Active Tenant + Standby (0.5C/512MB)** | 1,050 | 502.5 C | 518.4 GB | 356 ms (warm) | 4.8 ms / 91 ms | Yes / Yes |
+| **B. Hard-Capped 0.1C/256MB Pod** | 1,050 | 101.0 C | 262.4 GB | 2,498 ms | 144–268 ms / 674–1,066 ms | Yes / Yes |
+| **C. Logical Multi-Tenancy (DB-per-Agent)** | 5 | 5.0 C | 4.5 GB | <5 ms | 5 ms / 240+ ms (DDL contention) | No / No |
+| **D. Naive Multi-KS (Full Domain + Unshared TiKV)** | 20 | 41.8 C | 28.0 GB | ~150–300 ms | ~5–10 ms | Yes / Yes |
+| **E. Starter Multi-KS Thin Pool (Recommended)** | **2 (HA)** | **4.0 C** | **2.5 GB** | **13–70 ms** | **4.8 ms / ~80 ms** | **Yes / Yes (Two-Tier)** |
+
+At 100,000 agents (10,000 active, 2,000 QPS aggregate), the Multi-KS Thin Pool needs ~10 Pods (20.0 C / 21.5 GB) versus 5,025 C / 5,184 GB for 1-Pod-per-tenant (~250x CPU and ~240x memory savings).
+
+## Detailed Design
+
+```text
+Clients (<ks>.<user> or connect_attrs["keyspace"])
+   │
+   ▼
+TiProxy / Gateway (consistent-hash routing by keyspace; SessionToken migration)
+   │
+   ├── Tier 1: Multi-Keyspace Pool Pod (deploy-mode = "starter", NextGen)
+   │     ├── Server + MultiKeyspaceDriver (4 KB ThinReaderSize, pooled I/O bufs)
+   │     ├── PodRuntime (O(1) shared infrastructure + immutable admission baseline)
+   │     │     ├── multiks.Manager (singleflight hydrate, refcount, TTL/LRU eviction)
+   │     │     ├── sharedClusterTransport (1 PD, 1 TiKV RPCClient, RegionCache, Oracle, SafeTS)
+   │     │     ├── Shared Etcd Pool + sharedEtcdWatchDemux (/keyspaces/tidb/)
+   │     │     ├── Shared Isolated CoprCache & ScopedInstancePlanCache
+   │     │     └── Shared Read-Only Virtual Schemas (INFO/PERF/METRICS_SCHEMA)
+   │     └── TenantRuntime[1..N] (hydrated on demand, GC'd atomically on eviction)
+   │           ├── Thin Domain (LazyDDL, LazyStats, MapCache, thinBindingCache)
+   │           ├── KeyspaceVars (per-tenant atomic sysvars) + InfoSyncer + SessionMgr
+   │           ├── ksMemTracker + ksQuerySem / ksHeavyQuerySem
+   │           └── extworkload.Manager (per-keyspace GCV2 / TTL / Auto-Analyze RPCs)
+   │
+   └── Tier 2 (Optional Promotion): Dedicated Standby Light TiDB Pod
+```
+
+### Deployment Positioning and Configuration Gate
+
+Multi-keyspace pool mode is restricted to **Starter** deployments (`deploy-mode = "starter"` in NextGen builds, `kerneltype.IsNextGen()` and `deploymode.IsStarter()`):
+
+* **Config validation (`pkg/config/config.go`)**: Setting any `[multi-keyspace]` option when `DeployMode != deploymode.Starter` fails config validation (`"multi-keyspace can only be configured when deploy-mode is starter"`). Enabling `MultiKeyspace.Enabled` simultaneously with `Standby.StandByMode` or `KeyspaceActivateMode` is rejected.
+* **Startup validation (`cmd/tidb-server/main.go`)**: `validateMultiKeyspaceRuntime` enforces `deploymode.IsStarter()` and rejects setting a single-tenant `cfg.KeyspaceName` alongside `MultiKeyspace.Enabled`.
+
+Key `[multi-keyspace]` settings (`pkg/config/config.go`) and their defaults:
+
+| Setting | Default | Purpose |
+| :--- | :---: | :--- |
+| `enabled` | `false` | Enables `PodRuntime` and `MultiKeyspaceDriver` (`--multi-keyspace`). |
+| `idle-timeout` | `"5m"` | Warm-idle TTL after `active_conns` drops to `0` (`--multi-keyspace-idle-timeout`). |
+| `max-active-keyspaces` | `1000` | Maximum hydrated keyspaces; triggers LRU eviction of idle tenants (`--multi-keyspace-max-active`). |
+| `shared-transport` | `true` | Enables `sharedClusterTransport` and pooled etcd/watch demultiplexing. |
+| `run-ddl` / `lazy-ddl` | `true` / `true` | Enables in-pool lightweight DDL and defers DDL startup until first DDL. |
+| `ddl-idle-timeout` | `"30s"` | Retires idle DDL owner/workers to `sleeping` state (`0s` disables). |
+| `per-query-mem-quota-mb` | `64` | Default statement memory cap when tenant has not overridden `tidb_mem_quota_query`. |
+| `per-keyspace-mem-quota-mb` | `256` | Aggregate concurrent query memory cap per co-hosted keyspace (`0` disables). |
+| `per-keyspace-max-concurrency` | `8` | Heavy-query concurrency cap per keyspace (`0` disables). |
+| `shared-copr-cache-mb` / `shared-plan-cache-mb` | `64` / `64` | Process-wide keyspace-namespaced Coprocessor and Instance Plan cache budgets. |
+| `lazy-stats` | `true` | Enables singleflight on-demand per-table/column/index statistics loading. |
+
+### Explicit Runtime Separation: PodRuntime and TenantRuntime
+
+To eliminate implicit `1 process == 1 tenant` assumptions, `pkg/multiks/runtime.go` separates node-level and tenant-level ownership:
+
+* **`PodRuntime` (O(1) per process)**: Instantiated once in `runMultiKeyspaceServer()` (`cmd/tidb-server/main.go`). It captures the immutable admission baseline (`newCollationEnabled`, `mdlEnabled`), owns `multiks.Manager`, and manages deterministic teardown in `PodRuntime.Close()`, releasing `copr.CloseSharedCoprCache()`, `kvstore.CloseSharedEtcdClients()`, and `driver.CloseSharedTransports()` after all tenants close.
+* **`TenantRuntime` (1 per hydrated keyspace)**: Cohesive container holding `keyspace`, numeric `keyspaceID`, scoped `kv.Storage` view, thin `*domain.Domain` (owning `InfoSyncer`, `InfoSchema`, `BindHandle`, `StatsHandle`), and isolated `*vardef.KeyspaceVars`. On eviction, `TenantRuntime.close` clears its `store`, `dom`, and `vars` fields under lock and invokes `closeRuntimeFn`, allowing Go's garbage collector to reclaim the entire tenant object graph cleanly with zero cross-package registry residue.
+
+### Shared Cluster Transport and Etcd Watch Demultiplexing
+
+* **Shared TiKV/PD Transport (`pkg/store/driver/shared_transport.go`)**: `getOrCreateSharedTransport` creates one `sharedClusterTransport` per `(sorted PD addrs, TLS identity)` containing a single API-v1 `pd.Client`, `pdhttp.Client`, codec-free `tikv.Client` (`RPCClient`), physical-key `RegionCache`, `Oracle`, and `SharedSafeTSCache`. Opening a keyspace with `sharedTransport=true` (`openWithSharedTransport`) avoids spawning new gRPC pools or background loops: it wraps the shared client in a zero-goroutine `keyspaceCodecClient` (attaching `tikv-keyspace-id` gRPC metadata and applying `codec.EncodeRequest`/`DecodeResponse`), `nonClosingPDClient`, and a `CodecPDClient` keyspace view (`tikv.NewMockSafePointKV()` when `disableGC=true`).
+* **Shared Etcd Pool and Watch Demux (`pkg/store/etcd.go`)**: `AcquireSharedEtcdCli` borrows `clientv3.NewCtxClient` views (one namespaced to the keyspace prefix, one unprefixed) backed by a single pooled `clientv3.Client`. `nonClosingEtcdLease` and `nonClosingEtcdWatcher` make `Close()` a no-op on the shared connection while binding watch lifetimes to `view.Ctx()` via `context.AfterFunc`. Exact-key current-revision watches under `/keyspaces/tidb/` subscribe to `sharedEtcdWatchDemux`, which multiplexes all co-hosted keyspace watches onto a single etcd prefix `Watch` stream and strips prefixes on dispatch.
+
+### Lifecycle Management, MySQL Routing, and Internal RPCs
+
+#### Keyspace Lifecycle State Machine (`pkg/multiks/manager.go`)
+
+```text
+[Cold] --(first Acquire / singleflight)--> [Hydrating] --(success)--> [Active (activeConns > 0)]
+  ▲                                                                        │        ▲
+  │                                                      last conn closes  │        │ Acquire
+  │                                                                        ▼        │
+  └─────────(IdleTimeout TTL / MaxActive LRU / POST /multi-keyspace/evict)── [WarmIdle (activeConns == 0)]
+```
+
+* **Coalesced Hydration & Eviction Serialization**: `Manager.Acquire` coalesces concurrent cold connects for the same keyspace on a detached `hydrateCall` running under `m.ctx` so canceling one client handshake does not abort hydration for sibling clients. If a keyspace is currently evicting (`m.evicting[ks]`), incoming `Acquire` calls wait on `evictDone` before re-hydrating so teardown and re-open never race on `domap` or `globalOwnerManagers`.
+* **Eviction**: `sweepLoop` runs every `SweepInterval` (bounded down to `200 ms` for short timeouts), sleeping idle DDL runtimes past `DDLIdleTimeout` and evicting `WarmIdle` runtimes past `IdleTimeout`. When `len(entries)+len(hydrating) >= MaxActive`, `Acquire` selects the oldest `WarmIdle` victim (`pickLRUIdleLocked`); if all slots have active connections, it fails fast with `ErrMaxActiveKeyspacesReached`.
+* **HTTP Operations (`pkg/multiks/http.go`, `pkg/server/http_status.go`)**: `GET /multi-keyspace/status` returns `StatusSnapshot` (per-keyspace state, `ddl_state`, active/rejected queries, `mem_consumed_bytes`, hydration latency, cumulative hydration/eviction counts), and `POST /multi-keyspace/evict` immediately evicts all `WarmIdle` runtimes.
+
+#### MySQL Handshake Routing and Connection Memory Pooling (`pkg/server/driver_multiks.go`, `pkg/server/conn.go`)
+
+* **Zero Pre-Handshake Hydration**: `writeInitialHandshake` advertises `DefaultAuthPlugin` directly without opening a throwaway session. After `HandshakeResponse41` arrives, `ExtractKeyspaceAndUser` resolves the target keyspace from `connect_attrs["keyspace"]` (taking precedence, e.g. from TiProxy) or the Starter `<keyspace>.<user>` prefix, and `MultiKeyspaceDriver.OpenCtxForKeyspace` acquires the tenant `Handle` (attaching `handle.Release` to `TiDBContext.onClose`). `COM_CHANGE_USER` forbids switching to a different keyspace on an already-bound connection.
+* **Connection & Session Overhead Reduction**: Multi-keyspace connections use `ThinReaderSize` (4 KiB instead of 16 KiB `BufferedReadConn`) and recycle `clientConn.alloc` (32 KiB) and `PacketIO.bufWriter` (16 KiB) via `sync.Pool` while blocked idle in `readPacket()`. `SessionVars` shares Domain's immutable sysvar snapshot via copy-on-write `SetBaseSystems` / `ApplyBaseSystemVar` and lazily allocates `PreparedStmts`, `ActiveRoles`, `lockedTables`, `advisoryLocks`, and `builtinFunctionUsage`. Thin sessions preserve canonical execution defaults (`tidb_init_chunk_size=32`, `tidb_max_chunk_size=1024`) while disabling the non-prepared plan cache and applying `per-query-mem-quota-mb` (64 MiB default).
+
+#### Internal gRPC Coprocessor Routing (`pkg/server/rpc_server.go`, `pkg/server/http_status.go`)
+
+`NewRPCServerWithDomainResolver` wires `Manager.AcquireHydratedForRPC(ksName, ksID)` for TiDB's internal gRPC Coprocessor service (used by `CLUSTER_*` diagnostic queries and `ANALYZE` coordination). When a specific `keyspaceName` or `keyspaceID` is requested and not hydrated, `AcquireHydratedForRPC` returns `(nil, false)` (fail-closed, never falling back to a sibling tenant). `rpcServer.createSession` attaches `dom.InfoSyncer().GetSessionManager()` so remote `CLUSTER_PROCESSLIST` / `CLUSTER_TIDB_TRX` queries remain scoped to the target keyspace.
+
+### Thin Domain, LazyDDL, LazyStats, and Shared Isolated Caches
+
+* **Thin Domain (`pkg/session/thin.go`, `pkg/domain/thin.go`)**: `BootstrapThinKeyspaceSessionWithLazyDDL` runs first-time schema bootstrap when `ver < currentBootstrapVersion`, then calls `StartThin(runDDL, lazyDDL)`. Thin domains omit DXF loops, `RunawayWatchSyncLoop`, auto-analyze/stats owner/sub-loader loops, bindinfo owner/GC loops, instance plan cache background loops, TTL/MV/GC workers, log backup, plan replayer workers, TopN slow-query, and telemetry. Privilege and sysvar caches are served by a single `thinCacheWatchLoop` (`LoadPrivilegeAndSysVarThin`) using transient sessions from `SysSessionPool` and `sharedEtcdWatchDemux` (10-minute fallback tick).
+* **Shared Virtual Schemas & Zero-Goroutine Tenant Caches**: `getOrBuildSharedVirtualSchemas` (`pkg/infoschema/builder.go`) shares immutable `INFORMATION_SCHEMA`, `PERFORMANCE_SCHEMA`, and `METRICS_SCHEMA` table definitions across all co-hosted keyspaces. Per-keyspace `StatsCache` uses `mapcache.NewMapCache()` and `BindHandle` uses `thinBindingCache` (an ordinary Go map), eliminating all per-keyspace `ristretto` BloomFilter/Count-Min Sketch buffers and background goroutines.
+* **LazyDDL (`pkg/domain/thin.go`)**: When `run-ddl = true` and `lazy-ddl = true`, a newly hydrated keyspace starts in `ddl_state = "dormant"` with no DDL workers, owner election, `MDLCheckLoop`, or `ServerInfoSyncLoop`. On the keyspace's first DDL statement, `AcquireThinDDL` / `EnsureThinDDLStarted` starts `ddl.Start(ddl.Normal, sysCtxPool)` (a lazy `cap=64`, `30s` idle `ResourcePool`), transitioning to `"active"`. After `ddl-idle-timeout` with zero active DDL ops, `SleepThinDDLIfIdle` cancels the etcd owner campaign (`"sleeping"`), and any later DDL seamlessly re-campaigns.
+* **LazyStats (`pkg/domain/thin.go`, `pkg/planner/core/stats/`)**: On first CBO compilation of an uncached user table, `EnsureThinTableStatsLoaded` performs singleflight table-stats loading (`sh.InitStats` with a 5 s timeout) and `EnsureThinStatsItemsLoaded` synchronously loads missing column/index histograms inline (`LoadItemsInline`), bypassing global `AsyncLoadHistogramNeededItems`. Un-analyzed tables/items are negatively cached for `thinStatsRetryInterval` (5 m) to avoid repeated TiKV round-trips.
+* **Shared Isolated `CoprCache` and `InstancePlanCache`**:
+  * `pkg/store/copr/store.go` and `coprocessor_cache.go`: A single process-wide `coprCache` (`sharedCoprCacheRef`, sized by `SharedCoprCacheMB`) namespaces keys via `coprCacheBuildKeyWithKeyspace(keyspaceID, copReq)` using a 5-byte `[0xFF, keyspaceID_le32]` tag.
+  * `pkg/planner/core/plan_cache_instance.go`: `NewScopedInstancePlanCache` shares a single `sharedMultiKSPlanCache` (`SharedPlanCacheMB`, 1 eviction goroutine when >= 1 keyspace is hydrated, 0 at idle) and tags every entry with `ThinPlanCachePrefix()` (`storeUUID\0keyspaceID\0keyspace\0`) so deleted-and-recreated keyspaces never collide and eviction removes only that keyspace's entries.
+
+### Noisy-Neighbor Guardrails and Intra-Tenant Admission
+
+To prevent a single heavy analytical tenant from starving co-hosted OLTP tenants (`pkg/domain/thin.go`, `pkg/session/thin.go`):
+
+1. **Memory Blast-Radius Containment**: Each session applies `PerQueryMemQuotaMB` (default 64 MiB) unless overridden, and attaches its statement `MemTracker` to the keyspace's aggregate `ksMemTracker` (`PerKeyspaceMemQuotaMB`, default 256 MiB). Exceeding the tenant aggregate fires `keyspaceMemExceedAction` (`ErrMemoryExceedForInstance`, Error 8175), canceling only the allocating query without impacting other keyspaces.
+2. **Intra-Tenant Fast vs. Heavy Concurrency Admission**: `classifyThinQuery` categorizes each statement into:
+   * **Bypass (`guard=false`)**: `BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `USE`, `DEALLOCATE`, `KILL`, `PREPARE` (and restricted internal SQL) so in-flight transactions can always commit or roll back without deadlocking.
+   * **Fast OLTP (`guard=true, heavy=false`)**: `SHOW`, `EXPLAIN`, single-table point lookups, and simple DML without subqueries, using dedicated fast headroom reserved above `PerKeyspaceMaxConcurrency`.
+   * **Heavy Analytical (`guard=true, heavy=true`)**: joins, aggregations, `GROUP BY`/`ORDER BY`/`DISTINCT`/window functions, subqueries, and unbounded scans, bounded by `ksHeavyQuerySem` (`PerKeyspaceMaxConcurrency`, default 8).
+
+### Three-Tier System Variable Isolation and Homogeneous Admission
+
+TiDB historically stored 119+ `atomic` variables in `pkg/sessionctx/vardef/tidb_vars.go` alongside 156 `SetGlobal` hooks and 23 `INSTANCE`-scoped variables in `sysvar.go`. Multi-keyspace mode partitions system variables into three explicit tiers (`pkg/sessionctx/vardef/keyspace_vars.go`, `pkg/sessionctx/variable/variable.go`, `pkg/session/session.go`, `pkg/domain/sysvar_cache.go`):
+
+1. **Tier 1 — Dual-Scope (`GLOBAL | SESSION`) Variables**: Variables with both scopes and no `GlobalConfigName` or `ScopeInstance` (e.g., `tidb_opt_fix_control`, `tidb_partition_prune_mode`, `tidb_redact_log`). `SetGlobalSysVar` validates the value, persists it to the tenant's `mysql.global_variables`, and triggers `rebuildSysVarCache`, updating `baseSystems` for new sessions in that keyspace without executing process-global `SetGlobal` hooks.
+2. **Tier 2 — Tenant-Scoped `KeyspaceVars` (`KeyspaceScopedHook = true`)**: Database-level `GLOBAL` controls moved into per-keyspace `vardef.KeyspaceVars` (~40+ atomic fields, <1.5 KiB per keyspace, including `RestrictedReadOnly`, `SuperReadOnly`, `EnableForeignKey`, `EnableCheckConstraint`, `EnableFastCreateTable`, `DDLReorgMaxWriteSpeed`, `SchemaVersionCacheLimit`, `TableCacheLease`, `PagingSizeBytes`, `EnableBindingUsage`, `Analyze*`/`StatsLoad*`, `GlobalSlowLogRules`, `MaxPreparedStmtCountValue`, password validation/history policy, and cloud TTL/Auto-Analyze parameters). `SessionVars` carries a pointer to its Domain's `KeyspaceVars` (`DefaultKeyspaceVars()` in single-tenant mode), and `rebuildSysVarCache` runs `SetGlobal` hooks only when `sv.KeyspaceScopedHook` is true.
+3. **Tier 3 — Pod-Level / PD Global Variables (Fail-Closed)**: `ScopeInstance` variables (e.g., `tidb_server_memory_limit`, `max_connections`), PD `GlobalConfigName` variables (`tidb_enable_top_sql`, `tidb_source_id`), and unmigrated process-global hooks fail `AllowThinGlobalWrite()`. `SET GLOBAL` and `SET INSTANCE` reject modifications from tenant SQL with `ErrSpecificAccessDenied`.
+
+**Homogeneous Admission Fences (`pkg/session/thin.go`)**: Because `new_collation_enabled` and `tidb_enable_metadata_lock` affect process-wide codec/charset registries, `checkAndInitThinMDL` and `validateAndInitThinSystemDBBaseline` verify on cold hydration that the keyspace's persisted settings match the `PodRuntime` baseline (`MDL=true`, `podNewCollation`). Legacy heterogeneous keyspaces are rejected (fail-closed) with an explicit error directing routing to a dedicated Pod, never mutating process-wide state.
+
+### External Workload Coordination and DXF Offload
+
+* **External Workload (`pkg/multiks/manager.go`, `pkg/extworkload/`)**: When `deploymode.IsStarter()` and `[external-workload] enable = true`, `initStoreExternalWorkloadManager` attaches a per-keyspace `extworkload.Manager` initialized with the keyspace's `keyspacepb.KeyspaceMeta` (stamping `KeyspaceID` and `KeyspaceName` on gRPC headers) and calls `InitializeGCV2` (`initThinExternalWorkloadGCV2`). TTL table registration/deletion, Auto-Analyze, and GCV2 scheduling are thereby offloaded per tenant to the external workload controller.
+* **DXF Offload & Thin Pool `IMPORT INTO` Guardrail (`pkg/executor/import_into.go`)**: Heavy distributed execution (`DXF`) runs in the NextGen `SYSTEM` keyspace rather than inside stateless Starter frontend pool Pods (`StartThin` omits `InitDistTaskLoop`). Both `ImportIntoExec.Next` and `ImportIntoActionExec.Next` (`CANCEL IMPORT JOB`) fail fast with `ErrNotSupportedYet` when `InMultiKSThinMode` is true, preventing orphaned `mysql.tidb_import_jobs` records or indefinite waits for absent local DXF workers.
+
+### Global-State Elimination and Diagnostic Table Isolation
+
+#### Serving-Path Global-State Elimination
+
+All non-test uses of `config.GetGlobalKeyspaceName()`, `keyspace.GetKeyspaceNameBySettings()`, and `keyspace.GetKeyspaceNameBytesBySettings()` on serving, observability, auth, DDL, and gateway paths are replaced with explicit context/store resolution:
+
+* **Explicit Store/Codec Helpers (`pkg/kv/utils.go`, `pkg/keyspace/username_policy.go`)**: `kv.StoreKeyspaceName(store)`, `kv.StoreKeyspaceInfo(store)`, and `kv.StoreKeyspaceBytes(store)` resolve tenant identity directly from `kv.Storage` and its API v2 codec (without introducing a `pkg/keyspace` -> `pkg/kv` import cycle). `keyspace.GetUsernamePolicyForKeyspace(keyspaceName)` parameterizes Starter `<keyspace>.<user>` validation per tenant.
+* **Call-Site Migration**: Statement summary/slow-log recording (`pkg/executor/adapter.go`, `adapter_slow_log.go`), TiFlash system table queries (`infoschema_reader.go`), MySQL handshake/kill/prefetch (`pkg/server/conn.go`, `server.go`), user/privilege DDL (`simple.go`, `grant.go`, `revoke.go`), `ResourceGroupTagger` (`stmtctx.go`, `select.go`, `ddl/job_worker.go`), `ServerInfo.Keyspace` (`serverinfo.WithKeyspace` in `infosync` and `crossks`), DDL task keys (`ddl/index.go`, `dxf/importinto/taskkey/`), `GenKeyExistsErr` key-prefix inspection (`ddl/util/util.go`), `IMPORT INTO` S3 external ID (`planbuilder.go`), `GetDXFSvcTaskMgr` (`dxf/framework/storage/task_table.go`), and skipping single-tenant `setupAutoIDService` when `multiKSDriver != nil` (`pkg/server/http_status.go`). Process-level startup (`cmd/tidb-server/main.go`, `pkg/standby/`, `starter_bootstrap_file.go`) retains settings-based helpers exclusively for single-tenant mode.
+
+#### Per-Keyspace Diagnostic Table Isolation
+
+When `SessionVars.InMultiKSThinMode` is true, in-memory and log-backed diagnostic tables filter strictly by `kv.StoreKeyspaceName(sctx.GetStore())` for both local and `CLUSTER_*` views:
+
+* **`STATEMENTS_SUMMARY` / `_HISTORY` / `_EVICTED` (v1 & v2, `pkg/util/stmtsummary/`, `pkg/executor/stmtsummary.go`)**: `StmtDigestKey.InitWithKeyspace` appends length-prefixed `user` and `keyspaceName` so identical SQL digests across tenants never collide. Evicted buckets are partitioned per keyspace (`otherByKS` in v1, `evictedByKS` in v2 with `KeyspaceName` persisted on rotated history records in `v2/logger.go`), and `stmtSummaryRetriever` / `stmtSummaryRetrieverV2` install `SetKeyspaceFilter(ksName)` even when `PROCESS` privilege is present.
+* **`SLOW_QUERY` (`pkg/executor/slow_query.go`, `slow_query_cache.go`)**: Slow-log entries emit `# Keyspace_name` and `# Keyspace_ID`. `slowLogChecker.hasKeyspaceAccess` fails closed during `parseLog` (rejecting both mismatched and untagged entries), and `slowQueryKeyOfKeyspace` namespaces the `IN_MEMORY_ORIGINAL_QUERY` plaintext cache by keyspace.
+* **`DEADLOCKS` (`pkg/util/deadlockhistory/`, `pkg/executor/select.go`, `infoschema_reader.go`)**: `DeadlockRecord.KeyspaceName` is stamped in `lockCtx.OnDeadlock` and filtered via `GetAllForKeyspace(ksName)` in `deadlocksTableRetriever`.
+* **`TRX_SUMMARY` (`pkg/session/txninfo/`, `pkg/session/txn.go`, `session.go`, `infoschema_reader.go`)**: `LazyTxn` preserves `TxnInfo.KeyspaceName` across `resetTxnInfo`, `TrxHistoryRecorder` keys its LRU map by `trxSummaryKey{keyspaceName, trxDigest}` to avoid digest collisions, and `setDataForTrxSummary` calls `DumpTrxSummaryForKeyspace(ksName)`.
+
+### Two-Tier Promotion Between Shared Pool and Dedicated Pods
+
+Because every tenant in Tier 1 already stores its data in an isolated TiKV API v2 keyspace, promoting a heavy or heterogeneous tenant to Tier 2 requires **zero data migration**:
+
+1. **Tier 1 (Shared Multi-KS Thin Pool)** handles free, low-load, and bursty agent workspaces with ~100x compute/memory savings and 13–70 ms cold wake.
+2. **Tier 2 (Dedicated Light TiDB Pod)** activates on demand from Starter's `--standby` pool (~279 ms) when a tenant crosses sustained QPS/memory thresholds, requires restricted `SET GLOBAL`/`SET INSTANCE` knobs, or uses heterogeneous collation/MDL.
+3. **Seamless Connection Handoff**: TiProxy migrates active client sessions to Tier 2 using Starter's `AuthTiDBSessionToken` (`pkg/sessionctx/sessionstates/session_token.go`, 8-hour token lifetime) without dropping client connections; Tier 1 subsequently evicts the idle `TenantRuntime` via `IdleTimeout`.
+
+### Compatibility Checklist
+
+* **SQL Features & Optimizer**: Compatible with partitioned tables, clustered indexes, foreign keys, check constraints, async commit / 1PC, plan cache (`NewScopedInstancePlanCache`), Coprocessor cache, and per-keyspace optimizer bindings (`thinBindingCache`).
+* **DDL & Metadata**: Full online DDL (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `ADD INDEX`, TTL tables) supported inside hydrated keyspaces when `run-ddl = true`, with lazy worker activation/sleep.
+* **External Components**: Requires TiKV/PD API v2 (`api-version = 2`); integrates with TiProxy (`connect_attrs["keyspace"]` + `AuthTiDBSessionToken`) and Starter's `extworkload` controller.
+* **Upgrade / Downgrade**: All metadata persists inside each keyspace's standard `mysql.*` system tables and TiKV keyspace meta. Any tenant keyspace can move between Tier-1 pool Pods and Tier-2 single-tenant Starter Pods without schema or storage conversion; legacy keyspaces with `MDL=OFF` or mismatched `new_collation_enabled` are gated to Tier-2 Pods.
+
+## Test Design
+
+### Functional Tests
+
+* **Transport & Etcd Sharing (`pkg/store/driver/shared_transport_test.go`, `pkg/store/etcd_test.go`)**: Verify `keyspaceCodecClient` metadata/codec isolation, `nonClosingPDClient`, borrowed etcd view non-closing semantics, and `sharedEtcdWatchDemux` prefix stripping and unsubscribe cleanup.
+* **Lifecycle & Concurrency (`pkg/multiks/manager_test.go`, `robustness_test.go`, `fuzz_and_audit_test.go`)**: Verify singleflight hydration, canceled handshake isolation, eviction-vs-rehydration serialization, TTL and LRU eviction, `LazyDDL` dormant/active/sleeping/wake transitions, `AcquireHydratedForRPC` fail-closed routing, `classifyThinQuery` fast/heavy separation, and bounded cache eviction.
+* **Protocol, Policy & Diagnostics (`pkg/server/driver_multiks_test.go`, `pkg/keyspace/keyspace_test.go`, `pkg/util/stmtsummary/`, `pkg/util/deadlockhistory/`, `pkg/session/txninfo/`, `pkg/executor/`)**: Verify `<ks>.<user>` and `connect_attrs["keyspace"]` routing, per-keyspace username prefix validation, per-keyspace `STATEMENTS_SUMMARY*` (v1/v2), `SLOW_QUERY`, `DEADLOCKS`, `TRX_SUMMARY`, and `IMPORT INTO` fail-fast behavior.
+
+### Scenario Tests
+
+* **Mirror-Keyspace Isolation Suite (`pkg/multiks/mirror_isolation_test.go`)**: Co-hosts `ks_alpha` and `ks_beta` in one `PodRuntime` with identical database/table names, opposite Tier-1/Tier-2 `SET GLOBAL` settings, concurrent DDL/DML, eviction + weak-pointer GC leak verification, heterogeneous `MDL=OFF` / collation fail-closed admission, Pod-scoped `SET GLOBAL` / `SET INSTANCE` rejection, and `extworkload` isolation.
+* **End-to-End Live Cluster Suite (`tests/realtikvtest/startertest/multiks_external_test.go`, `TestExternalStarterMultiKS`)**: Runs against a live NextGen PD + CSE TiKV + `tikv-worker` + MinIO cluster with an in-process mock `ExternalWorkloadControllerServer`, validating Starter-only gating, single-port multi-tenant routing, shared transport FD stability, concurrent DDL/DML isolation, `LazyDDL` state transitions, `KeyspaceVars` + diagnostic isolation + `IMPORT INTO` fail-fast, per-tenant `extworkload` gRPC headers (`Ping`, `RegisterTTLTask`, `DeleteTTLTableInfo`), and LRU/TTL eviction + cold re-hydration data durability.
+
+### Compatibility Tests
+
+* Verify both Classic (`-tags intest`) and NextGen (`-tags nextgen`, `NEXT_GEN=1`) compilation and test suites, with `-race` enabled across `pkg/multiks`, `pkg/keyspace`, `pkg/util/stmtsummary`, `pkg/util/deadlockhistory`, and `pkg/session/txninfo`.
+* Verify single-tenant Classic, Dedicated, and Starter non-multi-keyspace paths remain unchanged when `[multi-keyspace] enabled = false`.
+
+### Benchmark Tests
+
+Measured against live local API v2 PD + TiKV clusters:
+
+1. **In-Process Thin Runtime Scalability (`N = 1..100` keyspaces)**:
+   * `N=100`: **+1.21 MB/KS `RssAnon`** (+0.62 MB/KS `HeapAlloc`), **+0 goroutines/KS**, **~0 mC/KS idle CPU**, **13.3 ms** mean cold wake, and **99.5% heap reclamation** (zero leaks) after eviction.
+2. **20-Keyspace Phase 1 vs. Phase 2 Comparison (1 conn/KS)**:
+   * Cold-wake + first SQL: **69.89 ms avg** (P50 69.04 ms, P99 75.06 ms).
+   * Live `HeapAlloc`: **2.75 MB/KS** (DDL dormant) / **3.16 MB/KS** (all 20 DDL active), down 39–47% from Phase 1.
+   * Idle CPU: **0.67 mC/KS** (DDL dormant) / **2.50 mC/KS** (all 20 DDL active), down 35–77%.
+   * Mixed workload throughput: **1,612.5 QPS**, 0 errors.
+3. **50-Keyspace High-Density Stress Test (50 KS + 100 Connections on One Process)**:
+   * Steady state (DDL dormant): **113.36 MB `HeapAlloc` (1.81 MB/KS incl. 2 conns)**, **40.00 mC idle CPU (0.60 mC/KS)**, **127 FDs** (100 client + 27 shared backend FDs).
+   * Peak throughput: **11,085 QPS** (111,793 ops, **0 errors**).
+   * Idle connection footprint: **249 KB per idle connection + session**; 50/50 TTL eviction completed in 3.01 s returning to 165 goroutines and 27 FDs.
+4. **20-Keyspace Phase 3 Guardrail A/B Benchmark (`max-procs=4`, 19 light tenants + 16x heavy JOIN storm)**:
+   * Light-tenant throughput under storm: **3,714.1 QPS / P99 15.84 ms** (vs. 1,272.1 QPS / P99 45.94 ms unguarded — **2.92x QPS, 2.90x lower P99**).
+   * Storm peak memory: **212.9 MB heap / 875.8 MB RSS** (down 74% heap / 33% RSS).
+   * Pathological ~140 MB `GROUP_CONCAT` OOM query: **100% contained (`Error 8175`)** with zero impact on co-hosted tenants.
+   * Shared `CoprCache` warm scan: 17.80 ms -> **1.49 ms** (**18.4x speedup**, 100% keyspace-isolated); steady post-workload idle density: **2.87 MB/KS**.
+
+## Impacts & Risks
+
+* **Impacts**:
+  * Reduces compute and memory footprint for sparse/agentic multi-tenant deployments by two orders of magnitude while preserving physical keyspace isolation and sub-100 ms cold wake.
+  * Establishes explicit `PodRuntime` / `TenantRuntime` boundaries and per-keyspace `KeyspaceVars`, eliminating process-global configuration bleed across co-hosted tenants.
+* **Risks & Mitigations**:
+  * **Incomplete global-state isolation**: Any un-audited package-level mutable state could leak across tenants. *Mitigation*: Fail-closed `AllowThinGlobalWrite()`, `AcquireHydratedForRPC`, and `MirrorKeyspace` automated cross-tenant isolation tests.
+  * **Per-keyspace CPU scheduling fairness**: Go's runtime schedules goroutines uniformly across a shared process; a tenant saturating all `GOMAXPROCS` cores can still increase tail latency for neighbors despite `PerKeyspaceMaxConcurrency`. *Mitigation*: Intra-tenant fast/heavy query admission, bounded operator concurrency, and Tier-2 promotion via TiProxy for sustained heavy tenants.
+  * **Storage capacity / hot-region skew**: Co-hosting many keyspaces shares underlying PD/TiKV clusters; storage-layer hotspots require standard TiKV scheduling and Tier-2 compute isolation.
+  * **Cold bootstrap latency for brand-new keyspaces**: First-ever SQL bootstrap remains ~2.3–2.5 s when initializing `mysql.*` tables from scratch (mitigated operationally via a pre-bootstrapped keyspace warm pool).
+
+## Investigation & Alternatives
+
+* **0.1C / 160–256 MB Single-Tenant Micro-Pods**: Rejected as the primary tier due to Linux CFS 10 ms/100 ms throttling (30x DML P99 regression, 9x slower startup, OOM kills at 160 MB) and $O(N_{\text{awake}})$ baseline memory overhead. Retained as **Tier 2** using burstable CPU limits for promoted heavy tenants.
+* **Single-Keyspace Logical Multi-Tenancy (`DATABASE`-per-tenant)**: Rejected as the long-term architecture because shared DDL queues degraded 8-way concurrent DDL by 3x, namespace collisions broke `CREATE DATABASE` semantics, and tenants lost independent keyspace branching, PITR, GC, and zero-copy Tier-2 promotion.
+* **Naive Multi-`Domain` with Separate `TiKVDriver`s**: Rejected because unshared `pd.Client`/`RPCClient`/etcd pools cost +38 goroutines and +1.77 MB per keyspace and hit DXF/infosync/vardef singleton conflicts.
+* **External DDL Worker Service (`run-ddl = false`)**: Supported as a configuration mode (`RunDDL = false`) if operators later wish to offload all lightweight DDL execution out of frontend pool Pods; `LazyDDL` (`run-ddl = true, lazy-ddl = true`) provides equivalent zero-idle-overhead DDL inside the Pod with immediate SQL compatibility.
+
+## Unresolved Questions
+
+1. **Pre-bootstrapped Keyspace Pool & CSE Snapshot Cloning**: Should sub-100 ms new-tenant provisioning rely on a control-plane pool of pre-bootstrapped blank keyspaces (re-keyed via `starter_bootstrap_file`), or storage-layer copy-on-write cloning in NextGen CSE?
+2. **Process-Wide CPU / RU Fair Scheduling**: Beyond `PerKeyspaceMaxConcurrency` semaphores, should TiDB integrate per-keyspace RU/goroutine CPU-time accounting inside the shared pool before triggering automatic Tier-2 promotion?
+3. **Auto-Promotion Thresholds in TiProxy**: What exact telemetry signals (`MemConsumedBytes`, `ActiveQueries`, `RejectedQueries`, CPU time, or restricted `SET GLOBAL` errors) should drive automated Tier-1 to Tier-2 promotion policies?

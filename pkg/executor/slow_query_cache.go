@@ -43,9 +43,10 @@ const (
 // shortened to 10 characters. The three fields are the same ones written to
 // the slow log, so a later read can find the row again.
 type slowQueryKey struct {
-	txnStartTS uint64
-	queryTime  float64
-	digest     string
+	txnStartTS   uint64
+	queryTime    float64
+	digest       string
+	keyspaceName string
 }
 
 // slowQuery is one cached slow query. Only the unredacted SQL is retained;
@@ -354,7 +355,7 @@ func (c *slowQueryCache) getReplacementDelta(index int, key slowQueryKey, sql st
 // the key's digest bytes. unsafe.Sizeof includes the key fields and string
 // headers stored inline in the struct.
 func getSlowQueryValueMemUsage(key slowQueryKey, sql string) int64 {
-	return slowQueryStructSize + int64(len(sql)) + int64(len(key.digest))
+	return slowQueryStructSize + int64(len(sql)) + int64(len(key.digest)) + int64(len(key.keyspaceName))
 }
 
 func (c *slowQueryCache) advanceWritePos() {
@@ -367,10 +368,14 @@ func (c *slowQueryCache) advanceWritePos() {
 var slowQueryStructSize = int64(unsafe.Sizeof(slowQuery{}))
 
 func slowQueryKeyOf(txnStartTS uint64, queryTime float64, digest string) slowQueryKey {
+	return slowQueryKeyOfKeyspace(txnStartTS, queryTime, digest, "")
+}
+
+func slowQueryKeyOfKeyspace(txnStartTS uint64, queryTime float64, digest, keyspaceName string) slowQueryKey {
 	if len(digest) > 10 {
 		digest = digest[:10]
 	}
-	return slowQueryKey{txnStartTS: txnStartTS, queryTime: queryTime, digest: digest}
+	return slowQueryKey{txnStartTS: txnStartTS, queryTime: queryTime, digest: digest, keyspaceName: keyspaceName}
 }
 
 // slowQueryTimeKey converts a duration to the Query_time value written in the

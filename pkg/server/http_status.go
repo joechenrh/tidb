@@ -670,8 +670,7 @@ func (s *Server) startHTTPServer() {
 }
 
 // setupAutoIDService initializes and registers the AutoID service for TiKV stores
-func (s *Server) setupAutoIDService(grpcServer *grpc.Server) {
-	keyspaceName := config.GetGlobalKeyspaceName()
+func (s *Server) setupAutoIDService(grpcServer *grpc.Server, keyspaceName string) {
 
 	var fullPath string
 	if keyspaceName == "" {
@@ -731,8 +730,12 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 	}
 	grpcServer := NewRPCServerWithDomainResolver(s.cfg, s.dom, s, domResolver)
 	service.RegisterChannelzServiceToServer(grpcServer)
-	if s.cfg.Store == config.StoreTypeTiKV {
-		s.setupAutoIDService(grpcServer)
+	if s.cfg.Store == config.StoreTypeTiKV && s.multiKSDriver == nil {
+		keyspaceName := config.GetGlobalKeyspaceName()
+		if s.dom != nil {
+			keyspaceName = kv.StoreKeyspaceName(s.dom.Store())
+		}
+		s.setupAutoIDService(grpcServer, keyspaceName)
 	}
 
 	s.statusServer.Store(statusServer)

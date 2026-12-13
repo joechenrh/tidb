@@ -96,3 +96,47 @@ func IsUserKS(store Storage) bool {
 func IsSystemKS(store Storage) bool {
 	return kerneltype.IsNextGen() && store.GetKeyspace() == keyspace.System
 }
+
+// StoreKeyspaceName returns the logical or API-v2 keyspace name of store,
+// or "" if store is nil or unscoped.
+func StoreKeyspaceName(store Storage) string {
+	if store == nil {
+		return ""
+	}
+	return store.GetKeyspace()
+}
+
+// StoreKeyspaceInfo returns the keyspace name and numeric API-v2 keyspace ID
+// from store. When store uses a V1 codec (e.g. mockstore in classic tests),
+// id is 0 while name preserves store.GetKeyspace().
+func StoreKeyspaceInfo(store Storage) (name string, id uint32) {
+	if store == nil {
+		return "", 0
+	}
+	name = store.GetKeyspace()
+	if name != "" {
+		if codec := store.GetCodec(); codec != nil && len(codec.GetKeyspace()) > 0 {
+			id = uint32(codec.GetKeyspaceID())
+		}
+	}
+	return name, id
+}
+
+// StoreKeyspaceBytes returns the keyspace name bytes for resource group tagging
+// and TopSQL when store is keyspace-scoped, or nil if store is nil or unscoped.
+func StoreKeyspaceBytes(store Storage) []byte {
+	if store == nil {
+		return nil
+	}
+	name := store.GetKeyspace()
+	if name == "" {
+		return nil
+	}
+	if kerneltype.IsNextGen() {
+		return []byte(name)
+	}
+	if codec := store.GetCodec(); codec != nil && len(codec.GetKeyspace()) > 0 {
+		return []byte(name)
+	}
+	return nil
+}

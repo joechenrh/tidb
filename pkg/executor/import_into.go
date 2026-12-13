@@ -111,6 +111,9 @@ func (e *ImportIntoExec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 		// need to return an empty req to indicate all results have been written
 		return nil
 	}
+	if e.userSctx.GetSessionVars().InMultiKSThinMode {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("IMPORT INTO in multi-keyspace thin pool mode (local DXF scheduler/executor loops are disabled)")
+	}
 	importPlan, err := NewImportPlan(ctx, e.userSctx, e.plan, e.tbl)
 	if err != nil {
 		return err
@@ -325,8 +328,12 @@ func doSubmitImportTask(ctx context.Context, plan *importer.Plan, stmt string, i
 		jobID, taskID int64
 	)
 	var runningOnUserKS bool
+	taskKS := plan.Keyspace
 	if err = taskManager.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		runningOnUserKS = kv.IsUserKS(se.GetStore())
+		if taskKS == "" {
+			taskKS = kv.StoreKeyspaceName(se.GetStore())
+		}
 		var err2 error
 		exec := se.GetSQLExecutor()
 		jobID, err2 = importer.CreateJob(ctx, exec, plan.DBName, plan.TableInfo.Name.L, plan.TableInfo.ID,
@@ -345,7 +352,7 @@ func doSubmitImportTask(ctx context.Context, plan *importer.Plan, stmt string, i
 		if kerneltype.IsClassic() || kv.IsSystemKS(se.GetStore()) {
 			taskMeta.JobID = jobID
 			planCtx.SessionCtx = se
-			planCtx.TaskKey = taskkey.ForJob(jobID)
+			planCtx.TaskKey = taskkey.ForJobInKeyspace(taskKS, jobID)
 			planCtx.Keyspace = plan.Keyspace
 			if taskID, err2 = submitTask2DXF(taskMeta, extraParams, planCtx, taskManager); err2 != nil {
 				return err2
@@ -369,7 +376,7 @@ func doSubmitImportTask(ctx context.Context, plan *importer.Plan, stmt string, i
 		if err2 = dxfTaskMgr.WithNewTxn(ctx, func(se sessionctx.Context) error {
 			taskMeta.JobID = jobID
 			planCtx.SessionCtx = se
-			planCtx.TaskKey = taskkey.ForJob(jobID)
+			planCtx.TaskKey = taskkey.ForJobInKeyspace(taskKS, jobID)
 			planCtx.Keyspace = plan.Keyspace
 			var err2 error
 			if taskID, err2 = submitTask2DXF(taskMeta, extraParams, planCtx, dxfTaskMgr); err2 != nil {
@@ -525,6 +532,9 @@ var (
 // Next implements the Executor Next interface.
 func (e *ImportIntoActionExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalImportInto)
+	if e.Ctx().GetSessionVars().InMultiKSThinMode {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CANCEL IMPORT JOB in multi-keyspace thin pool mode (local DXF scheduler/executor loops are disabled)")
+	}
 
 	var hasSuperPriv bool
 	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil {

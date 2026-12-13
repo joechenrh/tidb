@@ -15,9 +15,13 @@
 package multiks_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,10 +30,12 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/multiks"
@@ -37,13 +43,20 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
+	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 func mustExecSQL(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) {
@@ -61,7 +74,14 @@ func execSQLErr(ctx context.Context, se sessionapi.Session, sql string) error {
 		return err
 	}
 	for _, r := range rs {
-		_ = r.Close()
+		_, drainErr := sqlexec.DrainRecordSet(ctx, r, 8)
+		closeErr := r.Close()
+		if drainErr != nil {
+			return drainErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
 	}
 	return nil
 }
@@ -1031,4 +1051,520 @@ func TestThinSQLRegressionBugFixes(t *testing.T) {
 	require.NoError(t, histRS[0].Close())
 	require.Len(t, histRows, 1)
 	require.Equal(t, "allLoaded", histRows[0].GetString(10))
+}
+
+type lockedSlowLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedSlowLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedSlowLogBuffer) Sync() error {
+	return nil
+}
+
+func (b *lockedSlowLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestR1KeyspaceObservabilityAndServerInfo verifies that statement summary
+// KeyspaceName/KeyspaceID, slow log # Keyspace_name/# Keyspace_ID,
+// ServerInfo.Keyspace, and keyspace-parameterized Starter username policy are
+// resolved from each tenant's Storage/Domain rather than global config.
+func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.KeyspaceName = "unrelated_global_ks"
+		conf.Instance.SlowThreshold = 0
+	})
+
+	slowBuf := &lockedSlowLogBuffer{}
+	origSlowLogger := logutil.SlowQueryLogger
+	logutil.SlowQueryLogger = zap.New(zapcore.NewCore(
+		zapcore.NewConsoleEncoder(zapcore.EncoderConfig{
+			TimeKey:          "t",
+			MessageKey:       "m",
+			ConsoleSeparator: "\n",
+			EncodeTime: func(ts time.Time, enc zapcore.PrimitiveArrayEncoder) {
+				enc.AppendString("# Time: " + ts.Format(logutil.SlowLogTimeFormat))
+			},
+		}),
+		slowBuf,
+		zapcore.WarnLevel,
+	))
+	t.Cleanup(func() {
+		logutil.SlowQueryLogger = origSlowLogger
+	})
+
+	ctx := context.Background()
+	ksIDs := map[string]uint32{
+		"ks_alpha": 101,
+		"ks_beta":  102,
+	}
+
+	pod := multiks.NewPodRuntime(
+		multiks.Config{
+			IdleTimeout: time.Hour,
+			MaxActive:   8,
+			RunDDL:      true,
+			LazyDDL:     true,
+		},
+		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			st, err := mockstore.NewMockStore(
+				mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
+				mockstore.WithPath(t.TempDir()),
+				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+					Name:     ks,
+					State:    keyspacepb.KeyspaceState_ENABLED,
+				}),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+			if err != nil {
+				_ = st.Close()
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+	)
+	defer pod.Close()
+
+	hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
+	require.NoError(t, err)
+	defer hAlpha.Release()
+	hBeta, err := pod.Manager().Acquire(ctx, "ks_beta")
+	require.NoError(t, err)
+	defer hBeta.Release()
+
+	// 1. Explicit Store keyspace helpers.
+	require.Equal(t, "", kv.StoreKeyspaceName(nil))
+	nilName, nilID := kv.StoreKeyspaceInfo(nil)
+	require.Equal(t, "", nilName)
+	require.Equal(t, uint32(0), nilID)
+	require.Nil(t, kv.StoreKeyspaceBytes(nil))
+
+	alphaName, alphaID := kv.StoreKeyspaceInfo(hAlpha.Store())
+	require.Equal(t, "ks_alpha", alphaName)
+	require.Equal(t, uint32(101), alphaID)
+	require.Equal(t, []byte("ks_alpha"), kv.StoreKeyspaceBytes(hAlpha.Store()))
+
+	betaName, betaID := kv.StoreKeyspaceInfo(hBeta.Store())
+	require.Equal(t, "ks_beta", betaName)
+	require.Equal(t, uint32(102), betaID)
+	require.Equal(t, []byte("ks_beta"), kv.StoreKeyspaceBytes(hBeta.Store()))
+
+	// 2. ServerInfo.Keyspace per tenant InfoSyncer (and empty on pod-shared InfoSyncer).
+	require.Equal(t, "ks_alpha", hAlpha.Domain().InfoSyncer().ServerInfoSyncer().GetLocalServerInfo().Keyspace)
+	require.Equal(t, "ks_beta", hBeta.Domain().InfoSyncer().ServerInfoSyncer().GetLocalServerInfo().Keyspace)
+	if podIS, err := infosync.GetInfoSyncerByKeyspace(""); err == nil {
+		require.Equal(t, "", podIS.ServerInfoSyncer().GetLocalServerInfo().Keyspace)
+	}
+
+	// 3. StmtSummary KeyspaceName/KeyspaceID and SlowLog # Keyspace_name/# Keyspace_ID.
+	rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
+	seAlpha, err := session.CreateSession(hAlpha.Store())
+	require.NoError(t, err)
+	defer seAlpha.Close()
+	require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
+	seBeta, err := session.CreateSession(hBeta.Store())
+	require.NoError(t, err)
+	defer seBeta.Close()
+	require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
+
+	require.Equal(t, "alpha_r1_probe", mustQuerySingleString(ctx, t, seAlpha, "SELECT 'alpha_r1_probe'"))
+	require.Equal(t, "beta_r1_probe", mustQuerySingleString(ctx, t, seBeta, "SELECT 'beta_r1_probe'"))
+
+	require.NotNil(t, seAlpha.GetSessionVars().CacheStmtExecInfo)
+	require.Equal(t, "ks_alpha", seAlpha.GetSessionVars().CacheStmtExecInfo.KeyspaceName)
+	require.Equal(t, uint32(101), seAlpha.GetSessionVars().CacheStmtExecInfo.KeyspaceID)
+
+	require.NotNil(t, seBeta.GetSessionVars().CacheStmtExecInfo)
+	require.Equal(t, "ks_beta", seBeta.GetSessionVars().CacheStmtExecInfo.KeyspaceName)
+	require.Equal(t, uint32(102), seBeta.GetSessionVars().CacheStmtExecInfo.KeyspaceID)
+
+	slowText := slowBuf.String()
+	require.Contains(t, slowText, "# Keyspace_name: ks_alpha\n# Keyspace_ID: 101")
+	require.Contains(t, slowText, "# Keyspace_name: ks_beta\n# Keyspace_ID: 102")
+
+	// 4. Starter username policy isolation on SQL user management.
+	if kerneltype.IsNextGen() {
+		origMode := deploymode.Get()
+		t.Cleanup(func() {
+			require.NoError(t, deploymode.Set(origMode))
+		})
+		require.NoError(t, deploymode.Set(deploymode.Starter))
+
+		require.Error(t, execSQLErr(ctx, seAlpha, "CREATE USER 'ks_beta.only'@'%'"))
+		mustExecSQL(ctx, t, seAlpha, "CREATE USER 'ks_alpha.only'@'%'")
+		mustExecSQL(ctx, t, seBeta, "CREATE USER 'ks_beta.only'@'%'")
+		require.Empty(t, keyspace.GetUsernamePolicyForKeyspace("ks_alpha").ValidateUsername("ks_alpha.only"))
+		require.Error(t, keyspace.GetUsernamePolicyForKeyspace("ks_alpha").ValidateUsername("ks_beta.only"))
+	}
+}
+
+func mustQueryAllRowsStrings(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) [][]string {
+	t.Helper()
+	rs, err := se.Execute(ctx, sql)
+	require.NoError(t, err, "SQL failed: %s", sql)
+	require.Len(t, rs, 1)
+	defer func() { _ = rs[0].Close() }()
+	fields := rs[0].Fields()
+	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 32)
+	require.NoError(t, err)
+	out := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		cols := make([]string, len(fields))
+		for i := range fields {
+			d := r.GetDatum(i, &fields[i].Column.FieldType)
+			if d.IsNull() {
+				cols[i] = "<nil>"
+				continue
+			}
+			s, err := d.ToString()
+			require.NoError(t, err)
+			cols[i] = s
+		}
+		out = append(out, cols)
+	}
+	return out
+}
+
+// TestR2DiagnosticTableIsolationAndImportIntoGuardrail verifies dual-tenant
+// isolation on process-wide diagnostic tables (STATEMENTS_SUMMARY* v1/v2,
+// SLOW_QUERY, DEADLOCKS, TRX_SUMMARY) and fail-fast IMPORT INTO rejection in
+// Thin Multi-Keyspace Pool mode.
+func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	origCfg := *config.GetGlobalConfig()
+	t.Cleanup(func() {
+		cfg := origCfg
+		config.StoreGlobalConfig(&cfg)
+	})
+
+	slowBuf := &lockedSlowLogBuffer{}
+	origSlowLogger := logutil.SlowQueryLogger
+	logutil.SlowQueryLogger = zap.New(zapcore.NewCore(
+		zapcore.NewConsoleEncoder(zapcore.EncoderConfig{
+			TimeKey:          "t",
+			MessageKey:       "m",
+			ConsoleSeparator: "\n",
+			EncodeTime: func(ts time.Time, enc zapcore.PrimitiveArrayEncoder) {
+				enc.AppendString("# Time: " + ts.Format(logutil.SlowLogTimeFormat))
+			},
+		}),
+		slowBuf,
+		zapcore.WarnLevel,
+	))
+	t.Cleanup(func() {
+		logutil.SlowQueryLogger = origSlowLogger
+	})
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Instance.SlowThreshold = 0
+	})
+
+	ctx := context.Background()
+	ksIDs := map[string]uint32{
+		"ks_alpha": 601,
+		"ks_beta":  602,
+	}
+
+	newTestPod := func() *multiks.PodRuntime {
+		return multiks.NewPodRuntime(
+			multiks.Config{
+				IdleTimeout: time.Hour,
+				MaxActive:   8,
+				RunDDL:      true,
+				LazyDDL:     true,
+			},
+			multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+				st, err := mockstore.NewMockStore(
+					mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
+					mockstore.WithPath(t.TempDir()),
+					mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+						Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+						Name:     ks,
+						State:    keyspacepb.KeyspaceState_ENABLED,
+					}),
+				)
+				if err != nil {
+					return nil, nil, err
+				}
+				dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+				if err != nil {
+					_ = st.Close()
+					return nil, nil, err
+				}
+				return st, dom, nil
+			}),
+		)
+	}
+
+	t.Run("v1_slow_query_deadlocks_trx_summary_import_into", func(t *testing.T) {
+		pod := newTestPod()
+		defer pod.Close()
+
+		hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
+		require.NoError(t, err)
+		defer hAlpha.Release()
+		hBeta, err := pod.Manager().Acquire(ctx, "ks_beta")
+		require.NoError(t, err)
+		defer hBeta.Release()
+
+		rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
+		seAlpha, err := session.CreateSession(hAlpha.Store())
+		require.NoError(t, err)
+		defer seAlpha.Close()
+		require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
+		require.True(t, seAlpha.GetSessionVars().InMultiKSThinMode)
+
+		seBeta, err := session.CreateSession(hBeta.Store())
+		require.NoError(t, err)
+		defer seBeta.Close()
+		require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
+		require.True(t, seBeta.GetSessionVars().InMultiKSThinMode)
+
+		mustExecSQL(ctx, t, seAlpha, "CREATE DATABASE r2_db")
+		mustExecSQL(ctx, t, seAlpha, "CREATE TABLE r2_db.t (id INT PRIMARY KEY, v VARCHAR(32))")
+		mustExecSQL(ctx, t, seBeta, "CREATE DATABASE r2_db")
+		mustExecSQL(ctx, t, seBeta, "CREATE TABLE r2_db.t (id INT PRIMARY KEY, v VARCHAR(32))")
+
+		// 1. STATEMENTS_SUMMARY* (v1 in-memory + eviction isolation).
+		require.NoError(t, stmtsummary.StmtSummaryByDigestMap.SetMaxStmtCount(3))
+		t.Cleanup(func() {
+			_ = stmtsummary.StmtSummaryByDigestMap.SetMaxStmtCount(3000)
+			stmtsummary.StmtSummaryByDigestMap.Clear()
+		})
+		stmtsummary.StmtSummaryByDigestMap.Clear()
+
+		mustExecSQL(ctx, t, seAlpha, "SELECT 'alpha_evict_1'")
+		mustExecSQL(ctx, t, seAlpha, "SELECT * FROM r2_db.t WHERE id = 1")
+		mustExecSQL(ctx, t, seAlpha, "SELECT COUNT(*) FROM r2_db.t")
+		mustExecSQL(ctx, t, seAlpha, "SELECT MAX(id) FROM r2_db.t") // evicts alpha_evict_1 (ks_alpha)
+		mustExecSQL(ctx, t, seBeta, "SELECT 'beta_only_probe'")    // evicts ks_alpha WHERE id = 1
+
+		// Query from seBeta first so ks_beta's entry stays un-evicted; every evicted digest belongs to ks_alpha.
+		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
+		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY_EVICTED"))
+		require.NotEmpty(t, mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
+
+		betaSumRows := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY")
+		for _, r := range betaSumRows {
+			require.NotContains(t, r[0], "alpha_evict")
+			require.NotContains(t, r[0], "r2_db")
+		}
+		alphaSumRows := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY")
+		for _, r := range alphaSumRows {
+			require.NotContains(t, r[0], "beta_only_probe")
+		}
+
+		// 2. SLOW_QUERY isolation (tenant-scoped slow logs + fail-closed on unscoped blocks).
+		mustExecSQL(ctx, t, seAlpha, "SELECT 'slow_alpha_secret'")
+		mustExecSQL(ctx, t, seBeta, "SELECT 'slow_beta_secret'")
+		slowFile := filepath.Join(t.TempDir(), "tidb-slow.log")
+		unscopedBlock := "# Time: 2026-01-01T00:00:00.000000Z\n# Query_time: 1.0\nselect 'unscoped_secret';\n"
+		require.NoError(t, os.WriteFile(slowFile, []byte(slowBuf.String()+unscopedBlock), 0o600))
+
+		seAlpha.GetSessionVars().SlowQueryFile = slowFile
+		seBeta.GetSessionVars().SlowQueryFile = slowFile
+
+		alphaSlowRows := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT Query FROM INFORMATION_SCHEMA.SLOW_QUERY ORDER BY Time DESC LIMIT 5")
+		require.NotEmpty(t, alphaSlowRows)
+		for _, r := range alphaSlowRows {
+			require.NotContains(t, r[0], "slow_beta_secret")
+			require.NotContains(t, r[0], "unscoped_secret")
+		}
+		betaSlowRows := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT Query FROM INFORMATION_SCHEMA.SLOW_QUERY")
+		require.NotEmpty(t, betaSlowRows)
+		for _, r := range betaSlowRows {
+			require.NotContains(t, r[0], "slow_alpha_secret")
+			require.NotContains(t, r[0], "unscoped_secret")
+		}
+
+		// 3. DEADLOCKS isolation.
+		deadlockhistory.GlobalDeadlockHistory.Clear()
+		deadlockhistory.GlobalDeadlockHistory.Resize(10)
+		t.Cleanup(func() {
+			deadlockhistory.GlobalDeadlockHistory.Clear()
+			deadlockhistory.GlobalDeadlockHistory.Resize(0)
+		})
+		deadlockhistory.GlobalDeadlockHistory.Push(&deadlockhistory.DeadlockRecord{
+			OccurTime:    time.Now(),
+			KeyspaceName: "ks_alpha",
+			WaitChain:    []deadlockhistory.WaitChainItem{{TryLockTxn: 111, TxnHoldingLock: 112}},
+		})
+		deadlockhistory.GlobalDeadlockHistory.Push(&deadlockhistory.DeadlockRecord{
+			OccurTime:    time.Now(),
+			KeyspaceName: "ks_beta",
+			WaitChain:    []deadlockhistory.WaitChainItem{{TryLockTxn: 221, TxnHoldingLock: 222}},
+		})
+		alphaDL := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT TRY_LOCK_TRX_ID FROM INFORMATION_SCHEMA.DEADLOCKS")
+		require.Equal(t, [][]string{{"111"}}, alphaDL)
+		betaDL := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT TRY_LOCK_TRX_ID FROM INFORMATION_SCHEMA.DEADLOCKS")
+		require.Equal(t, [][]string{{"221"}}, betaDL)
+
+		// 4. TRX_SUMMARY isolation across multiple transactions (resetTxnInfo / changeToInvalid).
+		txninfo.Recorder.Clean()
+		txninfo.Recorder.ResizeSummaries(16)
+		txninfo.Recorder.SetMinDuration(0)
+		t.Cleanup(func() {
+			txninfo.Recorder.Clean()
+			txninfo.Recorder.ResizeSummaries(0)
+			txninfo.Recorder.SetMinDuration(time.Second)
+		})
+
+		mustExecSQL(ctx, t, seAlpha, "BEGIN")
+		mustExecSQL(ctx, t, seAlpha, "INSERT INTO r2_db.t VALUES (1, 'a1')")
+		mustExecSQL(ctx, t, seAlpha, "COMMIT")
+		mustExecSQL(ctx, t, seAlpha, "BEGIN")
+		mustExecSQL(ctx, t, seAlpha, "INSERT INTO r2_db.t VALUES (2, 'a2')")
+		mustExecSQL(ctx, t, seAlpha, "DELETE FROM r2_db.t WHERE id = 2")
+		mustExecSQL(ctx, t, seAlpha, "COMMIT")
+
+		mustExecSQL(ctx, t, seBeta, "BEGIN")
+		mustExecSQL(ctx, t, seBeta, "INSERT INTO r2_db.t VALUES (1, 'b1')")
+		mustExecSQL(ctx, t, seBeta, "COMMIT")
+
+		alphaTrxSum := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT DIGEST, ALL_SQL_DIGESTS FROM INFORMATION_SCHEMA.TRX_SUMMARY")
+		betaTrxSum := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT DIGEST, ALL_SQL_DIGESTS FROM INFORMATION_SCHEMA.TRX_SUMMARY")
+
+		alphaDigests := make(map[string]bool, len(alphaTrxSum))
+		for _, r := range alphaTrxSum {
+			alphaDigests[r[0]] = true
+		}
+		betaDigests := make(map[string]bool, len(betaTrxSum))
+		for _, r := range betaTrxSum {
+			betaDigests[r[0]] = true
+		}
+		// Identify ks_alpha's unique 4-stmt txn (BEGIN, INSERT, DELETE, COMMIT) and the
+		// shared 3-stmt txn digest present in both ks_alpha and ks_beta.
+		var alphaUnique4Stmt string
+		var shared3Stmt string
+		for d := range alphaDigests {
+			if betaDigests[d] {
+				shared3Stmt = d
+			} else if len(alphaTrxSum) >= 2 {
+				// Find the 4-stmt entry in alphaTrxSum.
+				for _, r := range alphaTrxSum {
+					if r[0] == d && strings.Count(r[1], ",") == 3 {
+						alphaUnique4Stmt = d
+					}
+				}
+			}
+		}
+		require.NotEmpty(t, shared3Stmt, "identical 3-stmt txn digest must appear independently in both ks_alpha and ks_beta")
+		require.NotEmpty(t, alphaUnique4Stmt, "ks_alpha 4-stmt txn digest must appear in ks_alpha TRX_SUMMARY")
+		require.False(t, betaDigests[alphaUnique4Stmt], "ks_alpha 4-stmt txn must never leak into ks_beta TRX_SUMMARY")
+
+		// Verify the global recorder holds two distinct entries for the shared digest (zero LRU key collision).
+		sharedCount := 0
+		for _, r := range txninfo.Recorder.DumpTrxSummary() {
+			if r[0].GetString() == shared3Stmt {
+				sharedCount++
+			}
+		}
+		require.Equal(t, 2, sharedCount)
+
+		// 5. IMPORT INTO & CANCEL IMPORT JOB fail-fast guardrail in Thin Pool mode.
+		impErr := execSQLErr(ctx, seAlpha, "IMPORT INTO r2_db.t FROM 's3://bucket/nonexistent.csv'")
+		require.Error(t, impErr)
+		require.Contains(t, impErr.Error(), "multi-keyspace thin pool mode")
+		require.Equal(t, "0", mustQuerySingleString(ctx, t, seAlpha, "SELECT COUNT(*) FROM mysql.tidb_import_jobs"))
+
+		cancelErr := execSQLErr(ctx, seAlpha, "CANCEL IMPORT JOB 1")
+		require.Error(t, cancelErr)
+		require.Contains(t, cancelErr.Error(), "multi-keyspace thin pool mode")
+	})
+
+	t.Run("v2_persistent_stmt_summary", func(t *testing.T) {
+		v2Dir := t.TempDir()
+		v2LogPath := filepath.Join(v2Dir, "tidb-statements.log")
+		prevV2 := stmtsummaryv2.GlobalStmtSummary
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.Instance.StmtSummaryEnablePersistent = true
+			conf.Instance.StmtSummaryFilename = v2LogPath
+		})
+		require.NoError(t, stmtsummaryv2.Setup(&stmtsummaryv2.Config{
+			Filename:       v2LogPath,
+			FileMaxSize:    10,
+			FileMaxDays:    1,
+			FileMaxBackups: 1,
+		}))
+		require.NoError(t, stmtsummaryv2.SetMaxStmtCount(3))
+
+		pod := newTestPod()
+		t.Cleanup(func() {
+			pod.Close()
+			if stmtsummaryv2.GlobalStmtSummary != nil && stmtsummaryv2.GlobalStmtSummary != prevV2 {
+				stmtsummaryv2.GlobalStmtSummary.Close()
+			}
+			stmtsummaryv2.GlobalStmtSummary = prevV2
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.Instance.StmtSummaryEnablePersistent = false
+			})
+		})
+
+		hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
+		require.NoError(t, err)
+		defer hAlpha.Release()
+		hBeta, err := pod.Manager().Acquire(ctx, "ks_beta")
+		require.NoError(t, err)
+		defer hBeta.Release()
+
+		rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
+		seAlpha, err := session.CreateSession(hAlpha.Store())
+		require.NoError(t, err)
+		defer seAlpha.Close()
+		require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
+		seBeta, err := session.CreateSession(hBeta.Store())
+		require.NoError(t, err)
+		defer seBeta.Close()
+		require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
+
+		mustExecSQL(ctx, t, seAlpha, "CREATE DATABASE r2_v2_db")
+		mustExecSQL(ctx, t, seAlpha, "CREATE TABLE r2_v2_db.t (id INT PRIMARY KEY)")
+		mustExecSQL(ctx, t, seBeta, "CREATE DATABASE r2_v2_db")
+		mustExecSQL(ctx, t, seBeta, "CREATE TABLE r2_v2_db.t (id INT PRIMARY KEY)")
+		stmtsummaryv2.GlobalStmtSummary.Clear()
+
+		mustExecSQL(ctx, t, seAlpha, "SELECT 'v2_alpha_1'")
+		mustExecSQL(ctx, t, seAlpha, "SELECT * FROM r2_v2_db.t WHERE id = 1")
+		mustExecSQL(ctx, t, seAlpha, "SELECT COUNT(*) FROM r2_v2_db.t")
+		mustExecSQL(ctx, t, seAlpha, "SELECT MAX(id) FROM r2_v2_db.t") // evicts v2_alpha_1 (ks_alpha)
+		mustExecSQL(ctx, t, seBeta, "SELECT 'v2_beta_only'")          // evicts ks_alpha WHERE id = 1
+
+		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
+		require.NotEmpty(t, mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
+
+		betaV2Mem := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY")
+		require.NotEmpty(t, betaV2Mem)
+		for _, r := range betaV2Mem {
+			require.NotContains(t, r[0], "v2_alpha")
+			require.NotContains(t, r[0], "r2_v2_db")
+		}
+
+		// Rotate window to disk and verify HISTORY isolates both normal & evicted aggregate rows.
+		stmtsummaryv2.GlobalStmtSummary.Close()
+		betaV2Hist := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY")
+		require.NotEmpty(t, betaV2Hist)
+		for _, r := range betaV2Hist {
+			require.NotContains(t, r[0], "v2_alpha")
+			require.NotContains(t, r[0], "r2_v2_db")
+		}
+
+		alphaV2Hist := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY")
+		require.GreaterOrEqual(t, len(alphaV2Hist), 2)
+		for _, r := range alphaV2Hist {
+			require.NotContains(t, r[0], "v2_beta_only")
+		}
+	})
 }

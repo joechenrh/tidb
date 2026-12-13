@@ -108,6 +108,21 @@ func TestUsernamePolicy(t *testing.T) {
 	require.Equal(t, []string{"ks.other.user"}, policy.GetUsernameVariants("other.user"))
 	require.Equal(t, []string{"ks.other.user.extra"}, policy.GetUsernameVariants("other.user.extra"))
 	require.Equal(t, "user", policy.GetOriginalUsername("ks.user"))
+
+	// Explicit keyspace policy must remain independent of global config.KeyspaceName.
+	policyA := GetUsernamePolicyForKeyspace("ks_a")
+	policyB := GetUsernamePolicyForKeyspace("ks_b")
+	policyEmpty := GetUsernamePolicyForKeyspace("")
+	require.NoError(t, policyA.ValidateUsername("ks_a.user"))
+	require.True(t, terror.ErrorEqual(policyA.ValidateUsername("ks_b.user"), exeerrors.ErrUserNameNeedPrefix))
+	require.NoError(t, policyB.ValidateUsername("ks_b.user"))
+	require.True(t, terror.ErrorEqual(policyB.ValidateUsername("ks_a.user"), exeerrors.ErrUserNameNeedPrefix))
+	require.Equal(t, []string{"ks_a.user"}, policyA.GetUsernameVariants("user"))
+	require.Equal(t, []string{"ks_b.user"}, policyB.GetUsernameVariants("user"))
+	require.Equal(t, "user", policyA.GetOriginalUsername("ks_a.user"))
+	require.Equal(t, "", policyB.GetOriginalUsername("ks_a.user"))
+	require.NoError(t, policyEmpty.ValidateUsername("user"))
+	require.Empty(t, policyEmpty.GetUsernameVariants("user"))
 }
 
 func BenchmarkGetKeyspaceNameBytesBySettings(b *testing.B) {

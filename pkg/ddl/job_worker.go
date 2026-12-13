@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/systable"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -235,6 +234,7 @@ type ReorgContext struct {
 	tp                 string
 
 	resourceGroupName string
+	keyspaceBytes     []byte
 	cloudStorageURI   string
 	analyzeDone       chan error
 	// analyzeStartTime records when the analyze for a job was started.
@@ -252,6 +252,13 @@ func NewReorgContext() *ReorgContext {
 		cacheDigest:        nil,
 		tp:                 "",
 	}
+}
+
+// NewReorgContextWithStore returns a new ddl job context bound to store's keyspace.
+func NewReorgContextWithStore(store kv.Storage) *ReorgContext {
+	ctx := NewReorgContext()
+	ctx.keyspaceBytes = kv.StoreKeyspaceBytes(store)
+	return ctx
 }
 
 func newWorker(ctx context.Context, tp workerType, sessPool *sess.Pool, delRangeMgr delRangeManager, dCtx *ddlCtx) *worker {
@@ -887,7 +894,7 @@ func (w *ReorgContext) getResourceGroupTaggerForTopSQL() *kv.ResourceGroupTagBui
 	}
 
 	digest := w.cacheDigest
-	return kv.NewResourceGroupTagBuilder(keyspace.GetKeyspaceNameBytesBySettings()).SetSQLDigest(digest)
+	return kv.NewResourceGroupTagBuilder(w.keyspaceBytes).SetSQLDigest(digest)
 }
 
 func (w *ReorgContext) ddlJobSourceType() string {

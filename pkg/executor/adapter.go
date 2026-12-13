@@ -39,7 +39,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/staticrecordset"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -2157,7 +2156,7 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 		// Queue the plaintext before the redacted line is written. A full queue
 		// drops the cache entry and the disk write below still happens.
 		globalSlowQueryCache.putIntoCache(
-			slowQueryKeyOf(slowItems.TxnTS, slowQueryTimeKey(slowItems.TimeTotal), slowItems.Digest),
+			slowQueryKeyOfKeyspace(slowItems.TxnTS, slowQueryTimeKey(slowItems.TimeTotal), slowItems.Digest, slowItems.KeyspaceName),
 			unredactedSQL,
 		)
 	}
@@ -2428,11 +2427,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 		execDetail.TimeDetail.WaitTime += stmtCtx.WaitLockLeaseTime
 	}
 
-	var keyspaceID uint32
-	keyspaceName := keyspace.GetKeyspaceNameBySettings()
-	if !keyspace.IsKeyspaceNameEmpty(keyspaceName) {
-		keyspaceID = uint32(a.Ctx.GetStore().GetCodec().GetKeyspaceID())
-	}
+	keyspaceName, keyspaceID := kv.StoreKeyspaceInfo(a.Ctx.GetStore())
 
 	if sessVars.CacheStmtExecInfo == nil {
 		sessVars.CacheStmtExecInfo = &stmtsummary.StmtExecInfo{}

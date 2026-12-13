@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "txninfo",
@@ -16,5 +16,17 @@ go_library(
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_tikv_client_go_v2//oracle",
         "@org_uber_go_zap//:zap",
+    ],
+)
+
+go_test(
+    name = "txninfo_test",
+    timeout = "short",
+    srcs = ["summary_test.go"],
+    embed = [":txninfo"],
+    flaky = True,
+    deps = [
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//oracle",
     ],
 )

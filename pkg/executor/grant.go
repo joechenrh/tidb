@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -207,7 +206,7 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			if e.Ctx().GetSessionVars().SQLMode.HasNoAutoCreateUserMode() {
 				return exeerrors.ErrCantCreateUserWithGrant
 			}
-			if err := keyspace.GetUsernamePolicy().ValidateUsername(user.User.Username); err != nil {
+			if err := usernamePolicy(e.Ctx()).ValidateUsername(user.User.Username); err != nil {
 				return err
 			}
 			// This code path only applies if mode NO_AUTO_CREATE_USER is unset.

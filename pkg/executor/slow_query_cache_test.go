@@ -116,12 +116,11 @@ func TestSlowQueryCacheEvictsOldestAndFreezesRing(t *testing.T) {
 	require.True(t, cache.frozen)
 	require.Equal(t, []string{secondSQL}, lookupSlowQueryCache(cache, second))
 
-	// Capacity 4, budget 300, one-byte digests, SQL lengths 100, 100, 1, 1, 1, 1, 1
-	// for A through G. C replaces A and frees enough memory that D would fit as
-	// an append. Growing there leaves writePos on the oldest slot while newer
-	// slots sit behind it, so G would evict D and keep the older C.
-	const shortBudget int64 = 300
-	shortCache := newSlowQueryCacheWithLimits(4, shortBudget, 8)
+	// Capacity 4, budget sized to fit A and B (330 with keyspaceName in slowQueryKey),
+	// one-byte digests, SQL lengths 100, 100, 1, 1, 1, 1, 1 for A through G.
+	// C replaces A and frees enough memory that D would fit as an append.
+	// Growing there leaves writePos on the oldest slot while newer slots sit
+	// behind it, so G would evict D and keep the older C.
 	sqls := []string{
 		strings.Repeat("a", 100),
 		strings.Repeat("b", 100),
@@ -134,6 +133,8 @@ func TestSlowQueryCacheEvictsOldestAndFreezesRing(t *testing.T) {
 		mem[i] = getSlowQueryValueMemUsage(keys[i], sqls[i])
 		require.Equal(t, 1, len(keys[i].digest))
 	}
+	shortBudget := mem[0] + mem[1]
+	shortCache := newSlowQueryCacheWithLimits(4, shortBudget, 8)
 	require.LessOrEqual(t, mem[0]+mem[1], shortBudget)
 	require.Greater(t, mem[0]+mem[1]+mem[2], shortBudget)
 	require.LessOrEqual(t, mem[1]+mem[2]+mem[3], shortBudget)

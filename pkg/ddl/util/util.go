@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
-	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -34,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/etcd"
@@ -450,12 +450,10 @@ func FolderNotEmpty(path string) bool {
 
 // GenKeyExistsErr builds a ErrKeyExists error.
 func GenKeyExistsErr(key, value []byte, idxInfo *model.IndexInfo, tblInfo *model.TableInfo) error {
-	if len(key) > 4 && key[0] == 'x' {
-		// Start with 'x' means it contains the keyspace prefix. For details, see
-		// https://github.com/tikv/client-go/blob/1a0daf3ee77f560debe0a386e760f2ae7164b6a5/internal/apicodec/codec_v2.go#L27
-		if len(keyspace.GetKeyspaceNameBySettings()) > 0 {
-			key = key[4:] // remove the keyspace prefix.
-		}
+	if len(key) > 4 && key[0] == 'x' && bytes.HasPrefix(key[4:], tablecodec.TablePrefix()) {
+		// Start with 'x' followed by a 3-byte keyspace ID and table prefix means
+		// it contains the API-v2 keyspace prefix.
+		key = key[4:]
 	}
 	indexName := fmt.Sprintf("%s.%s", tblInfo.Name.String(), idxInfo.Name.String())
 	valueStr, err := tables.GenIndexValueFromIndex(key, value, tblInfo, idxInfo)

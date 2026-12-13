@@ -55,6 +55,9 @@ func MakeKeyspaceEtcdNamespaceSlash(c tikv.Codec) string {
 }
 
 // GetKeyspaceNameBySettings is used to get Keyspace name setting.
+// It is intended ONLY for process-level single-tenant startup and tests;
+// serving, observability, gateway, DDL, and auth paths MUST resolve the
+// keyspace from the active Storage/Domain/Session instead.
 func GetKeyspaceNameBySettings() (keyspaceName string) {
 	keyspaceName = config.GetGlobalKeyspaceName()
 	return keyspaceName
@@ -64,6 +67,9 @@ var keyspaceNameBytes []byte
 var genKeyspaceNameOnce sync.Once
 
 // GetKeyspaceNameBytesBySettings is used to get keyspace name setting as a byte slice.
+// It is intended ONLY for process-level single-tenant startup and tests;
+// serving, observability, gateway, DDL, and auth paths MUST use
+// kv.StoreKeyspaceBytes(store) or session-scoped keyspace bytes instead.
 func GetKeyspaceNameBytesBySettings() []byte {
 	genKeyspaceNameOnce.Do(func() {
 		if !kerneltype.IsNextGen() {

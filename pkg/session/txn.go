@@ -78,6 +78,7 @@ type LazyTxn struct {
 
 	// commit ts of the last successful transaction, to ensure ordering of TS
 	lastCommitTS uint64
+	keyspaceName string
 }
 
 // GetTableInfo returns the cached index name.
@@ -91,9 +92,16 @@ func (txn *LazyTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 }
 
 func (txn *LazyTxn) init() {
+	txn.initWithKeyspace("")
+}
+
+func (txn *LazyTxn) initWithKeyspace(keyspaceName string) {
+	txn.keyspaceName = keyspaceName
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
-	txn.mu.TxnInfo = txninfo.TxnInfo{}
+	txn.mu.TxnInfo = txninfo.TxnInfo{
+		KeyspaceName: keyspaceName,
+	}
 }
 
 // call this under lock!
@@ -188,7 +196,9 @@ func (txn *LazyTxn) resetTxnInfo(
 	if txn.mu.TxnInfo.StartTS != 0 {
 		txninfo.Recorder.OnTrxEnd(&txn.mu.TxnInfo)
 	}
-	txn.mu.TxnInfo = txninfo.TxnInfo{}
+	txn.mu.TxnInfo = txninfo.TxnInfo{
+		KeyspaceName: txn.keyspaceName,
+	}
 	txn.mu.TxnInfo.StartTS = startTS
 	txn.mu.TxnInfo.State = state
 	txninfo.TxnStatusEnteringCounter(state).Inc()
@@ -356,7 +366,9 @@ func (txn *LazyTxn) changeToInvalid() {
 	if txn.mu.TxnInfo.StartTS != 0 {
 		txninfo.Recorder.OnTrxEnd(&txn.mu.TxnInfo)
 	}
-	txn.mu.TxnInfo = txninfo.TxnInfo{}
+	txn.mu.TxnInfo = txninfo.TxnInfo{
+		KeyspaceName: txn.keyspaceName,
+	}
 	txn.mu.Unlock()
 	if !lastStateChangeTime.IsZero() {
 		txninfo.TxnDurationHistogram(lastState, hasLock).Observe(time.Since(lastStateChangeTime).Seconds())

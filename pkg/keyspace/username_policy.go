@@ -34,14 +34,20 @@ type UsernamePolicy interface {
 	GetOriginalUsername(username string) string
 }
 
-// GetUsernamePolicy returns the username policy for the current deployment mode.
-func GetUsernamePolicy() UsernamePolicy {
+// GetUsernamePolicyForKeyspace returns the username policy for the given keyspace
+// in the current deployment mode.
+func GetUsernamePolicyForKeyspace(keyspaceName string) UsernamePolicy {
 	if deploymode.IsStarter() {
 		// An empty keyspace name keeps the policy permissive. Bootstrap and tests may
 		// run before the keyspace name is configured.
-		return prefixPolicy{userPrefix: GetKeyspaceNameBySettings()}
+		return prefixPolicy{userPrefix: keyspaceName}
 	}
 	return defaultUsernamePolicy{}
+}
+
+// GetUsernamePolicy returns the username policy for the current deployment mode.
+func GetUsernamePolicy() UsernamePolicy {
+	return GetUsernamePolicyForKeyspace(GetKeyspaceNameBySettings())
 }
 
 type defaultUsernamePolicy struct{}

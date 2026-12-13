@@ -286,7 +286,11 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 		return nil, nil, err
 	}
 	se.SetExtensions(extensions.NewSessionExtensions())
-	se.SetSessionManager(s.sm)
+	if dom.InfoSyncer() != nil && dom.InfoSyncer().GetSessionManager() != nil {
+		se.SetSessionManager(dom.InfoSyncer().GetSessionManager())
+	} else {
+		se.SetSessionManager(s.sm)
+	}
 	return se, release, nil
 }
 

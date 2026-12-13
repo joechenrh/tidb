@@ -65,8 +65,9 @@ type DeadlockRecord struct {
 	WaitChain []WaitChainItem
 	// The ID doesn't need to be set manually and it's set when it's added into the DeadlockHistory by invoking its Push
 	// method.
-	ID          uint64
-	IsRetryable bool
+	ID           uint64
+	IsRetryable  bool
+	KeyspaceName string
 }
 
 var columnValueGetterMap = map[string]func(rec *DeadlockRecord, waitChainIdx int) types.Datum{
@@ -191,6 +192,20 @@ func (d *DeadlockHistory) GetAll() []*DeadlockRecord {
 	d.RLock()
 	defer d.RUnlock()
 	return d.getAll()
+}
+
+// GetAllForKeyspace gets all collected deadlock events belonging to keyspaceName.
+func (d *DeadlockHistory) GetAllForKeyspace(keyspaceName string) []*DeadlockRecord {
+	d.RLock()
+	defer d.RUnlock()
+	all := d.getAll()
+	res := make([]*DeadlockRecord, 0, len(all))
+	for _, rec := range all {
+		if rec.KeyspaceName == keyspaceName {
+			res = append(res, rec)
+		}
+	}
+	return res
 }
 
 // getAll is a thread unsafe version of GetAll() for internal use

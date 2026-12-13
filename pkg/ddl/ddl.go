@@ -462,7 +462,7 @@ func (dc *ddlCtx) attachTopProfilingInfo(jobID int64, jobQuery string) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.attachTopProfilingInfo(jobQuery)
@@ -473,7 +473,7 @@ func (dc *ddlCtx) setDDLSourceForDiagnosis(jobID int64, jobType model.ActionType
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.setDDLLabelForDiagnosis(jobType)
@@ -494,7 +494,7 @@ func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeDone = ch
@@ -516,7 +516,7 @@ func (dc *ddlCtx) setAnalyzeStartTime(jobID int64, t time.Time) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeStartTime = t
@@ -549,7 +549,7 @@ func (dc *ddlCtx) setAnalyzeCumulativeTimeout(jobID int64, dur time.Duration) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeCumulativeTimeout = dur
@@ -591,7 +591,7 @@ func (dc *ddlCtx) jobContext(jobID int64, reorgMeta *model.DDLReorgMeta) *ReorgC
 	if jobContext, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
 		ctx = jobContext
 	} else {
-		ctx = NewReorgContext()
+		ctx = NewReorgContextWithStore(dc.store)
 	}
 	if reorgMeta != nil && len(ctx.resourceGroupName) == 0 {
 		ctx.resourceGroupName = reorgMeta.ResourceGroupName

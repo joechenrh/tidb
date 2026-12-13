@@ -106,12 +106,17 @@ func (r *MemReader) Rows() [][]types.Datum {
 		return nil
 	}
 	values := w.lru.Values()
-	evicted := w.evicted
+	var evicted *stmtEvicted
+	if r.checker.filterByKeyspace {
+		evicted = w.evictedForKeyspace(r.checker.keyspaceName)
+	} else {
+		evicted = w.evicted
+	}
 	r.s.windowLock.Unlock()
 	rows := make([][]types.Datum, 0, len(values)+1)
 	for _, v := range values {
 		record := v.(*lockedStmtRecord)
-		if !r.checker.isDigestValid(record.Digest) {
+		if !r.checker.isDigestValid(record.Digest) || !r.checker.matchKeyspace(record.KeyspaceName) {
 			continue
 		}
 		func() {
@@ -129,7 +134,7 @@ func (r *MemReader) Rows() [][]types.Datum {
 			rows = append(rows, row)
 		}()
 	}
-	if r.checker.digests == nil {
+	if r.checker.digests == nil && evicted != nil {
 		func() {
 			evicted.Lock()
 			defer evicted.Unlock()
@@ -149,6 +154,11 @@ func (r *MemReader) Rows() [][]types.Datum {
 		}()
 	}
 	return rows
+}
+
+// SetKeyspaceFilter restricts MemReader to records belonging to keyspaceName.
+func (r *MemReader) SetKeyspaceFilter(keyspaceName string) {
+	r.checker.SetKeyspaceFilter(keyspaceName)
 }
 
 // getInstanceAddr implements columnInfo.
@@ -180,6 +190,16 @@ type HistoryReader struct {
 	errCh      <-chan error
 }
 
+// HistoryReaderOption configures HistoryReader before background workers start.
+type HistoryReaderOption func(*HistoryReader)
+
+// WithHistoryKeyspaceFilter restricts HistoryReader to records belonging to keyspaceName.
+func WithHistoryKeyspaceFilter(keyspaceName string) HistoryReaderOption {
+	return func(r *HistoryReader) {
+		r.checker.SetKeyspaceFilter(keyspaceName)
+	}
+}
+
 // NewHistoryReader creates a HisroryReader from StmtSummary and other
 // necessary parameters. If timeRanges is present, only files within
 // the time range will be read.
@@ -193,6 +213,7 @@ func NewHistoryReader(
 	digests set.StringSet,
 	timeRanges []*StmtTimeRange,
 	concurrent int,
+	opts ...HistoryReaderOption,
 ) (*HistoryReader, error) {
 	files, err := newStmtFiles(ctx)
 	if err != nil {
@@ -224,6 +245,11 @@ func NewHistoryReader(
 		concurrent: concurrent,
 		rowsCh:     rowsCh,
 		errCh:      errCh,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
 	}
 
 	r.wg.Add(1)
@@ -435,10 +461,24 @@ func (r *HistoryReader) scheduleTasks(
 }
 
 type stmtChecker struct {
-	user           *auth.UserIdentity
-	hasProcessPriv bool // If the user has the 'PROCESS' privilege, he can read all statements.
-	digests        set.StringSet
-	timeRanges     []*StmtTimeRange
+	user             *auth.UserIdentity
+	hasProcessPriv   bool // If the user has the 'PROCESS' privilege, he can read all statements.
+	digests          set.StringSet
+	timeRanges       []*StmtTimeRange
+	keyspaceName     string
+	filterByKeyspace bool
+}
+
+func (c *stmtChecker) SetKeyspaceFilter(keyspaceName string) {
+	c.filterByKeyspace = true
+	c.keyspaceName = keyspaceName
+}
+
+func (c *stmtChecker) matchKeyspace(keyspaceName string) bool {
+	if !c.filterByKeyspace {
+		return true
+	}
+	return keyspaceName == c.keyspaceName
 }
 
 func (c *stmtChecker) hasPrivilege(authUsers map[string]struct{}) bool {
@@ -1076,6 +1116,9 @@ func (w *stmtParseWorker) needStop(record *StmtRecord) bool {
 }
 
 func (w *stmtParseWorker) matchConds(record *StmtRecord) bool {
+	if !w.checker.matchKeyspace(record.KeyspaceName) {
+		return false
+	}
 	if !w.checker.isTimeValid(record.Begin, record.End) {
 		return false
 	}

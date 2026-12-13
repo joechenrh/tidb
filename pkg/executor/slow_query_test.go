@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/pprof"
 	"strings"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -1224,4 +1226,121 @@ func TestIssue54324(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, lines, 2)
 	require.Equal(t, readBytes, 8192+4096)
+}
+
+type keyspaceMockStore struct {
+	kv.Storage
+	keyspaceName string
+}
+
+func (s *keyspaceMockStore) GetKeyspace() string {
+	return s.keyspaceName
+}
+
+func TestSlowQueryKeyspaceIsolationAndCache(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "tidb-slow.log")
+	slowLog := strings.Join([]string{
+		"# Time: 2026-01-01T10:00:01.000000Z",
+		"# Txn_start_ts: 1001",
+		"# User@Host: ks_a.u1[ks_a.u1] @ 127.0.0.1 [127.0.0.1]",
+		"# Query_time: 1.5",
+		"# Digest: aaaaaaaaaa111111",
+		"# Keyspace_name: ks_a",
+		"select * from t_a;",
+		"# Time: 2026-01-01T10:00:02.000000Z",
+		"# Txn_start_ts: 1001",
+		"# User@Host: ks_b.u1[ks_b.u1] @ 127.0.0.1 [127.0.0.1]",
+		"# Query_time: 1.5",
+		"# Digest: aaaaaaaaaa111111",
+		"# Keyspace_name: ks_b",
+		"select * from t_b;",
+		"# Time: 2026-01-01T10:00:03.000000Z",
+		"# Txn_start_ts: 1002",
+		"# User@Host: legacy_user[legacy_user] @ 127.0.0.1 [127.0.0.1]",
+		"# Query_time: 2.0",
+		"# Digest: bbbbbbbbbb222222",
+		"select * from t_unscoped;",
+		"# Time: 2026-01-01T10:00:04.000000Z",
+		"# Txn_start_ts: 1003",
+		"# User@Host: ks_b.u1[ks_b.u1] @ 127.0.0.1 [127.0.0.1]",
+		"# Query_time: 2.5",
+		"# Digest: cccccccccc333333",
+		"# Keyspace_name: ks_b",
+		"select * from t_b_2;",
+	}, "\n") + "\n"
+	require.NoError(t, os.WriteFile(logPath, []byte(slowLog), 0o600))
+
+	// Populate IN_MEMORY_ORIGINAL_QUERY cache with identical (Txn_start_ts, Query_time, Digest)
+	// across ks_a and ks_b to verify keyspaceName isolates cache lookups.
+	startSlowQueryCacheForTest(t, globalSlowQueryCache)
+	keyA := slowQueryKeyOfKeyspace(1001, 1.5, "aaaaaaaaaa111111", "ks_a")
+	keyB := slowQueryKeyOfKeyspace(1001, 1.5, "aaaaaaaaaa111111", "ks_b")
+	globalSlowQueryCache.putIntoCache(keyA, "select 'secret_alpha';")
+	globalSlowQueryCache.putIntoCache(keyB, "select 'secret_beta';")
+	require.Eventually(t, func() bool {
+		got, err := globalSlowQueryCache.getUnredactedQueries(context.Background(), []slowQueryKey{keyA, keyB})
+		return err == nil && len(got) == 2 && got[0] == "select 'secret_alpha';" && got[1] == "select 'secret_beta';"
+	}, time.Second, 5*time.Millisecond)
+
+	queryColIdx := func(cols []*model.ColumnInfo, name string) int {
+		for i, c := range cols {
+			if strings.EqualFold(c.Name.O, name) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	readRows := func(ks string, desc bool, limit uint64) [][]types.Datum {
+		r, err := newSlowQueryRetriever()
+		require.NoError(t, err)
+		r.extractor = &plannercore.SlowQueryExtractor{Desc: desc}
+		r.limit = limit
+		sctx := mock.NewContext()
+		sctx.Store = &keyspaceMockStore{keyspaceName: ks}
+		sctx.GetSessionVars().InMultiKSThinMode = true
+		sctx.GetSessionVars().SlowQueryFile = logPath
+		defer func() { require.NoError(t, r.close()) }()
+
+		var all [][]types.Datum
+		for {
+			rows, err := r.retrieve(context.Background(), sctx)
+			require.NoError(t, err)
+			if len(rows) == 0 {
+				break
+			}
+			all = append(all, rows...)
+		}
+		return all
+	}
+
+	rSample, err := newSlowQueryRetriever()
+	require.NoError(t, err)
+	sqlIdx := queryColIdx(rSample.outputCols, variable.SlowLogQuerySQLStr)
+	origIdx := queryColIdx(rSample.outputCols, variable.SlowLogInMemoryOriginalQueryStr)
+	require.GreaterOrEqual(t, sqlIdx, 0)
+	require.GreaterOrEqual(t, origIdx, 0)
+
+	// Forward scan: ks_a sees only its 1 entry; unscoped entry fails closed.
+	rowsA := readRows("ks_a", false, 0)
+	require.Len(t, rowsA, 1)
+	require.Equal(t, "select * from t_a;", rowsA[0][sqlIdx].GetString())
+	require.Equal(t, "select 'secret_alpha';", rowsA[0][origIdx].GetString())
+
+	// Forward scan with limit: ks_b skips ks_a and unscoped blocks cleanly.
+	rowsBLim := readRows("ks_b", false, 1)
+	require.Len(t, rowsBLim, 1)
+	require.Equal(t, "select * from t_b;", rowsBLim[0][sqlIdx].GetString())
+	require.Equal(t, "select 'secret_beta';", rowsBLim[0][origIdx].GetString())
+
+	// Reverse scan with limit: ks_b sees t_b_2 then t_b, never ks_a or unscoped.
+	rowsBDesc := readRows("ks_b", true, 2)
+	require.Len(t, rowsBDesc, 2)
+	require.Equal(t, "select * from t_b_2;", rowsBDesc[0][sqlIdx].GetString())
+	require.Equal(t, "select * from t_b;", rowsBDesc[1][sqlIdx].GetString())
+	require.Equal(t, "select 'secret_beta';", rowsBDesc[1][origIdx].GetString())
+
+	// Unknown tenant sees zero entries.
+	require.Empty(t, readRows("ks_c", false, 0))
 }

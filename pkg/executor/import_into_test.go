@@ -749,6 +749,11 @@ func TestSubmitImportTaskNextgen(t *testing.T) {
 		if kv.IsUserKS(currKSStore) {
 			sysKSTaskMgr = storage.NewTaskManager(getPoolFn(sysKSStore))
 			storage.SetDXFSvcTaskMgr(sysKSTaskMgr)
+			t.Cleanup(func() {
+				storage.SetDXFSvcTaskMgr(nil)
+			})
+		} else {
+			storage.SetDXFSvcTaskMgr(nil)
 		}
 		require.NoError(t, sysKSTaskMgr.InitMeta(ctx, "tidb", "dxf_service"))
 		return sysKSTaskMgr
@@ -957,4 +962,29 @@ func TestSubmitImportTaskNextgen(t *testing.T) {
 			task.ID,
 		).Check(testkit.Rows("4 2 1"))
 	})
+}
+
+func TestImportIntoThinModeFailFast(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_import (id int primary key)")
+
+	tk.Session().GetSessionVars().InMultiKSThinMode = true
+	t.Cleanup(func() {
+		tk.Session().GetSessionVars().InMultiKSThinMode = false
+	})
+
+	err := tk.QueryToErr("IMPORT INTO t_import FROM 's3://nonexistent-bucket/file.csv'")
+	require.Error(t, err)
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedYet)
+	require.Contains(t, err.Error(), "multi-keyspace thin pool mode")
+
+	err = tk.ExecToErr("CANCEL IMPORT JOB 1")
+	require.Error(t, err)
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedYet)
+	require.Contains(t, err.Error(), "multi-keyspace thin pool mode")
+
+	// Verify fail-fast left zero orphaned rows in mysql.tidb_import_jobs.
+	tk.MustQuery("select count(*) from mysql.tidb_import_jobs").Check(testkit.Rows("0"))
 }

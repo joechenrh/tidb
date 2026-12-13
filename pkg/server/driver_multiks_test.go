@@ -15,16 +15,23 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/multiks"
@@ -263,4 +270,226 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	})
 	// Beta's idle connection must remain alive after Alpha's KillNonFlashbackClusterConn.
 	require.NoError(t, dbBetaIdle.QueryRow("SELECT 1").Scan(&one))
+}
+
+func TestMultiKeyspaceSetNormalClosedConnIsolation(t *testing.T) {
+	mgr := multiks.NewManager(multiks.Config{MaxActive: 4})
+	defer mgr.Close()
+
+	cfg := config.NewConfig()
+	cfg.Host = "127.0.0.1"
+	cfg.Port = 0
+	cfg.Socket = ""
+	cfg.Status.ReportStatus = false
+	cfg.MultiKeyspace.Enabled = true
+
+	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
+	require.NoError(t, err)
+	defer svr.Close()
+
+	svr.SetNormalClosedConn("ks_alpha", "gw-1", "killed-alpha")
+	svr.SetNormalClosedConn("ks_beta", "gw-1", "killed-beta")
+	require.Equal(t, "killed-alpha", svr.GetNormalClosedConn("ks_alpha", "gw-1"))
+	require.Equal(t, "killed-beta", svr.GetNormalClosedConn("ks_beta", "gw-1"))
+	require.Empty(t, svr.GetNormalClosedConn("ks_gamma", "gw-1"))
+}
+
+func TestMultiKeyspaceStarterUsernamePolicy(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("starter deploy mode is nextgen-only")
+	}
+
+	restoreConfig := config.RestoreFunc()
+	originalMode := deploymode.Get()
+	t.Cleanup(func() {
+		restoreConfig()
+		require.NoError(t, deploymode.Set(originalMode))
+	})
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.KeyspaceName = "unrelated_global_ks"
+		conf.MultiKeyspace.Enabled = true
+	})
+
+	stores := make(map[string]kv.Storage)
+	ksIDs := map[string]uint32{"ks_alpha": 101, "ks_beta": 102}
+	var mu sync.Mutex
+	for _, ks := range []string{"ks_alpha", "ks_beta"} {
+		st, err := mockstore.NewMockStore(
+			mockstore.WithStoreType(mockstore.EmbedUnistore),
+			mockstore.WithPath(t.TempDir()),
+			mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+				Name:     ks,
+				State:    keyspacepb.KeyspaceState_ENABLED,
+			}),
+		)
+		require.NoError(t, err)
+		stores[ks] = st
+		t.Cleanup(func() { _ = st.Close() })
+	}
+
+	mgr := multiks.NewManager(
+		multiks.Config{
+			IdleTimeout: 0,
+			MaxActive:   10,
+			RunDDL:      true,
+		},
+		multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			mu.Lock()
+			st, ok := stores[ks]
+			mu.Unlock()
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown keyspace %q", ks)
+			}
+			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			return st, dom, nil
+		}),
+		multiks.WithCloseRuntimeFunc(func(_ kv.Storage, dom *domain.Domain) {
+			if dom != nil {
+				dom.Close()
+			}
+		}),
+	)
+	defer mgr.Close()
+
+	cfg := config.NewConfig()
+	cfg.Host = "127.0.0.1"
+	cfg.Port = 0
+	cfg.Socket = ""
+	cfg.Status.ReportStatus = false
+	cfg.DeployMode = deploymode.Starter
+	cfg.MultiKeyspace.Enabled = true
+
+	server.RunInGoTest = true
+	server.RunInGoTestChan = make(chan struct{})
+	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
+	require.NoError(t, err)
+	go func() {
+		_ = svr.Run(nil)
+	}()
+	<-server.RunInGoTestChan
+	defer svr.Close()
+
+	addr := svr.ListenAddr().String()
+
+	dbAlpha, err := sql.Open("mysql", fmt.Sprintf("ks_alpha.root@tcp(%s)/", addr))
+	require.NoError(t, err)
+	defer dbAlpha.Close()
+	dbBeta, err := sql.Open("mysql", fmt.Sprintf("ks_beta.root@tcp(%s)/", addr))
+	require.NoError(t, err)
+	defer dbBeta.Close()
+
+	_, err = dbAlpha.Exec("CREATE USER 'bare_user'@'%'")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ks_alpha")
+
+	_, err = dbAlpha.Exec("CREATE USER 'ks_beta.appuser'@'%'")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ks_alpha")
+
+	_, err = dbAlpha.Exec("CREATE USER 'ks_alpha.appuser'@'%' IDENTIFIED BY 'pass_a'")
+	require.NoError(t, err)
+	_, err = dbBeta.Exec("CREATE USER 'ks_beta.appuser'@'%' IDENTIFIED BY 'pass_b'")
+	require.NoError(t, err)
+	_, err = dbAlpha.Exec("CREATE USER 'ks_alpha.attr_user'@'%'")
+	require.NoError(t, err)
+	_, err = dbBeta.Exec("CREATE USER 'ks_beta.attr_user'@'%'")
+	require.NoError(t, err)
+
+	// Direct prefix login succeeds.
+	dbAlphaUser, err := sql.Open("mysql", fmt.Sprintf("ks_alpha.appuser:pass_a@tcp(%s)/", addr))
+	require.NoError(t, err)
+	defer dbAlphaUser.Close()
+	var currentUser string
+	require.NoError(t, dbAlphaUser.QueryRow("SELECT CURRENT_USER()").Scan(&currentUser))
+	require.Equal(t, "ks_alpha.appuser@%", currentUser)
+
+	// Bare username with connection attribute keyspace=ks_alpha resolves via ks_alpha prefix variant.
+	require.NoError(t, mysqlHandshakeWithKeyspaceAttr(addr, "attr_user", "ks_alpha"))
+
+	// Mismatched prefix username with connection attribute keyspace=ks_alpha must be rejected.
+	err = mysqlHandshakeWithKeyspaceAttr(addr, "ks_beta.attr_user", "ks_alpha")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "prefix")
+}
+
+func mysqlHandshakeWithKeyspaceAttr(addr, user, ksAttr string) error {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	readPkt := func() ([]byte, byte, error) {
+		var hdr [4]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return nil, 0, err
+		}
+		pktLen := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16
+		payload := make([]byte, pktLen)
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return nil, 0, err
+		}
+		return payload, hdr[3], nil
+	}
+
+	_, seq, err := readPkt()
+	if err != nil {
+		return err
+	}
+
+	const (
+		clientProtocol41       = 1 << 9
+		clientSecureConnection = 1 << 15
+		clientPluginAuth       = 1 << 19
+		clientConnectAtts      = 1 << 20
+	)
+	capFlags := uint32(clientProtocol41 | clientSecureConnection | clientPluginAuth | clientConnectAtts)
+	var body bytes.Buffer
+	var hdr [32]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], capFlags)
+	binary.LittleEndian.PutUint32(hdr[4:8], 1<<24)
+	hdr[8] = 45
+	body.Write(hdr[:])
+	body.WriteString(user)
+	body.WriteByte(0)
+	body.WriteByte(0) // empty auth response
+	body.WriteString("mysql_native_password")
+	body.WriteByte(0)
+
+	var attrs bytes.Buffer
+	attrs.WriteByte(byte(len("keyspace")))
+	attrs.WriteString("keyspace")
+	attrs.WriteByte(byte(len(ksAttr)))
+	attrs.WriteString(ksAttr)
+	body.WriteByte(byte(attrs.Len()))
+	body.Write(attrs.Bytes())
+
+	pktLen := body.Len()
+	out := make([]byte, 4+pktLen)
+	out[0] = byte(pktLen)
+	out[1] = byte(pktLen >> 8)
+	out[2] = byte(pktLen >> 16)
+	out[3] = seq + 1
+	copy(out[4:], body.Bytes())
+	if _, err := conn.Write(out); err != nil {
+		return err
+	}
+
+	resp, _, err := readPkt()
+	if err != nil {
+		return err
+	}
+	if len(resp) > 0 && resp[0] == 0xff {
+		if len(resp) >= 9 && resp[3] == '#' {
+			return fmt.Errorf("%s", string(resp[9:]))
+		}
+		return fmt.Errorf("mysql error packet: %x", resp)
+	}
+	return nil
 }

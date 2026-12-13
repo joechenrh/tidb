@@ -147,13 +147,8 @@ func TestMatchIdentityWithVariantsStarter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "SYSTEM.keao.yang", cc.user)
 
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = "OTHER"
-	})
-	tk.MustExec("create user if not exists `OTHER.test_user`@`%`")
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = "SYSTEM"
-	})
+	tk.MustExec("insert into mysql.user (Host, User) values ('%', 'OTHER.test_user')")
+	tk.MustExec("flush privileges")
 
 	cc = newClientConn("OTHER.test_user", 3)
 	_, err = cc.checkAuthPlugin(context.Background(), &resp)

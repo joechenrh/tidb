@@ -1718,7 +1718,7 @@ func checkIfTableReorgWorkCanSkip(
 		return false
 	}
 	startTS := txn.StartTS()
-	ctx := NewReorgContext()
+	ctx := NewReorgContextWithStore(store)
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
 	if isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, startTS); err != nil || !isEmpty {
@@ -1756,7 +1756,7 @@ func CheckImportIntoTableIsEmpty(
 		return false, errors.New("check if table is empty failed")
 	}
 	startTS := txn.StartTS()
-	return checkIfTableIsEmpty(NewReorgContext(), store, tbl, startTS)
+	return checkIfTableIsEmpty(NewReorgContextWithStore(store), store, tbl, startTS)
 }
 
 func checkIfTableIsEmpty(
@@ -1818,7 +1818,7 @@ func checkIfTempIndexReorgWorkCanSkip(
 		return false
 	}
 	startTS := txn.StartTS()
-	ctx := NewReorgContext()
+	ctx := NewReorgContextWithStore(store)
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
 	firstIdxID := allIndexInfos[0].ID
@@ -3256,6 +3256,7 @@ func checkDuplicateForUniqueIndex(ctx context.Context, t table.Table, reorgInfo 
 
 // TaskKeyBuilder is used to build task key for the backfill job.
 type TaskKeyBuilder struct {
+	keyspaceName   string
 	multiSchemaSeq int32
 	mergeTempIdx   bool
 }
@@ -3263,6 +3264,12 @@ type TaskKeyBuilder struct {
 // NewTaskKeyBuilder creates a new TaskKeyBuilder.
 func NewTaskKeyBuilder() *TaskKeyBuilder {
 	return &TaskKeyBuilder{multiSchemaSeq: -1}
+}
+
+// SetKeyspace sets the keyspace name for the task key.
+func (b *TaskKeyBuilder) SetKeyspace(ks string) *TaskKeyBuilder {
+	b.keyspaceName = ks
+	return b
 }
 
 // SetMergeTempIndex sets whether to merge the temporary index.
@@ -3283,7 +3290,11 @@ func (b *TaskKeyBuilder) SetMultiSchema(info *model.MultiSchemaInfo) *TaskKeyBui
 func (b *TaskKeyBuilder) Build(jobID int64) string {
 	labels := make([]string, 0, 8)
 	if kerneltype.IsNextGen() {
-		labels = append(labels, keyspace.GetKeyspaceNameBySettings())
+		ks := b.keyspaceName
+		if ks == "" {
+			ks = keyspace.GetKeyspaceNameBySettings()
+		}
+		labels = append(labels, ks)
 	}
 	labels = append(labels, "ddl", proto.Backfill.String(), strconv.FormatInt(jobID, 10))
 	if b.multiSchemaSeq >= 0 {
@@ -3295,11 +3306,10 @@ func (b *TaskKeyBuilder) Build(jobID int64) string {
 	return strings.Join(labels, "/")
 }
 
-// TaskKey generates a task key for the backfill job.
-func TaskKey(jobID int64, mergeTempIdx bool) string {
+// TaskKeyForKeyspace generates a task key for the backfill job in the given keyspace.
+func TaskKeyForKeyspace(ks string, jobID int64, mergeTempIdx bool) string {
 	labels := make([]string, 0, 8)
 	if kerneltype.IsNextGen() {
-		ks := keyspace.GetKeyspaceNameBySettings()
 		labels = append(labels, ks)
 	}
 	labels = append(labels, "ddl", proto.Backfill.String(), strconv.FormatInt(jobID, 10))
@@ -3307,6 +3317,11 @@ func TaskKey(jobID int64, mergeTempIdx bool) string {
 		labels = append(labels, "merge")
 	}
 	return strings.Join(labels, "/")
+}
+
+// TaskKey generates a task key for the backfill job.
+func TaskKey(jobID int64, mergeTempIdx bool) string {
+	return TaskKeyForKeyspace(keyspace.GetKeyspaceNameBySettings(), jobID, mergeTempIdx)
 }
 
 func autoPauseAddIndexJobOnKVDiskFull(job *model.Job, taskID int64, taskErr error) error {
@@ -3367,6 +3382,7 @@ func (w *worker) executeDistTask(jobCtx *jobContext, t table.Table, reorgInfo *r
 	stepCtx := jobCtx.stepCtx
 	taskType := proto.Backfill
 	tkBuilder := NewTaskKeyBuilder().
+		SetKeyspace(kv.StoreKeyspaceName(w.store)).
 		SetMultiSchema(reorgInfo.Job.MultiSchemaInfo).
 		SetMergeTempIndex(reorgInfo.mergingTmpIdx)
 	taskKey := tkBuilder.Build(reorgInfo.Job.ID)

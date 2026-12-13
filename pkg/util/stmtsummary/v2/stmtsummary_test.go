@@ -16,7 +16,9 @@ package stmtsummary
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,7 +26,9 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -527,4 +531,118 @@ func TestEvictedConcurrentWithRotate(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestStmtSummaryV2KeyspaceIsolation(t *testing.T) {
+	restore := config.RestoreFunc()
+	t.Cleanup(restore)
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "tidb-statements.log")
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Instance.StmtSummaryFilename = logPath
+	})
+
+	logFile, err := os.Create(logPath)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = logFile.Close()
+	})
+	ss := NewStmtSummary4Test(2)
+	ss.storage = &stmtLogStorage{
+		logger: zap.New(zapcore.NewCore(&stmtLogEncoder{}, zapcore.AddSync(logFile), zapcore.InfoLevel)),
+	}
+	ssClosed := false
+	t.Cleanup(func() {
+		if !ssClosed {
+			ss.Close()
+		}
+	})
+
+	infoA1 := GenerateStmtExecInfo4Test("shared_digest")
+	infoA1.KeyspaceName = "ks_a"
+	infoA1.KeyspaceID = 101
+	ss.Add(infoA1)
+
+	infoA2 := GenerateStmtExecInfo4Test("digest_a2")
+	infoA2.KeyspaceName = "ks_a"
+	infoA2.KeyspaceID = 101
+	ss.Add(infoA2)
+
+	// Evicts infoA1 (ks_a) while keeping infoA2 (ks_a) and infoB1 (ks_b).
+	infoB1 := GenerateStmtExecInfo4Test("shared_digest")
+	infoB1.KeyspaceName = "ks_b"
+	infoB1.KeyspaceID = 102
+	ss.Add(infoB1)
+
+	evA := ss.EvictedForKeyspace("ks_a")
+	require.NotNil(t, evA)
+	require.Equal(t, int64(1), evA[2].GetInt64())
+	require.Nil(t, ss.EvictedForKeyspace("ks_b"))
+	require.Nil(t, ss.EvictedForKeyspace("ks_c"))
+
+	cols := []*model.ColumnInfo{
+		{Name: ast.NewCIStr(DigestStr)},
+		{Name: ast.NewCIStr(ExecCountStr)},
+	}
+
+	memA := NewMemReader(ss, cols, "", time.UTC, nil, true, nil, nil)
+	memA.SetKeyspaceFilter("ks_a")
+	rowsA := memA.Rows()
+	require.Len(t, rowsA, 2) // digest_a2 + ks_a evicted row
+
+	memB := NewMemReader(ss, cols, "", time.UTC, nil, true, nil, nil)
+	memB.SetKeyspaceFilter("ks_b")
+	rowsB := memB.Rows()
+	require.Len(t, rowsB, 1) // shared_digest for ks_b, zero evicted rows
+	require.Equal(t, "shared_digest", rowsB[0][0].GetString())
+
+	memC := NewMemReader(ss, cols, "", time.UTC, nil, true, nil, nil)
+	memC.SetKeyspaceFilter("ks_c")
+	require.Empty(t, memC.Rows())
+
+	// Flush/persist window to disk and verify HistoryReader isolates both normal
+	// rows and rotated otherForPersist evicted aggregate rows per keyspace.
+	ss.Close()
+	ssClosed = true
+
+	histA, err := NewHistoryReader(context.Background(), cols, "", time.UTC, nil, true, nil, nil, 2, WithHistoryKeyspaceFilter("ks_a"))
+	require.NoError(t, err)
+	defer histA.Close()
+	var hRowsA int
+	for {
+		batch, err := histA.Rows()
+		require.NoError(t, err)
+		if batch == nil {
+			break
+		}
+		hRowsA += len(batch)
+	}
+	require.Equal(t, 2, hRowsA) // digest_a2 + ks_a rotated evicted aggregate
+
+	histB, err := NewHistoryReader(context.Background(), cols, "", time.UTC, nil, true, nil, nil, 2, WithHistoryKeyspaceFilter("ks_b"))
+	require.NoError(t, err)
+	defer histB.Close()
+	var hRowsB [][]string
+	for {
+		batch, err := histB.Rows()
+		require.NoError(t, err)
+		if batch == nil {
+			break
+		}
+		for _, r := range batch {
+			hRowsB = append(hRowsB, []string{r[0].GetString()})
+		}
+	}
+	require.Equal(t, [][]string{{"shared_digest"}}, hRowsB)
+
+	histC, err := NewHistoryReader(context.Background(), cols, "", time.UTC, nil, true, nil, nil, 2, WithHistoryKeyspaceFilter("ks_c"))
+	require.NoError(t, err)
+	defer histC.Close()
+	for {
+		batch, err := histC.Rows()
+		require.NoError(t, err)
+		require.Nil(t, batch)
+		break
+	}
 }
