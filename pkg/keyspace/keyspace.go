@@ -69,7 +69,7 @@ var genKeyspaceNameOnce sync.Once
 // GetKeyspaceNameBytesBySettings is used to get keyspace name setting as a byte slice.
 // It is intended ONLY for process-level single-tenant startup and tests;
 // serving, observability, gateway, DDL, and auth paths MUST use
-// kv.StoreKeyspaceBytes(store) or session-scoped keyspace bytes instead.
+// kv.KeyspaceBytes(store) or session-scoped keyspace bytes instead.
 func GetKeyspaceNameBytesBySettings() []byte {
 	genKeyspaceNameOnce.Do(func() {
 		if !kerneltype.IsNextGen() {

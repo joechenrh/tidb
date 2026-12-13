@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -281,7 +282,12 @@ func TestMatchSQLBindingSkipsInsertValues(t *testing.T) {
 }
 
 func TestThinBindingCacheBasicOperations(t *testing.T) {
-	c := &thinBindingCache{maxCost: 1 << 20}
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.Enabled = true
+	})
+
+	c := newBindingCache(context.Background(), 1<<20)
 	defer c.Close()
 
 	require.Equal(t, 0, c.Size())

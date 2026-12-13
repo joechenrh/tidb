@@ -19,6 +19,7 @@ go_test(
     flaky = True,
     shard_count = 17,
     deps = [
+        "//pkg/multiks",
         "@com_github_go_sql_driver_mysql//:mysql",
         "@com_github_pingcap_kvproto//pkg/externalworkloadpb",
         "@com_github_prometheus_client_model//go",

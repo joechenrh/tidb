@@ -23,7 +23,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -300,9 +299,7 @@ func (s *StatsCacheImpl) replace(newCache *StatsCache) {
 
 // UpdateStatsCache updates the cache with the new cache.
 func (s *StatsCacheImpl) UpdateStatsCache(cacheUpdate types.CacheUpdate) {
-	enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota &&
-		!config.GetGlobalConfig().MultiKeyspace.Enabled
-	if enableQuota {
+	if statsCacheQuotaEnabled() {
 		s.Load().Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
 	} else {
 		// TODO: remove this branch because we will always enable quota.

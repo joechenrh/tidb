@@ -343,19 +343,6 @@ func initDeployMode(cfg *config.Config) error {
 	return deploymode.Set(cfg.DeployMode)
 }
 
-func validateMultiKeyspaceRuntime(cfg *config.Config) error {
-	if !cfg.MultiKeyspace.Enabled {
-		return nil
-	}
-	if !deploymode.IsStarter() {
-		return errors.New("multi-keyspace mode can only run when deploy-mode is starter")
-	}
-	if len(cfg.KeyspaceName) > 0 {
-		return errors.New("keyspace name cannot be set when multi-keyspace mode is enabled")
-	}
-	return nil
-}
-
 func initExternalWorkloadManager(ctx context.Context, storage kv.Storage) extworkload.Manager {
 	if !deploymode.IsStarter() {
 		return nil
@@ -399,43 +386,6 @@ func closeExternalWorkloadManager(storage kv.Storage, mgr extworkload.Manager) {
 	}
 }
 
-func loadExternalWorkloadGCLifeTime(ctx context.Context, storage kv.Storage) (time.Duration, error) {
-	se, err := session.CreateSession(storage)
-	if err != nil {
-		return 0, err
-	}
-	defer se.Close()
-	gcLifeTimeVal, err := variable.GetSysVar(vardef.TiDBGCLifetime).GetGlobalFromHook(ctx, se.GetSessionVars())
-	if err != nil {
-		return 0, err
-	}
-	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
-	if err != nil {
-		return 0, err
-	}
-	return gcLifeTime, nil
-}
-
-func initializeExternalWorkloadGCV2(ctx context.Context, storage kv.Storage, mgr extworkload.Manager) {
-	if diagnosticmode.Enabled() {
-		logutil.BgLogger().Info("don't initialize external workload GCV2", zap.String("reason", "diagnostic mode"))
-		return
-	}
-	if !extworkload.IsMaster(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
-		return
-	}
-	gcLifeTime, err := loadExternalWorkloadGCLifeTime(ctx, storage)
-	if err != nil {
-		logutil.BgLogger().Warn("failed to load GC life time for external workload GCV2 task; TiDB will continue without external workload coordination", zap.Error(err))
-		closeExternalWorkloadManager(storage, mgr)
-		return
-	}
-	if err := mgr.InitializeGCV2(ctx, gcLifeTime); err != nil {
-		logutil.BgLogger().Warn("failed to initialize external workload GCV2 task; TiDB will continue without external workload coordination", zap.Error(err))
-		closeExternalWorkloadManager(storage, mgr)
-	}
-}
-
 func main() {
 	fset := initFlagSet()
 	if args := fset.Args(); len(args) != 0 {
@@ -457,10 +407,6 @@ func main() {
 		mustInitVersions()
 		fmt.Println(printer.GetTiDBInfo())
 		os.Exit(0)
-	}
-	if err := validateMultiKeyspaceRuntime(config.GetGlobalConfig()); err != nil {
-		fmt.Fprintln(os.Stderr, "invalid config:", err)
-		os.Exit(1)
 	}
 	// we cannot add this check inside config.Valid(), as previous '-V' also relies
 	// on initialized global config.
@@ -749,11 +695,8 @@ func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.D
 		closeExternalWorkloadManager(storage, externalWorkloadManager)
 		return nil, nil, nil, err
 	}
-	initializeExternalWorkloadGCV2(context.Background(), storage, externalWorkloadManager)
+	session.InitializeExternalWorkloadGCV2(context.Background(), storage, dom, externalWorkloadManager)
 	externalWorkloadManager = extworkload.GetManagerFromStore(storage)
-	if externalWorkloadManager == nil {
-		dom.SetExternalWorkloadManager(nil)
-	}
 	return storage, dom, externalWorkloadManager, nil
 }
 
@@ -1326,9 +1269,6 @@ func printInfo() {
 
 func runMultiKeyspaceServer() {
 	cfg := config.GetGlobalConfig()
-	if err := validateMultiKeyspaceRuntime(cfg); err != nil {
-		log.Fatal("invalid multi-keyspace runtime configuration", zap.Error(err))
-	}
 	podRuntime := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
 	mkDriver := server.NewMultiKeyspaceDriver(podRuntime.Manager())
 	svr, err := server.NewMultiKeyspaceServer(cfg, mkDriver)

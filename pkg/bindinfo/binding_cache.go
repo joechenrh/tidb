@@ -62,13 +62,6 @@ type bindingCacheUpdater struct {
 	lastUpdateTime atomic.Value
 }
 
-func (u *bindingCacheUpdater) keyspaceVars() *vardef.KeyspaceVars {
-	if u.ksVars != nil {
-		return u.ksVars
-	}
-	return vardef.DefaultKeyspaceVars()
-}
-
 // LoadFromStorageToCache loads bindings from the storage into the cache.
 func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) (err error) {
 	cacheSizeChange := false
@@ -151,7 +144,7 @@ func (u *bindingCacheUpdater) UpdateBindingUsageInfoToStorage() error {
 			bindingLogger().Warn("panic when update usage info for binding", zap.Any("recover", r))
 		}
 	}()
-	if !u.keyspaceVars().EnableBindingUsage.Load() {
+	if !u.ksVars.EnableBindingUsage.Load() {
 		return nil
 	}
 	bindings := u.GetAllBindings()
@@ -165,12 +158,13 @@ func (u *bindingCacheUpdater) LastUpdateTime() types.Time {
 
 // NewBindingCacheUpdater creates a new BindingCacheUpdater.
 func NewBindingCacheUpdater(sPool util.DestroyableSessionPool) BindingCacheUpdater {
-	return NewBindingCacheUpdaterWithVars(sPool, nil)
+	return newBindingCacheUpdaterWithVars(sPool, nil)
 }
 
-// NewBindingCacheUpdaterWithVars creates a new BindingCacheUpdater bound to
-// tenant-scoped KeyspaceVars.
-func NewBindingCacheUpdaterWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars) BindingCacheUpdater {
+func newBindingCacheUpdaterWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars) BindingCacheUpdater {
+	if ksVars == nil {
+		ksVars = vardef.DefaultKeyspaceVars()
+	}
 	u := new(bindingCacheUpdater)
 	u.lastUpdateTime.Store(types.ZeroTimestamp)
 	u.sPool = sPool
@@ -316,8 +310,6 @@ type bindingCache struct {
 
 func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 	if config.GetGlobalConfig().MultiKeyspace.Enabled {
-		// Zero-goroutine map-backed cache for co-hosted keyspaces: avoids spawning
-		// 2 ristretto background goroutines and sketch/bloom buffers per tenant.
 		return &thinBindingCache{
 			maxCost: maxCost,
 		}
@@ -382,7 +374,7 @@ func (c *thinBindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest s
 	}
 	possibleBindings := make([]*Binding, 0, len(digests))
 	for _, sqlDigest := range digests {
-		if b, ok := c.bindings[sqlDigest]; ok && b != nil {
+		if b, ok := c.bindings[sqlDigest]; ok {
 			possibleBindings = append(possibleBindings, b)
 		}
 	}
@@ -430,9 +422,7 @@ func (c *thinBindingCache) SetBinding(sqlDigest string, binding *Binding) error 
 		c.digestBiMap = newDigestBiMap()
 	}
 	if old, ok := c.bindings[sqlDigest]; ok {
-		if old != nil {
-			c.memUsage -= int64(old.size())
-		}
+		c.memUsage -= int64(old.size())
 		delete(c.bindings, sqlDigest)
 		c.digestBiMap.Del(sqlDigest)
 	}
@@ -441,9 +431,7 @@ func (c *thinBindingCache) SetBinding(sqlDigest string, binding *Binding) error 
 			if c.memUsage+newSize <= c.maxCost {
 				break
 			}
-			if victim != nil {
-				c.memUsage -= int64(victim.size())
-			}
+			c.memUsage -= int64(victim.size())
 			delete(c.bindings, victimDigest)
 			c.digestBiMap.Del(victimDigest)
 		}
@@ -458,12 +446,8 @@ func (c *thinBindingCache) RemoveBinding(sqlDigest string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.bindings[sqlDigest]; ok {
-		if old != nil {
-			c.memUsage -= int64(old.size())
-		}
+		c.memUsage -= int64(old.size())
 		delete(c.bindings, sqlDigest)
-	}
-	if c.digestBiMap != nil {
 		c.digestBiMap.Del(sqlDigest)
 	}
 }
@@ -476,13 +460,9 @@ func (c *thinBindingCache) SetMemCapacity(capacity int64) {
 			if c.memUsage <= capacity {
 				break
 			}
-			if victim != nil {
-				c.memUsage -= int64(victim.size())
-			}
+			c.memUsage -= int64(victim.size())
 			delete(c.bindings, victimDigest)
-			if c.digestBiMap != nil {
-				c.digestBiMap.Del(victimDigest)
-			}
+			c.digestBiMap.Del(victimDigest)
 		}
 	}
 	c.mu.Unlock()

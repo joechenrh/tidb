@@ -850,9 +850,6 @@ func (info *resourceOptionsInfo) loadResourceOptions(userResource []*ast.Resourc
 }
 
 func whetherSavePasswordHistory(plOptions *passwordOrLockOptionsInfo, ksVars *vardef.KeyspaceVars) bool {
-	if ksVars == nil {
-		ksVars = vardef.DefaultKeyspaceVars()
-	}
 	var passwdSaveNum, passwdSaveTime int64
 	// If the user specifies a default, read the global variable.
 	if plOptions.passwordHistoryChange && plOptions.passwordHistory != notSpecified {
@@ -1356,9 +1353,6 @@ func isRole(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name, host str
 }
 
 func getUserPasswordLimit(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, name string, host string, plOptions *passwordOrLockOptionsInfo, ksVars *vardef.KeyspaceVars) (pRI *passwordReuseInfo, err error) {
-	if ksVars == nil {
-		ksVars = vardef.DefaultKeyspaceVars()
-	}
 	res := &passwordReuseInfo{notSpecified, notSpecified}
 	sql := new(strings.Builder)
 	sqlescape.MustFormatSQL(sql, `SELECT Password_reuse_history,Password_reuse_time FROM %n.%n WHERE User=%? AND Host=%?;`,
@@ -2711,10 +2705,7 @@ func userExists(ctx context.Context, sctx sessionctx.Context, name string, host 
 }
 
 func usernamePolicy(sctx sessionctx.Context) keyspace.UsernamePolicy {
-	if sctx == nil {
-		return keyspace.GetUsernamePolicyForKeyspace("")
-	}
-	return keyspace.GetUsernamePolicyForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+	return keyspace.GetUsernamePolicyForKeyspace(kv.KeyspaceName(sctx.GetStore()))
 }
 
 // userExistsWithRetryVariants reports whether (*name, host) exists in mysql.user.

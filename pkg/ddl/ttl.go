@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/ttl/cache"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -127,11 +126,7 @@ func (dc *ddlCtx) registerTTLTableIDToExternalWorkload(ctx context.Context, tabl
 	if !ok {
 		return nil
 	}
-	ksVars := dc.ksVars
-	if ksVars == nil {
-		ksVars = vardef.DefaultKeyspaceVars()
-	}
-	return manager.RegisterTTLTableInfo(ctx, tableID, ksVars.EnableTTLJob.Load())
+	return manager.RegisterTTLTableInfo(ctx, tableID, dc.keyspaceVars().EnableTTLJob.Load())
 }
 
 // tblInfo must be non-nil.

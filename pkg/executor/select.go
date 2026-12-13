@@ -351,8 +351,8 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 		lockCtx.MaxExecutionDeadline = deadline
 	}
 
-	ksBytes := kv.StoreKeyspaceBytes(sctx.GetStore())
-	ksName := kv.StoreKeyspaceName(sctx.GetStore())
+	ksBytes := kv.KeyspaceBytes(sctx.GetStore())
+	ksName := kv.KeyspaceName(sctx.GetStore())
 	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
 		if req == nil {
 			return nil
@@ -972,7 +972,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc = vars.InitStatementContext()
 	}
 	sc.SetTimeZone(vars.Location())
-	sc.SetKeyspaceBytes(kv.StoreKeyspaceBytes(ctx.GetStore()))
+	sc.SetKeyspaceBytes(kv.KeyspaceBytes(ctx.GetStore()))
 	sc.TaskID = stmtctx.AllocateTaskID()
 	if sc.CTEStorageMap == nil {
 		sc.CTEStorageMap = map[int]*CTEStorages{}

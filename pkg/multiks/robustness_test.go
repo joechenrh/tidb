@@ -17,7 +17,7 @@ package multiks_test
 import (
 	"context"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +30,6 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/session"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +38,6 @@ func TestMultiKSManagerCoalescedHydrationCancelIsolation(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var hydrations atomic.Int32
-	var closedCount atomic.Int32
 
 	mgr := multiks.NewManager(
 		multiks.Config{IdleTimeout: time.Minute, MaxActive: 10},
@@ -52,9 +50,6 @@ func TestMultiKSManagerCoalescedHydrationCancelIsolation(t *testing.T) {
 			case <-ctx.Done():
 				return nil, nil, ctx.Err()
 			}
-		}),
-		multiks.WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {
-			closedCount.Add(1)
 		}),
 	)
 	defer mgr.Close()
@@ -107,7 +102,7 @@ func TestMultiKSManagerConcurrencyChaos(t *testing.T) {
 			MaxActive:     5,
 		},
 		multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			time.Sleep(time.Duration(rand.Intn(4)) * time.Millisecond)
+			time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
 			opened.Add(1)
 			return nil, nil, nil
 		}),
@@ -126,17 +121,17 @@ func TestMultiKSManagerConcurrencyChaos(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(id + 1)))
+			rng := rand.New(rand.NewPCG(uint64(id+1), 0))
 			for time.Now().Before(stopAt) {
-				ks := fmt.Sprintf("chaos_ks_%02d", rng.Intn(numKeyspaces))
+				ks := fmt.Sprintf("chaos_ks_%02d", rng.IntN(numKeyspaces))
 				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 				h, err := mgr.Acquire(ctx, ks)
 				cancel()
 				if err == nil {
-					time.Sleep(time.Duration(rng.Intn(3)) * time.Millisecond)
+					time.Sleep(time.Duration(rng.IntN(3)) * time.Millisecond)
 					h.Release()
 				}
-				switch rng.Intn(5) {
+				switch rng.IntN(5) {
 				case 0:
 					_ = mgr.SnapshotStatus()
 				case 1:
@@ -294,21 +289,21 @@ func TestIntraTenantFastVsHeavyQueryIsolation(t *testing.T) {
 	defer dom.Close()
 
 	// Saturate heavy slots (cap = 2).
-	h1, err := dom.AcquireThinQuerySlotForClass(context.Background(), true)
+	h1, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
-	h2, err := dom.AcquireThinQuerySlotForClass(context.Background(), true)
+	h2, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
 
 	// 3rd heavy query must block and time out.
 	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, err = dom.AcquireThinQuerySlotForClass(shortCtx, true)
+	_, err = dom.AcquireThinQuerySlot(shortCtx, true)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	// Fast OLTP queries within the SAME keyspace must still succeed immediately!
-	f1, err := dom.AcquireThinQuerySlotForClass(context.Background(), false)
+	f1, err := dom.AcquireThinQuerySlot(context.Background(), false)
 	require.NoError(t, err)
-	f2, err := dom.AcquireThinQuerySlotForClass(context.Background(), false)
+	f2, err := dom.AcquireThinQuerySlot(context.Background(), false)
 	require.NoError(t, err)
 
 	activeQ, rejectedQ, _ := dom.ThinMetrics()
@@ -321,49 +316,6 @@ func TestIntraTenantFastVsHeavyQueryIsolation(t *testing.T) {
 	h2()
 	activeQ, _, _ = dom.ThinMetrics()
 	require.Equal(t, int64(0), activeQ)
-}
-
-func TestThinSetGlobalAndSetInstanceGuard(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-		conf.MultiKeyspace.LazyDDL = true
-	})
-
-	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = st.Close() })
-
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
-	require.NoError(t, err)
-	defer dom.Close()
-
-	se, err := session.CreateSession(st)
-	require.NoError(t, err)
-	defer se.Close()
-
-	origChunkSize := vardef.DefMaxChunkSize
-	// Process-global / Pod-scoped SET GLOBAL must be strictly rejected.
-	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_mem_oom_action = 'LOG'")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "multi-keyspace pool mode")
-
-	// Tenant-scoped dual-scope and KeyspaceVars SET GLOBAL succeed safely.
-	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_ddl_reorg_worker_cnt = 4")
-	require.NoError(t, err)
-	_, err = se.Execute(context.Background(), "SET GLOBAL tidb_super_read_only = OFF")
-	require.NoError(t, err)
-
-	// SET INSTANCE must be rejected.
-	_, err = se.Execute(context.Background(), "SET INSTANCE tidb_slow_log_threshold = 123")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "multi-keyspace pool mode")
-
-	// Session-level SET continues to work normally.
-	_, err = se.Execute(context.Background(), "SET SESSION sql_mode = ''")
-	require.NoError(t, err)
-	_ = origChunkSize
 }
 
 func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {

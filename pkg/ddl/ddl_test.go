@@ -257,6 +257,7 @@ func NewJobSubmitterForTest() *JobSubmitter {
 	syncMap := generic.NewSyncMap[int64, chan struct{}](8)
 	return &JobSubmitter{
 		ddlJobDoneChMap: &syncMap,
+		ksVars:          vardef.DefaultKeyspaceVars(),
 	}
 }
 

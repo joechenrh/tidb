@@ -72,7 +72,7 @@ func NewBindingHandle(sPool util.DestroyableSessionPool) BindingHandle {
 // KeyspaceVars, optionally skipping process-wide Statistics registration in
 // multi-keyspace thin mode.
 func NewBindingHandleWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars, registerGlobalStats bool) BindingHandle {
-	cache := NewBindingCacheUpdaterWithVars(sPool, ksVars)
+	cache := newBindingCacheUpdaterWithVars(sPool, ksVars)
 	op := newBindingOperator(sPool, cache)
 	auto := newBindingAuto(sPool)
 	h := &bindingHandle{BindingOperator: op, BindingCacheUpdater: cache, BindingPlanEvolution: auto}

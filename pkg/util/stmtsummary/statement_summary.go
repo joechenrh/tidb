@@ -378,10 +378,7 @@ func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
 		evictedKey := k.(*StmtDigestKey)
 		evictedVal := v.(*stmtSummaryByDigest)
 		newSsMap.other.AddEvicted(evictedKey, evictedVal, historySize)
-		ks := ""
-		if evictedVal != nil {
-			ks = evictedVal.keyspaceName
-		}
+		ks := evictedVal.keyspaceName
 		ksEvicted, ok := newSsMap.otherByKS[ks]
 		if !ok {
 			ksEvicted = newStmtSummaryByDigestEvicted()

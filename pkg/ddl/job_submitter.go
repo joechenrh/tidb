@@ -93,11 +93,7 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		err   error
 		newWs []*JobWrapper
 	)
-	ksVars := s.ksVars
-	if ksVars == nil {
-		ksVars = vardef.DefaultKeyspaceVars()
-	}
-	fastCreate := ksVars.EnableFastCreateTable.Load()
+	fastCreate := s.ksVars.EnableFastCreateTable.Load()
 	if fastCreate {
 		newWs, err = mergeCreateTableJobs(jobWs)
 		if err != nil {

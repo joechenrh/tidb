@@ -125,7 +125,8 @@ type StmtSummary struct {
 	optGroupByUser         *atomic2.Bool
 
 	// Locking invariant:
-	//   - windowLock protects the current window and its LRU membership and order.
+	//   - windowLock protects the current window, its LRU membership and order,
+	//     and its per-keyspace evicted map (evictedByKS).
 	//   - lockedStmtRecord.Mutex protects the mutable fields of that record.
 	//   - When both are needed, acquire windowLock before the record mutex. Code
 	//     holding only a record mutex must never try to acquire windowLock.
@@ -394,25 +395,23 @@ func (s *StmtSummary) Evicted() []types.Datum {
 	count := int64(s.window.evicted.count())
 	begin := s.window.begin
 	s.windowLock.Unlock()
-	if count == 0 {
-		return nil
-	}
-	beginTime := types.NewTime(types.FromGoTime(begin), mysql.TypeTimestamp, 0)
-	end := types.NewTime(types.FromGoTime(timeNow()), mysql.TypeTimestamp, 0)
-	return types.MakeDatums(beginTime, end, count)
+	return makeEvictedDatums(begin, count)
 }
 
 // EvictedForKeyspace returns the number of statements evicted for keyspaceName
 // in the current time window.
 func (s *StmtSummary) EvictedForKeyspace(keyspaceName string) []types.Datum {
 	s.windowLock.Lock()
-	ev := s.window.evictedForKeyspace(keyspaceName)
+	var count int64
+	if ev := s.window.evictedByKS[keyspaceName]; ev != nil {
+		count = int64(ev.count())
+	}
 	begin := s.window.begin
 	s.windowLock.Unlock()
-	if ev == nil {
-		return nil
-	}
-	count := int64(ev.count())
+	return makeEvictedDatums(begin, count)
+}
+
+func makeEvictedDatums(begin time.Time, count int64) []types.Datum {
 	if count == 0 {
 		return nil
 	}
@@ -652,12 +651,11 @@ func (s *StmtSummary) evictedLogLoop() {
 // according to the LRU strategy. All evicted data will be aggregated
 // into stmtEvicted.
 type stmtWindow struct {
-	begin           time.Time
-	lru             *kvcache.SimpleLRUCache // *StmtDigestKey => *lockedStmtRecord
-	evicted         *stmtEvicted
-	evictedByKSLock sync.Mutex
-	evictedByKS     map[string]*stmtEvicted
-	evictedCount    atomic.Int64 // total number of LRU evictions in this window
+	begin        time.Time
+	lru          *kvcache.SimpleLRUCache // *StmtDigestKey => *lockedStmtRecord
+	evicted      *stmtEvicted
+	evictedByKS  map[string]*stmtEvicted
+	evictedCount atomic.Int64 // total number of LRU evictions in this window
 }
 
 // onEvictFn is invoked for every LRU eviction. The callback receives the
@@ -685,52 +683,20 @@ func newStmtWindow(begin time.Time, capacity uint, onEvict onEvictFn) *stmtWindo
 			queuedForEvictedLog = onEvict(key, r.StmtRecord, w.begin, timeNow())
 		}
 		w.evicted.add(key, r.StmtRecord, queuedForEvictedLog)
-		w.evictedForKeyspaceOrCreate(r.KeyspaceName).add(key, r.StmtRecord, queuedForEvictedLog)
+		ksEvicted, ok := w.evictedByKS[r.KeyspaceName]
+		if !ok {
+			ksEvicted = newStmtEvicted()
+			w.evictedByKS[r.KeyspaceName] = ksEvicted
+		}
+		ksEvicted.add(key, r.StmtRecord, queuedForEvictedLog)
 	})
 	return w
-}
-
-func (w *stmtWindow) evictedForKeyspaceOrCreate(keyspaceName string) *stmtEvicted {
-	w.evictedByKSLock.Lock()
-	defer w.evictedByKSLock.Unlock()
-	ev, ok := w.evictedByKS[keyspaceName]
-	if !ok {
-		ev = newStmtEvicted()
-		w.evictedByKS[keyspaceName] = ev
-	}
-	return ev
-}
-
-func (w *stmtWindow) evictedForKeyspace(keyspaceName string) *stmtEvicted {
-	w.evictedByKSLock.Lock()
-	defer w.evictedByKSLock.Unlock()
-	return w.evictedByKS[keyspaceName]
-}
-
-type keyspaceEvicted struct {
-	keyspaceName string
-	evicted      *stmtEvicted
-}
-
-func (w *stmtWindow) snapshotEvictedByKS() []keyspaceEvicted {
-	w.evictedByKSLock.Lock()
-	defer w.evictedByKSLock.Unlock()
-	if len(w.evictedByKS) == 0 {
-		return nil
-	}
-	res := make([]keyspaceEvicted, 0, len(w.evictedByKS))
-	for ks, ev := range w.evictedByKS {
-		res = append(res, keyspaceEvicted{keyspaceName: ks, evicted: ev})
-	}
-	return res
 }
 
 func (w *stmtWindow) clear() {
 	w.lru.DeleteAll()
 	w.evicted = newStmtEvicted()
-	w.evictedByKSLock.Lock()
 	clear(w.evictedByKS)
-	w.evictedByKSLock.Unlock()
 	w.evictedCount.Store(0)
 }
 

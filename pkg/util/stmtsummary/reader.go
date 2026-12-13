@@ -98,7 +98,7 @@ func (ssr *stmtSummaryReader) GetStmtSummaryCurrentRows() [][]types.Datum {
 	beginTime := ssMap.beginTimeForCurInterval
 	var other *stmtSummaryByDigestEvicted
 	if ssr.filterByKeyspace {
-		other = ssMap.otherForKeyspaceLocked(ssr.keyspaceName)
+		other = ssMap.otherByKS[ssr.keyspaceName]
 	} else {
 		other = ssMap.other
 	}
@@ -133,7 +133,7 @@ func (ssr *stmtSummaryReader) GetStmtSummaryHistoryRows() [][]types.Datum {
 	values := ssMap.summaryMap.Values()
 	var other *stmtSummaryByDigestEvicted
 	if ssr.filterByKeyspace {
-		other = ssMap.otherForKeyspaceLocked(ssr.keyspaceName)
+		other = ssMap.otherByKS[ssr.keyspaceName]
 	} else {
 		other = ssMap.other
 	}

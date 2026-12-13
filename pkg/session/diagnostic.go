@@ -33,7 +33,10 @@ import (
 func bootstrapSessionImplDiagnostic(ctx context.Context, store kv.Storage) (_ *domain.Domain, err error) {
 	// step1: load metadata from an already bootstrapped store.
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
-	ver := getStoreBootstrapVersionWithCache(store)
+	ver, err := getStoreBootstrapVersionWithCache(store)
+	if err != nil {
+		return nil, err
+	}
 	logutil.BgLogger().Info("initialize diagnostic session without bootstrap or upgrade", zap.Int64("version", ver))
 	if err = InitTiDBSchemaCacheSize(store); err != nil {
 		return nil, err

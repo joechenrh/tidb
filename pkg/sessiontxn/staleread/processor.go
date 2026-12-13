@@ -306,7 +306,7 @@ func getTsEvaluatorFromReadStaleness(sctx sessionctx.Context) StalenessTSEvaluat
 
 func getTSFromExternalTS(ctx context.Context, sctx sessionctx.Context) (uint64, error) {
 	if sctx.GetSessionVars().EnableExternalTSRead && !sctx.GetSessionVars().InRestrictedSQL {
-		externalTimestamp, err := GetExternalTimestamp(ctx, sctx.GetSessionVars().StmtCtx)
+		externalTimestamp, err := GetExternalTimestamp(ctx, sctx.GetStore(), sctx.GetSessionVars().StmtCtx)
 		if err != nil {
 			return 0, err
 		}

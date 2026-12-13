@@ -111,21 +111,12 @@ func WithPDClientConfig(client config.PDClient) Option {
 	}
 }
 
-// WithSharedTransport configures TiKVDriver to reuse a pooled shared PD client
-// and TiKV RPCClient across keyspaces on the same cluster.
-func WithSharedTransport(enabled bool) Option {
-	return func(c *TiKVDriver) {
-		c.sharedTransport = enabled
-	}
-}
-
 // TiKVDriver implements engine TiKV.
 type TiKVDriver struct {
 	pdConfig        config.PDClient
 	security        config.Security
 	tikvConfig      config.TiKVClient
 	txnLocalLatches config.TxnLocalLatches
-	sharedTransport bool
 }
 
 // Open opens or creates an TiKV storage with given path using global config.
@@ -155,7 +146,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	if d.sharedTransport || strings.Contains(path, "sharedTransport=true") {
+	if strings.Contains(path, "sharedTransport=true") {
 		return d.openWithSharedTransport(pdAddrsInConfigPath, disableGC, keyspaceName)
 	}
 

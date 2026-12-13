@@ -97,11 +97,22 @@ func FuzzExtractKeyspaceAndUser(f *testing.F) {
 	})
 }
 
-func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
-	stores := make(map[string]kv.Storage)
-	var mu sync.Mutex
-	for _, ks := range []string{"ks_alpha", "ks_beta"} {
-		st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Manager, string) {
+	t.Helper()
+	stores := make(map[string]kv.Storage, len(ksIDs))
+	for ks, id := range ksIDs {
+		opts := []mockstore.MockTiKVStoreOption{mockstore.WithStoreType(mockstore.EmbedUnistore)}
+		if id > 0 {
+			opts = append(opts,
+				mockstore.WithPath(t.TempDir()),
+				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+					Name:     ks,
+					State:    keyspacepb.KeyspaceState_ENABLED,
+				}),
+			)
+		}
+		st, err := mockstore.NewMockStore(opts...)
 		require.NoError(t, err)
 		stores[ks] = st
 		t.Cleanup(func() { _ = st.Close() })
@@ -114,13 +125,11 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 			RunDDL:      true,
 		},
 		multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			mu.Lock()
 			st, ok := stores[ks]
-			mu.Unlock()
 			if !ok {
 				return nil, nil, fmt.Errorf("unknown keyspace %q", ks)
 			}
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, true)
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -132,13 +141,14 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 			}
 		}),
 	)
-	defer mgr.Close()
+	t.Cleanup(mgr.Close)
 
 	cfg := config.NewConfig()
 	cfg.Host = "127.0.0.1"
 	cfg.Port = 0
 	cfg.Socket = ""
 	cfg.Status.ReportStatus = false
+	cfg.DeployMode = deploymode.Get()
 	cfg.MultiKeyspace.Enabled = true
 
 	server.RunInGoTest = true
@@ -149,9 +159,13 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 		_ = svr.Run(nil)
 	}()
 	<-server.RunInGoTestChan
-	defer svr.Close()
+	t.Cleanup(svr.Close)
 
-	addr := svr.ListenAddr().String()
+	return mgr, svr.ListenAddr().String()
+}
+
+func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
+	mgr, addr := startTestMultiKSServer(t, map[string]uint32{"ks_alpha": 0, "ks_beta": 0})
 
 	// Connect to ks_alpha and ks_beta over standard MySQL TCP on the SAME port.
 	dbAlpha, err := sql.Open("mysql", fmt.Sprintf("ks_alpha.root@tcp(%s)/", addr))
@@ -311,70 +325,7 @@ func TestMultiKeyspaceStarterUsernamePolicy(t *testing.T) {
 		conf.MultiKeyspace.Enabled = true
 	})
 
-	stores := make(map[string]kv.Storage)
-	ksIDs := map[string]uint32{"ks_alpha": 101, "ks_beta": 102}
-	var mu sync.Mutex
-	for _, ks := range []string{"ks_alpha", "ks_beta"} {
-		st, err := mockstore.NewMockStore(
-			mockstore.WithStoreType(mockstore.EmbedUnistore),
-			mockstore.WithPath(t.TempDir()),
-			mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
-				Name:     ks,
-				State:    keyspacepb.KeyspaceState_ENABLED,
-			}),
-		)
-		require.NoError(t, err)
-		stores[ks] = st
-		t.Cleanup(func() { _ = st.Close() })
-	}
-
-	mgr := multiks.NewManager(
-		multiks.Config{
-			IdleTimeout: 0,
-			MaxActive:   10,
-			RunDDL:      true,
-		},
-		multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			mu.Lock()
-			st, ok := stores[ks]
-			mu.Unlock()
-			if !ok {
-				return nil, nil, fmt.Errorf("unknown keyspace %q", ks)
-			}
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, true)
-			if err != nil {
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-		multiks.WithCloseRuntimeFunc(func(_ kv.Storage, dom *domain.Domain) {
-			if dom != nil {
-				dom.Close()
-			}
-		}),
-	)
-	defer mgr.Close()
-
-	cfg := config.NewConfig()
-	cfg.Host = "127.0.0.1"
-	cfg.Port = 0
-	cfg.Socket = ""
-	cfg.Status.ReportStatus = false
-	cfg.DeployMode = deploymode.Starter
-	cfg.MultiKeyspace.Enabled = true
-
-	server.RunInGoTest = true
-	server.RunInGoTestChan = make(chan struct{})
-	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
-	require.NoError(t, err)
-	go func() {
-		_ = svr.Run(nil)
-	}()
-	<-server.RunInGoTestChan
-	defer svr.Close()
-
-	addr := svr.ListenAddr().String()
+	_, addr := startTestMultiKSServer(t, map[string]uint32{"ks_alpha": 101, "ks_beta": 102})
 
 	dbAlpha, err := sql.Open("mysql", fmt.Sprintf("ks_alpha.root@tcp(%s)/", addr))
 	require.NoError(t, err)

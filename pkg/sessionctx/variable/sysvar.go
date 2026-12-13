@@ -1798,9 +1798,9 @@ var defaultSysVars = []*SysVar{
 	},
 	{
 		Scope: vardef.ScopeGlobal, Name: vardef.TiDBAutoAnalyzeConcurrency,
-		Value:              strconv.Itoa(vardef.DefTiDBAutoAnalyzeConcurrency),
-		Type:               vardef.TypeInt,
-		MinValue:           0, MaxValue: math.MaxInt32,
+		Value:    strconv.Itoa(vardef.DefTiDBAutoAnalyzeConcurrency),
+		Type:     vardef.TypeInt,
+		MinValue: 0, MaxValue: math.MaxInt32,
 		KeyspaceScopedHook: true,
 		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
 			return strconv.FormatInt(int64(s.GetKeyspaceVars().AutoAnalyzeConcurrency.Load()), 10), nil
@@ -3065,11 +3065,15 @@ var defaultSysVars = []*SysVar{
 		}
 		return nil
 	}},
-	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBRedactLog, Value: vardef.DefTiDBRedactLog, Type: vardef.TypeEnum, PossibleValues: []string{vardef.Off, vardef.On, vardef.Marker}, InternalSessionVariable: true,
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBRedactLog, Value: vardef.DefTiDBRedactLog, Type: vardef.TypeEnum, PossibleValues: []string{vardef.Off, vardef.On, vardef.Marker}, InternalSessionVariable: true, KeyspaceScopedHook: true,
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
-			s.EnableRedactLog = val
+			if s != nil {
+				s.EnableRedactLog = val
+			}
 			// NOTE: switch of errors is a singleton, thus we can not set it for different sessions
-			errors.RedactLogEnabled.Store(val)
+			if s == nil || !s.InMultiKSThinMode {
+				errors.RedactLogEnabled.Store(val)
+			}
 			return nil
 		},
 		SetSession: func(s *SessionVars, val string) error {

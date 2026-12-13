@@ -1883,6 +1883,9 @@ func (c *Config) Valid() error {
 	if c.MultiKeyspace.Enabled && (c.Standby.StandByMode || c.KeyspaceActivateMode) {
 		return fmt.Errorf("can't set multi-keyspace mode with standby or keyspace-activate mode at the same time")
 	}
+	if c.MultiKeyspace.Enabled && len(c.KeyspaceName) > 0 {
+		return fmt.Errorf("keyspace-name cannot be set when multi-keyspace mode is enabled")
+	}
 	if c.KeyspaceActivateMode && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("keyspace-activate can only be configured for starter deploy mode")
 	}

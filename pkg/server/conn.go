@@ -152,24 +152,21 @@ var (
 
 // newClientConn creates a *clientConn object.
 func newClientConn(s *Server) *clientConn {
-	var alloc arena.Allocator
-	if s != nil && s.cfg != nil && s.cfg.MultiKeyspace.Enabled {
-		alloc = clientConnAllocPool.Get().(arena.Allocator)
-		alloc.Reset()
-	} else {
-		alloc = arena.NewAllocator(32 * 1024)
-	}
 	cc := &clientConn{
 		server:       s,
 		connectionID: s.nextConnID(),
 		collation:    mysql.DefaultCollationID,
-		alloc:        alloc,
 		chunkAlloc:   chunk.NewAllocator(),
 		status:       connStatusDispatching,
 		lastActive:   time.Now(),
 		authPlugin:   mysql.AuthNativePassword,
 		quit:         make(chan struct{}),
 		ppEnabled:    s.cfg.ProxyProtocol.Networks != "",
+	}
+	if cc.isMultiKeyspace() {
+		cc.ensureAlloc()
+	} else {
+		cc.alloc = arena.NewAllocator(32 * 1024)
 	}
 
 	if intest.InTest {
@@ -522,7 +519,7 @@ func (cc *clientConn) writeInitialHandshake(ctx context.Context) error {
 	data = append(data, cc.salt[8:]...)
 	data = append(data, 0)
 	// auth-plugin name
-	if cc.server.multiKSDriver != nil {
+	if cc.isMultiKeyspace() {
 		// In multi-keyspace mode the target keyspace is only known after the client
 		// sends HandshakeResponse41 (username/connect-attrs). Advertise the default
 		// auth plugin without hydrating any keyspace; checkAuthPlugin will issue an
@@ -872,7 +869,7 @@ func (cc *clientConn) openSession() error {
 		ctx *TiDBContext
 		err error
 	)
-	if cc.server.multiKSDriver != nil {
+	if cc.isMultiKeyspace() {
 		ksName, bareUser := ExtractKeyspaceAndUser(cc.user, cc.attrs)
 		if cc.keyspaceName != "" {
 			// On an already-bound connection (e.g. COM_CHANGE_USER), preserve the
@@ -888,7 +885,7 @@ func (cc *clientConn) openSession() error {
 		}
 		cc.keyspaceName = ksName
 		cc.bareUser = bareUser
-		ctx, err = cc.server.multiKSDriver.OpenCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+		ctx, err = cc.server.multiKSDriver.openCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	} else {
 		ctx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	}
@@ -952,16 +949,20 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 	return nil
 }
 
+func (cc *clientConn) isMultiKeyspace() bool {
+	return cc.server.multiKSDriver != nil
+}
+
 func (cc *clientConn) effectiveKeyspaceName() string {
 	if cc.keyspaceName != "" {
 		return cc.keyspaceName
 	}
 	if ctx := cc.getCtx(); ctx != nil && ctx.Session != nil {
-		if ks := kv.StoreKeyspaceName(ctx.GetStore()); ks != "" {
+		if ks := kv.KeyspaceName(ctx.GetStore()); ks != "" {
 			return ks
 		}
 	}
-	if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+	if cc.isMultiKeyspace() {
 		return ""
 	}
 	return keyspace.GetKeyspaceNameBySettings()
@@ -1258,7 +1259,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 					terror.Log(err)
 				}
 			}, nil)
-		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+		if cc.isMultiKeyspace() {
 			cc.releaseIdleBuffers()
 		}
 
@@ -1305,7 +1306,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 			return
 		}
 
-		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+		if cc.isMultiKeyspace() {
 			cc.releaseIdleBuffers()
 		} else {
 			cc.alloc.Reset()
@@ -1316,7 +1317,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		cc.pkt.SetReadTimeout(time.Duration(waitTimeout) * time.Second)
 		start := time.Now()
 		data, err := cc.readPacket()
-		if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+		if cc.isMultiKeyspace() {
 			cc.ensureAlloc()
 		}
 		if err != nil {
@@ -2201,7 +2202,7 @@ func (cc *clientConn) prefetchPointPlanKeys(ctx context.Context, stmts []ast.Stm
 	snapshot := txn.GetSnapshot()
 	var keyspaceBytes []byte
 	if ctx := cc.getCtx(); ctx != nil && ctx.Session != nil {
-		keyspaceBytes = kv.StoreKeyspaceBytes(ctx.GetStore())
+		keyspaceBytes = kv.KeyspaceBytes(ctx.GetStore())
 	}
 	setResourceGroupTaggerForMultiStmtPrefetch(snapshot, sqls, keyspaceBytes)
 	idxVals, err1 := snapshot.BatchGet(ctx, idxKeys)
@@ -2804,7 +2805,7 @@ func (cc *clientConn) ensureAlloc() {
 }
 
 func (cc *clientConn) setConn(conn net.Conn) {
-	if cc.server != nil && cc.server.cfg != nil && cc.server.cfg.MultiKeyspace.Enabled {
+	if cc.isMultiKeyspace() {
 		cc.bufReadConn = util2.NewBufferedReadConnWithSize(conn, util2.ThinReaderSize)
 	} else {
 		cc.bufReadConn = util2.NewBufferedReadConn(conn)
@@ -2933,8 +2934,8 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
 	var tidbCtx *TiDBContext
-	if cc.server.multiKSDriver != nil && cc.keyspaceName != "" {
-		tidbCtx, err = cc.server.multiKSDriver.OpenCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
+	if cc.isMultiKeyspace() && cc.keyspaceName != "" {
+		tidbCtx, err = cc.server.multiKSDriver.openCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	} else {
 		tidbCtx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	}

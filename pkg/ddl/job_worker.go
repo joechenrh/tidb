@@ -254,10 +254,9 @@ func NewReorgContext() *ReorgContext {
 	}
 }
 
-// NewReorgContextWithStore returns a new ddl job context bound to store's keyspace.
-func NewReorgContextWithStore(store kv.Storage) *ReorgContext {
+func newReorgContextWithStore(store kv.Storage) *ReorgContext {
 	ctx := NewReorgContext()
-	ctx.keyspaceBytes = kv.StoreKeyspaceBytes(store)
+	ctx.keyspaceBytes = kv.KeyspaceBytes(store)
 	return ctx
 }
 

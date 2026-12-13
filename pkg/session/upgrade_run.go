@@ -119,6 +119,12 @@ const (
 	// BR also uses this read-only policy so creating a session or domain does
 	// not change the target cluster's MDL setting.
 	mdlInitKeepDisabledOnNull
+
+	// mdlInitRequireEnabled enables persisted MDL when the metadata key is
+	// absent and rejects an explicit persisted OFF value without mutating
+	// process-wide MDL state. Multi-keyspace pool hydration uses this to enforce
+	// homogeneous MDL=ON across co-hosted keyspaces.
+	mdlInitRequireEnabled
 )
 
 // InitMDLVariableForBR loads MDL without changing persisted metadata. BR runs
@@ -143,11 +149,18 @@ func initMDLVariable(store kv.Storage, policy mdlInitPolicy) (isNull bool, err e
 			return err
 		}
 		switch policy {
-		case mdlInitEnableOnNull:
+		case mdlInitEnableOnNull, mdlInitRequireEnabled:
 			if isNull {
 				enable = true
-				logutil.BgLogger().Info("metadata lock is null, set to enabled")
+				logutil.BgLogger().Info("metadata lock is null, set to enabled",
+					zap.String("keyspace", store.GetKeyspace()))
 				return t.SetMetadataLock(true)
+			}
+			if policy == mdlInitRequireEnabled && !enable {
+				return errors.Errorf(
+					"cannot hydrate keyspace %q in shared multi-keyspace pool: persisted tidb_enable_metadata_lock is OFF (route heterogeneous keyspace to a dedicated TiDB instance)",
+					store.GetKeyspace(),
+				)
 			}
 		case mdlInitKeepDisabledOnNull:
 			// A missing key is read as disabled and remains absent.

@@ -62,7 +62,7 @@ func (do *Domain) initDomainSysVars() {
 	variable.ChangeSchemaCacheSize = do.isSyncer.ChangeSchemaCacheSize
 
 	variable.ChangePDMetadataCircuitBreakerErrorRateThresholdRatio = changePDMetadataCircuitBreakerErrorRateThresholdRatio
-	variable.UpdateExternalWorkloadTTLJobEnable = do.updateExternalWorkloadTTLJobEnable
+	variable.UpdateExternalWorkloadTTLJobEnable = do.UpdateExternalWorkloadTTLJobEnable
 }
 
 // setStatsCacheCapacity sets statsCache cap
@@ -142,10 +142,6 @@ func (*Domain) setGlobalResourceControl(enable bool) {
 // UpdateExternalWorkloadTTLJobEnable notifies this Domain's external workload
 // manager when tidb_ttl_job_enable changes on a master SQL frontend node.
 func (do *Domain) UpdateExternalWorkloadTTLJobEnable(ctx context.Context, enable bool) error {
-	return do.updateExternalWorkloadTTLJobEnable(ctx, enable)
-}
-
-func (do *Domain) updateExternalWorkloadTTLJobEnable(ctx context.Context, enable bool) error {
 	if !extworkload.IsMaster(do.extWorkloadMgr) {
 		return nil
 	}

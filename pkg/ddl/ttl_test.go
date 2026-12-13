@@ -294,7 +294,7 @@ func TestExternalWorkloadTTLTableReportsOnlyFromMaster(t *testing.T) {
 	}
 
 	master := &fakeExternalWorkloadManager{role: config.RoleMaster}
-	dc := &ddlCtx{extWorkload: master}
+	dc := &ddlCtx{extWorkload: master, ksVars: vardef.DefaultKeyspaceVars()}
 	require.NoError(t, dc.registerTTLTableToExternalWorkload(context.Background(), tblInfo))
 	require.Equal(t, int64(123), master.registeredTable)
 	require.False(t, master.registerEnabled)
@@ -303,7 +303,7 @@ func TestExternalWorkloadTTLTableReportsOnlyFromMaster(t *testing.T) {
 	require.Equal(t, int64(123), master.deletedTable)
 
 	ttlWorker := &fakeExternalWorkloadManager{role: config.RoleTTLTaskWorker}
-	dc = &ddlCtx{extWorkload: ttlWorker}
+	dc = &ddlCtx{extWorkload: ttlWorker, ksVars: vardef.DefaultKeyspaceVars()}
 	require.NoError(t, dc.registerTTLTableToExternalWorkload(context.Background(), tblInfo))
 	require.NoError(t, dc.deleteTTLTableFromExternalWorkload(context.Background(), tblInfo.ID))
 	require.Equal(t, int64(123), ttlWorker.registeredTable)
@@ -312,7 +312,7 @@ func TestExternalWorkloadTTLTableReportsOnlyFromMaster(t *testing.T) {
 
 func TestExternalWorkloadTTLTableRegisterSkipsDisabledTTL(t *testing.T) {
 	manager := &fakeExternalWorkloadManager{role: config.RoleMaster}
-	dc := &ddlCtx{extWorkload: manager}
+	dc := &ddlCtx{extWorkload: manager, ksVars: vardef.DefaultKeyspaceVars()}
 	require.NoError(t, dc.registerTTLTableToExternalWorkload(context.Background(), &model.TableInfo{
 		ID:      123,
 		TTLInfo: &model.TTLInfo{Enable: false},
@@ -323,7 +323,7 @@ func TestExternalWorkloadTTLTableRegisterSkipsDisabledTTL(t *testing.T) {
 func TestExternalWorkloadTTLTableRegisterReturnsError(t *testing.T) {
 	boom := errors.New("boom")
 	manager := &fakeExternalWorkloadManager{role: config.RoleMaster, registerErr: boom}
-	dc := &ddlCtx{extWorkload: manager}
+	dc := &ddlCtx{extWorkload: manager, ksVars: vardef.DefaultKeyspaceVars()}
 	err := dc.registerTTLTableToExternalWorkload(context.Background(), &model.TableInfo{
 		ID:      123,
 		TTLInfo: &model.TTLInfo{Enable: true},
@@ -334,7 +334,7 @@ func TestExternalWorkloadTTLTableRegisterReturnsError(t *testing.T) {
 func TestExternalWorkloadTTLTableDeleteReturnsError(t *testing.T) {
 	boom := errors.New("boom")
 	manager := &fakeExternalWorkloadManager{role: config.RoleMaster, deleteErr: boom}
-	dc := &ddlCtx{extWorkload: manager}
+	dc := &ddlCtx{extWorkload: manager, ksVars: vardef.DefaultKeyspaceVars()}
 	err := dc.deleteTTLTableFromExternalWorkload(context.Background(), 123)
 	require.ErrorIs(t, err, boom)
 	require.Equal(t, int64(123), manager.deletedTable)
@@ -342,7 +342,7 @@ func TestExternalWorkloadTTLTableDeleteReturnsError(t *testing.T) {
 
 func TestExternalWorkloadTTLTableSyncDeletesDisabledTTL(t *testing.T) {
 	manager := &fakeExternalWorkloadManager{role: config.RoleMaster}
-	dc := &ddlCtx{extWorkload: manager}
+	dc := &ddlCtx{extWorkload: manager, ksVars: vardef.DefaultKeyspaceVars()}
 	require.NoError(t, dc.syncTTLTableToExternalWorkload(context.Background(), &model.TableInfo{
 		ID:      123,
 		TTLInfo: &model.TTLInfo{Enable: false},

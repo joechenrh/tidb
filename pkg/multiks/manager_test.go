@@ -54,17 +54,19 @@ func TestManagerSingleflightAndRefcount(t *testing.T) {
 
 	const workers = 16
 	handles := make([]*Handle, workers)
+	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			h, err := mgr.Acquire(context.Background(), "ks_alpha")
-			require.NoError(t, err)
-			handles[idx] = h
+			handles[idx], errs[idx] = mgr.Acquire(context.Background(), "ks_alpha")
 		}(i)
 	}
 	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
 
 	require.Equal(t, int32(1), hydrateCount.Load(), "concurrent cold acquires must coalesce via singleflight")
 	snap := mgr.SnapshotStatus()
@@ -127,20 +129,41 @@ func TestManagerIdleTTLEvictionAndRehydration(t *testing.T) {
 	h2.Release()
 }
 
-func TestManagerLRUCapacityEviction(t *testing.T) {
-	var evicted []string
-	var mu sync.Mutex
+func TestManagerAcquireRejectsInvalidKeyspaceNames(t *testing.T) {
+	var hydrateCount atomic.Int32
+	mgr := NewManager(
+		Config{MaxActive: 4},
+		WithHydrateFunc(func(_ context.Context, _ string) (kv.Storage, *domain.Domain, error) {
+			hydrateCount.Add(1)
+			return nil, nil, nil
+		}),
+	)
+	defer mgr.Close()
 
+	_, err := mgr.Acquire(context.Background(), "")
+	require.ErrorIs(t, err, errEmptyKeyspace)
+
+	for _, sysName := range []string{"SYSTEM", "system", "System"} {
+		_, err = mgr.Acquire(context.Background(), sysName)
+		require.ErrorIs(t, err, errInvalidKeyspace)
+		require.ErrorContains(t, err, "SYSTEM keyspace cannot be acquired in multi-keyspace pool mode")
+	}
+
+	for _, badName := range []string{"ks#frag", "ks&x=1", "ks?a=b", "ks/path", "ks space", "123456789012345678901"} {
+		_, err = mgr.Acquire(context.Background(), badName)
+		require.ErrorIs(t, err, errInvalidKeyspace, "expected rejection for %q", badName)
+	}
+
+	require.Zero(t, hydrateCount.Load())
+}
+
+func TestManagerLRUCapacityEviction(t *testing.T) {
 	mgr := NewManager(
 		Config{IdleTimeout: 0, MaxActive: 2},
 		WithHydrateFunc(func(_ context.Context, _ string) (kv.Storage, *domain.Domain, error) {
 			return nil, nil, nil
 		}),
-		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {
-			mu.Lock()
-			evicted = append(evicted, "evicted")
-			mu.Unlock()
-		}),
+		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {}),
 	)
 	defer mgr.Close()
 
@@ -151,7 +174,7 @@ func TestManagerLRUCapacityEviction(t *testing.T) {
 
 	// Both active: 3rd keyspace must fail cleanly with capacity error.
 	_, err = mgr.Acquire(context.Background(), "ks_3")
-	require.ErrorIs(t, err, ErrMaxActiveKeyspacesReached)
+	require.ErrorIs(t, err, errMaxActiveKeyspacesReached)
 
 	// Release ks_1 first, then ks_2 so ks_1 is LRU idle.
 	h1.Release()
@@ -201,7 +224,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 			mu.Lock()
 			st := stores[ks]
 			mu.Unlock()
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, true)
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -291,7 +314,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	defer dom.Close()
 
 	// Before any DDL runs, DDL workers must stay dormant.
-	require.False(t, dom.ThinDDLStarted(), "lazy DDL must stay dormant before first DDL statement")
+	require.Equal(t, "dormant", dom.ThinDDLState(), "lazy DDL must stay dormant before first DDL statement")
 
 	se, err := session.CreateSession(st)
 	require.NoError(t, err)
@@ -303,7 +326,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	for _, rs := range rss {
 		require.NoError(t, rs.Close())
 	}
-	require.False(t, dom.ThinDDLStarted(), "SELECT must not trigger lazy DDL activation")
+	require.Equal(t, "dormant", dom.ThinDDLState(), "SELECT must not trigger lazy DDL activation")
 	require.Equal(t, vardef.DefInitChunkSize, se.GetSessionVars().BatchSize.InitChunkSize)
 	require.Equal(t, vardef.DefMaxChunkSize, se.GetSessionVars().BatchSize.MaxChunkSize)
 	require.Equal(t, vardef.DefDistSQLScanConcurrency, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
@@ -315,7 +338,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	// First DDL statement must transparently activate DDL and succeed.
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.lazy_ddl_t (id INT PRIMARY KEY, v VARCHAR(32))")
 	require.NoError(t, err)
-	require.True(t, dom.ThinDDLStarted(), "first DDL must activate thin DDL runtime")
+	require.Equal(t, "active", dom.ThinDDLState(), "first DDL must activate thin DDL runtime")
 
 	_, err = se.Execute(context.Background(), "INSERT INTO test.lazy_ddl_t VALUES (1, 'ok')")
 	require.NoError(t, err)
@@ -350,18 +373,18 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	require.NoError(t, err)
 
 	// 1. Per-keyspace concurrency admission control blocks above limit and respects ctx timeout.
-	rel1, err := dom.AcquireThinQuerySlot(context.Background())
+	rel1, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
-	rel2, err := dom.AcquireThinQuerySlot(context.Background())
+	rel2, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
 
 	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	_, err = dom.AcquireThinQuerySlot(shortCtx)
+	_, err = dom.AcquireThinQuerySlot(shortCtx, true)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	rel1()
-	rel3, err := dom.AcquireThinQuerySlot(context.Background())
+	rel3, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
 	rel2()
 	rel3()

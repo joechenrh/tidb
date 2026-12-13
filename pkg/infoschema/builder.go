@@ -1196,6 +1196,9 @@ var (
 	sharedVirtualSchemas   = make(map[sharedVirtualSchemaKey][]*schemaTables)
 )
 
+// getOrBuildSharedVirtualSchemas returns immutable built-in virtual schemas
+// (INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, METRICS_SCHEMA) shared across schema
+// reloads and co-hosted keyspaces. Callers must not mutate the returned tables.
 func getOrBuildSharedVirtualSchemas(enableStorageClass bool) ([]*schemaTables, error) {
 	key := sharedVirtualSchemaKey{
 		driverCount:        len(drivers),
@@ -1244,9 +1247,6 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 		return nil
 	}
 	enableStorageClass := config.GetGlobalConfig().EnableStorageClass
-	// Reuse immutable built-in virtual schemas (INFORMATION_SCHEMA,
-	// PERFORMANCE_SCHEMA, METRICS_SCHEMA) across schema reloads and co-hosted
-	// keyspaces instead of reconstructing ~350 virtual table.Table objects each time.
 	virtualDBs, err := getOrBuildSharedVirtualSchemas(enableStorageClass)
 	if err != nil {
 		return errors.Trace(err)

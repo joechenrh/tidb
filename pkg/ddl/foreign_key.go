@@ -458,9 +458,6 @@ func checkTableHasForeignKeyReferred(is infoschemactx.MetaOnlyInfoSchema, schema
 }
 
 func checkDropTableHasForeignKeyReferredInOwner(enableFK bool, infoCache *infoschema.InfoCache, job *model.Job, args *model.DropTableArgs) error {
-	if !enableFK {
-		return nil
-	}
 	// DROP TABLE jobs commit independently. Only a self-reference is safe to
 	// ignore; another table named in the statement may survive a later job.
 	objectIdents := []ast.Ident{{Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName)}}
@@ -709,7 +706,7 @@ func checkAddForeignKeyValidInOwner(enableFK bool, infoCache *infoschema.InfoCac
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err = checkAddForeignKeyValid(enableFK, is, schema, tbInfo, fk, fkCheck)
+	err = checkTableForeignKeyValid(is, schema, tbInfo, fk, fkCheck)
 	if err != nil {
 		return errors.Trace(err)
 	}

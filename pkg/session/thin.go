@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
@@ -45,35 +44,15 @@ var (
 	thinProcessInitDone bool
 )
 
-// ResetThinPodBaselineForTest resets the one-time system timezone initialization
-// flag for unit tests exercising multiple independent Pod baselines.
-func ResetThinPodBaselineForTest() {
-	thinProcessInitMu.Lock()
-	thinProcessInitDone = false
-	thinProcessInitMu.Unlock()
-}
-
-// BootstrapThinKeyspaceSession hydrates a lightweight Domain for a single
-// keyspace inside a multi-keyspace TiDB pool using the global LazyDDL setting.
-func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, runDDL bool) (*domain.Domain, error) {
-	return BootstrapThinKeyspaceSessionWithLazyDDL(ctx, store, runDDL, config.GetGlobalConfig().MultiKeyspace.LazyDDL)
-}
-
-// BootstrapThinKeyspaceSessionWithLazyDDL hydrates a lightweight Domain for a
-// single keyspace inside a multi-keyspace TiDB pool. If the keyspace has never
-// been bootstrapped, it performs initial schema bootstrap once; otherwise it
-// takes the fast hydration path with zero pinned internal sessions and zero
-// heavy background loops (no DXF, no stats auto-analyze/owner, no bindinfo
-// owner/GC loop, no instance plan cache background loops, no TTL, no MV
-// service, no GC worker, no runaway sync loop, no plan replayer workers, no
-// telemetry). When lazyDDL is true, DDL workers and owner election stay dormant
-// until the keyspace's first DDL statement.
+// BootstrapThinKeyspaceSessionWithLazyDDL bootstraps or hydrates a lightweight
+// Domain for a co-hosted keyspace in a multi-keyspace TiDB pool. When lazyDDL
+// is true, DDL workers and owner election stay dormant until the first DDL statement.
 func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Storage, runDDL, lazyDDL bool) (_ *domain.Domain, err error) {
 	if err = initLegacyECDSASessionToken(store, false); err != nil {
 		return nil, err
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
-	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	ver, err := getStoreBootstrapVersionWithCache(store)
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +83,7 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		if err = initLegacyECDSASessionToken(store, false); err != nil {
 			return nil, err
 		}
-	}
-
-	if err = checkAndInitThinMDL(store); err != nil {
+	} else if err = checkAndInitThinMDL(store); err != nil {
 		return nil, err
 	}
 
@@ -149,11 +126,14 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	} else {
 		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
 	}
-	initThinExternalWorkloadGCV2(ctx, store, dom, extMgr)
+	InitializeExternalWorkloadGCV2(ctx, store, dom, extMgr)
 	return dom, nil
 }
 
-func initThinExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
+// InitializeExternalWorkloadGCV2 initializes the keyspace-level GCV2 task on
+// the external workload controller using the store's effective tidb_gc_life_time,
+// detaching and closing mgr on failure so TiDB continues without external coordination.
+func InitializeExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
 	if diagnosticmode.Enabled() || !extworkload.IsMaster(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
 		return
 	}
@@ -161,7 +141,7 @@ func initThinExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *do
 	if err != nil {
 		logutil.BgLogger().Warn("failed to open session for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachThinExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(store, dom, mgr)
 		return
 	}
 	defer se.Close()
@@ -169,32 +149,30 @@ func initThinExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *do
 	if err != nil {
 		logutil.BgLogger().Warn("failed to load GC life time for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachThinExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(store, dom, mgr)
 		return
 	}
 	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
 	if err != nil {
 		logutil.BgLogger().Warn("failed to parse GC life time for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachThinExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(store, dom, mgr)
 		return
 	}
 	if err := mgr.InitializeGCV2(ctx, gcLifeTime); err != nil {
 		logutil.BgLogger().Warn("failed to initialize external workload GCV2 task; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachThinExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(store, dom, mgr)
 	}
 }
 
-func detachThinExternalWorkloadManager(store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
+func detachExternalWorkloadManager(store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
 	extworkload.SetManagerForStore(store, nil)
 	if dom != nil {
 		dom.SetExternalWorkloadManager(nil)
 	}
-	if mgr != nil {
-		if err := mgr.Close(); err != nil {
-			logutil.BgLogger().Warn("failed to close detached external workload manager", zap.Error(err))
-		}
+	if err := mgr.Close(); err != nil {
+		logutil.BgLogger().Warn("failed to close detached external workload manager", zap.Error(err))
 	}
 }
 
@@ -223,11 +201,9 @@ func classifyThinQuery(stmtNode ast.StmtNode) (guard bool, heavy bool) {
 		if st.From.TableRefs.Right != nil || st.GroupBy != nil || st.Having != nil || st.OrderBy != nil || st.Distinct || len(st.WindowSpecs) > 0 {
 			return true, true
 		}
-		// Unbounded full-table scan without WHERE or LIMIT -> heavy.
 		if st.Where == nil && st.Limit == nil {
 			return true, true
 		}
-		// Subquery in FROM (derived table), TABLESAMPLE, or non-simple table source -> heavy.
 		if ts, ok := st.From.TableRefs.Left.(*ast.TableSource); ok {
 			tn, isTable := ts.Source.(*ast.TableName)
 			if !isTable || tn.TableSample != nil {
@@ -304,38 +280,10 @@ func (r *thinGuardedRecordSet) Close() error {
 }
 
 // checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted
-// keyspaces in a multi-keyspace TiDB pool. Uninitialized keyspaces persist
-// MDL=ON; legacy keyspaces with persisted MDL=OFF are rejected (Fail-Closed)
-// without mutating the process-wide vardef.IsMDLEnabled() state.
+// keyspaces in a multi-keyspace TiDB pool.
 func checkAndInitThinMDL(store kv.Storage) error {
-	enable := false
-	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
-		t := meta.NewMutator(txn)
-		var isNull bool
-		var getErr error
-		enable, isNull, getErr = t.GetMetadataLock()
-		if getErr != nil {
-			return getErr
-		}
-		if isNull {
-			enable = true
-			logutil.BgLogger().Info("metadata lock is null, set to enabled",
-				zap.String("keyspace", store.GetKeyspace()))
-			return t.SetMetadataLock(true)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if !enable {
-		return errors.Errorf(
-			"cannot hydrate keyspace %q in shared multi-keyspace pool: persisted tidb_enable_metadata_lock is OFF (route heterogeneous keyspace to a dedicated TiDB instance)",
-			store.GetKeyspace(),
-		)
-	}
-	vardef.SetEnableMDL(true)
-	return nil
+	_, err := initMDLVariable(store, mdlInitRequireEnabled)
+	return err
 }
 
 // validateAndInitThinSystemDBBaseline verifies that the hydrating keyspace's

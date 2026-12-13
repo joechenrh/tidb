@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -251,7 +252,7 @@ func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
 	tk.MustExec("set global tidb_gc_life_time = '24h'")
 
 	mgr := &gcv2InitManager{}
-	initializeExternalWorkloadGCV2(context.Background(), store, mgr)
+	session.InitializeExternalWorkloadGCV2(context.Background(), store, nil, mgr)
 
 	require.Equal(t, 1, mgr.initCnt)
 	require.Equal(t, 24*time.Hour, mgr.gcLifeTime)
@@ -259,7 +260,7 @@ func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
 	t.Run("diagnostic mode", func(t *testing.T) {
 		t.Cleanup(diagnosticmode.SetForTest(true))
 		diagnosticMgr := &gcv2InitManager{}
-		initializeExternalWorkloadGCV2(context.Background(), store, diagnosticMgr)
+		session.InitializeExternalWorkloadGCV2(context.Background(), store, nil, diagnosticMgr)
 		require.Zero(t, diagnosticMgr.initCnt)
 	})
 }
@@ -429,41 +430,25 @@ func TestSetupKeyspaceObservabilityForStarterSkipsNonTiKV(t *testing.T) {
 	require.Empty(t, config.GetGlobalConfig().GetKeyspaceObservabilityMetricLabels())
 }
 
-func TestValidateMultiKeyspaceRuntime(t *testing.T) {
-	cfg := config.NewConfig()
-	cfg.KeyspaceName = ""
-	require.NoError(t, validateMultiKeyspaceRuntime(cfg))
-
-	cfg.MultiKeyspace.Enabled = true
+func TestSetupKeyspaceObservabilityForStarterSkipsMultiKeyspace(t *testing.T) {
 	if kerneltype.IsClassic() {
-		require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
-		return
+		t.Skip("only for nextgen kernel")
 	}
-
 	restore := config.RestoreFunc()
 	defer restore()
 	originalMode := deploymode.Get()
 	t.Cleanup(func() {
 		require.NoError(t, deploymode.Set(originalMode))
 	})
-
-	require.NoError(t, deploymode.Set(deploymode.Premium))
-	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
-
-	require.NoError(t, deploymode.Set(deploymode.PremiumReserved))
-	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "multi-keyspace mode can only run when deploy-mode is starter")
-
 	require.NoError(t, deploymode.Set(deploymode.Starter))
-	require.NoError(t, validateMultiKeyspaceRuntime(cfg))
-
-	cfg.KeyspaceName = "ks1"
-	require.ErrorContains(t, validateMultiKeyspaceRuntime(cfg), "keyspace name cannot be set when multi-keyspace mode is enabled")
 
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.Store = config.StoreTypeTiKV
+		conf.Path = "invalid-pd-path"
 		conf.KeyspaceName = ""
 		conf.MultiKeyspace.Enabled = true
 	})
+
 	require.NoError(t, prepareKeyspaceObservabilityForStarter(nil))
 	require.Empty(t, config.GetGlobalConfig().GetKeyspaceObservabilityMetricLabels())
 }

@@ -231,7 +231,7 @@ func SetSlowLogItems(a *ExecStmt, txnTS uint64, hasMoreResults bool, items *vari
 		}
 	}
 
-	keyspaceName, keyspaceID := kv.StoreKeyspaceInfo(a.Ctx.GetStore())
+	keyspaceName, keyspaceID := kv.KeyspaceInfo(a.Ctx.GetStore())
 	if txnTS == 0 {
 		// TODO: txnTS maybe ambiguous, consider logging stale-read-ts with a new field in the slow log.
 		txnTS = sessVars.TxnCtx.StaleReadTs

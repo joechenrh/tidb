@@ -249,13 +249,6 @@ func CloseSharedTransports() {
 	}
 }
 
-// SharedTransportCount returns the number of active shared cluster transports.
-func SharedTransportCount() int {
-	sharedTransports.Lock()
-	defer sharedTransports.Unlock()
-	return len(sharedTransports.byKey)
-}
-
 // nonClosingPDClient prevents closing a shared pd.Client when an individual
 // keyspace KVStore is evicted or closed.
 type nonClosingPDClient struct {

@@ -73,34 +73,30 @@ func UnregisterStatistics(s Statistics) {
 // TODO: Refactor this function to avoid repeated memory allocation / dealloc
 func GetStatusVars(vars *SessionVars) (map[string]*StatusVal, error) {
 	statusVars := make(map[string]*StatusVal)
+	collect := func(list []Statistics) error {
+		for _, statistics := range list {
+			vals, err := statistics.Stats(vars)
+			if err != nil {
+				return err
+			}
+			for name, val := range vals {
+				statusVars[name] = &StatusVal{Value: val, Scope: statistics.GetScope(name)}
+			}
+		}
+		return nil
+	}
+
 	statisticsListLock.RLock()
-	defer statisticsListLock.RUnlock()
-
-	for _, statistics := range statisticsList {
-		vals, err := statistics.Stats(vars)
-		if err != nil {
+	err := collect(statisticsList)
+	statisticsListLock.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if vars != nil {
+		if err := collect(vars.TenantStats); err != nil {
 			return nil, err
 		}
-
-		for name, val := range vals {
-			scope := statistics.GetScope(name)
-			statusVars[name] = &StatusVal{Value: val, Scope: scope}
-		}
 	}
-	for _, statistics := range vars.TenantStats {
-		if statistics == nil {
-			continue
-		}
-		vals, err := statistics.Stats(vars)
-		if err != nil {
-			return nil, err
-		}
-		for name, val := range vals {
-			scope := statistics.GetScope(name)
-			statusVars[name] = &StatusVal{Value: val, Scope: scope}
-		}
-	}
-
 	return statusVars, nil
 }
 

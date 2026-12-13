@@ -290,8 +290,8 @@ func (s *Server) startHTTPServer() {
 	router.Handle("/metrics", promhttp.Handler()).Name("Metrics")
 
 	if s.multiKSDriver != nil {
-		router.HandleFunc("/multi-keyspace/status", s.multiKSDriver.Manager().StatusHandler()).Name("MultiKeyspaceStatus")
-		router.HandleFunc("/multi-keyspace/evict", s.multiKSDriver.Manager().EvictHandler()).Name("MultiKeyspaceEvict")
+		router.HandleFunc("/multi-keyspace/status", s.multiKSDriver.mgr.StatusHandler()).Name("MultiKeyspaceStatus")
+		router.HandleFunc("/multi-keyspace/evict", s.multiKSDriver.mgr.EvictHandler()).Name("MultiKeyspaceEvict")
 	}
 
 	var tikvHandlerTool *handler.TikvHandlerTool
@@ -713,7 +713,7 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
 	var domResolver rpcDomainResolver
 	if s.multiKSDriver != nil {
-		mgr := s.multiKSDriver.Manager()
+		mgr := s.multiKSDriver.mgr
 		domResolver = func(req *coprocessor.Request) (*domain.Domain, func()) {
 			var ksName string
 			var ksID uint32
@@ -728,12 +728,12 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 			return h.Domain(), h.Release
 		}
 	}
-	grpcServer := NewRPCServerWithDomainResolver(s.cfg, s.dom, s, domResolver)
+	grpcServer := newRPCServerWithDomainResolver(s.cfg, s.dom, s, domResolver)
 	service.RegisterChannelzServiceToServer(grpcServer)
 	if s.cfg.Store == config.StoreTypeTiKV && s.multiKSDriver == nil {
 		keyspaceName := config.GetGlobalKeyspaceName()
 		if s.dom != nil {
-			keyspaceName = kv.StoreKeyspaceName(s.dom.Store())
+			keyspaceName = kv.KeyspaceName(s.dom.Store())
 		}
 		s.setupAutoIDService(grpcServer, keyspaceName)
 	}

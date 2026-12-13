@@ -38,46 +38,26 @@ import (
 
 	mysql "github.com/go-sql-driver/mysql"
 	pb "github.com/pingcap/kvproto/pkg/externalworkloadpb"
+	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
 
 const (
-	envMultiKSPDAddr      = "TIDB_STARTER_MULTIKS_PD_ADDR"
-	envMultiKSTiDBBin     = "TIDB_STARTER_MULTIKS_TIDB_BIN"
-	envMultiKSKeyspaces   = "TIDB_STARTER_MULTIKS_KEYSPACES"
-	envMultiKSWorkerURL   = "TIDB_STARTER_MULTIKS_WORKER_URL"
-	envMultiKSPDStatusURL = "TIDB_STARTER_MULTIKS_PD_STATUS_URL"
+	envMultiKSPDAddr    = "TIDB_STARTER_MULTIKS_PD_ADDR"
+	envMultiKSTiDBBin   = "TIDB_STARTER_MULTIKS_TIDB_BIN"
+	envMultiKSKeyspaces = "TIDB_STARTER_MULTIKS_KEYSPACES"
+	envMultiKSWorkerURL = "TIDB_STARTER_MULTIKS_WORKER_URL"
 
 	multiKSTestPoolName = "starter-test-pool"
 )
 
 type multiKSEnv struct {
-	pdAddr      string
-	pdStatusURL string
-	tidbBin     string
-	workerURL   string
-	keyspaces   []string
-}
-
-type multiKSStatusSnapshot struct {
-	ActiveKeyspaces   int                    `json:"active_keyspaces"`
-	WarmIdleKeyspaces int                    `json:"warm_idle_keyspaces"`
-	TotalHydrated     int                    `json:"total_hydrated"`
-	MaxActive         int                    `json:"max_active"`
-	IdleTimeout       string                 `json:"idle_timeout"`
-	SharedTransport   bool                   `json:"shared_transport"`
-	TotalHydrations   int64                  `json:"total_hydrations"`
-	TotalEvictions    int64                  `json:"total_evictions"`
-	Runtimes          []multiKSRuntimeStatus `json:"runtimes"`
-}
-
-type multiKSRuntimeStatus struct {
-	Keyspace    string `json:"keyspace"`
-	State       string `json:"state"`
-	DDLState    string `json:"ddl_state"`
-	ActiveConns int64  `json:"active_conns"`
+	pdAddr    string
+	tidbBin   string
+	workerURL string
+	keyspaces []string
 }
 
 type recordedExtWorkloadCall struct {
@@ -85,8 +65,6 @@ type recordedExtWorkloadCall struct {
 	keyspaceName string
 	keyspaceID   uint32
 	tidbPool     string
-	tableID      int64
-	ttlJobEnable bool
 }
 
 type mockExternalWorkloadController struct {
@@ -96,7 +74,7 @@ type mockExternalWorkloadController struct {
 	calls []recordedExtWorkloadCall
 }
 
-func (s *mockExternalWorkloadController) record(method string, hdr *pb.RequestHeader, tableID int64, ttlEnable bool) {
+func (s *mockExternalWorkloadController) record(method string, hdr *pb.RequestHeader) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, recordedExtWorkloadCall{
@@ -104,8 +82,6 @@ func (s *mockExternalWorkloadController) record(method string, hdr *pb.RequestHe
 		keyspaceName: hdr.GetKeyspaceName(),
 		keyspaceID:   hdr.GetKeyspaceId(),
 		tidbPool:     hdr.GetTidbPool(),
-		tableID:      tableID,
-		ttlJobEnable: ttlEnable,
 	})
 }
 
@@ -118,52 +94,52 @@ func (s *mockExternalWorkloadController) snapshotCalls() []recordedExtWorkloadCa
 }
 
 func (s *mockExternalWorkloadController) Ping(_ context.Context, _ *pb.PingRequest) (*pb.Response, error) {
-	s.record("Ping", nil, 0, false)
+	s.record("Ping", nil)
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RegisterGCV2(_ context.Context, req *pb.RegisterGCV2Request) (*pb.Response, error) {
-	s.record("RegisterGCV2", req.GetHeader(), 0, false)
+	s.record("RegisterGCV2", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RecycleGCV2(_ context.Context, req *pb.RecycleGCV2Request) (*pb.Response, error) {
-	s.record("RecycleGCV2", req.GetHeader(), 0, false)
+	s.record("RecycleGCV2", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) UpdateGCLifeTime(_ context.Context, req *pb.UpdateGCLifeTimeRequest) (*pb.Response, error) {
-	s.record("UpdateGCLifeTime", req.GetHeader(), 0, false)
+	s.record("UpdateGCLifeTime", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RegisterTTLTask(_ context.Context, req *pb.RegisterTTLTaskRequest) (*pb.Response, error) {
-	s.record("RegisterTTLTask", req.GetHeader(), req.GetTableId(), req.GetTtlJobEnable())
+	s.record("RegisterTTLTask", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) DeleteTTLTableInfo(_ context.Context, req *pb.DeleteTTLTableInfoRequest) (*pb.Response, error) {
-	s.record("DeleteTTLTableInfo", req.GetHeader(), req.GetTableId(), false)
+	s.record("DeleteTTLTableInfo", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RecycleTTLTask(_ context.Context, req *pb.RecycleTTLTaskRequest) (*pb.Response, error) {
-	s.record("RecycleTTLTask", req.GetHeader(), 0, false)
+	s.record("RecycleTTLTask", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) UpdateTTLJobEnable(_ context.Context, req *pb.UpdateTTLJobEnableRequest) (*pb.Response, error) {
-	s.record("UpdateTTLJobEnable", req.GetHeader(), 0, req.GetTtlJobEnable())
+	s.record("UpdateTTLJobEnable", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RegisterAutoAnalyze(_ context.Context, req *pb.RegisterAutoAnalyzeRequest) (*pb.Response, error) {
-	s.record("RegisterAutoAnalyze", req.GetHeader(), 0, false)
+	s.record("RegisterAutoAnalyze", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
 func (s *mockExternalWorkloadController) RecycleAutoAnalyze(_ context.Context, req *pb.RecycleAutoAnalyzeRequest) (*pb.Response, error) {
-	s.record("RecycleAutoAnalyze", req.GetHeader(), 0, false)
+	s.record("RecycleAutoAnalyze", req.GetHeader())
 	return &pb.Response{}, nil
 }
 
@@ -171,7 +147,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 	env := requireMultiKSEnv(t)
 	ksA, ksB, ksC := env.keyspaces[0], env.keyspaces[1], env.keyspaces[2]
 
-	// Scenario 1: Starter-only gate rejects non-starter deploy-mode.
 	t.Run("1_starter_only_gate", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		cfgPath := filepath.Join(tmpDir, "premium-multiks.toml")
@@ -200,14 +175,12 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.Contains(t, combined, "multi-keyspace can only be configured when deploy-mode is starter")
 	})
 
-	// Scenario 2: Start mock ExternalWorkloadControllerServer + Starter multi-keyspace tidb-server.
 	controller, grpcAddr := startMockExtWorkloadController(t)
 	sqlAddr, statusURL, tidbPID := startStarterMultiKSServer(t, env, grpcAddr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	// Scenario 3: Multi-keyspace MySQL TCP routing & Starter username policy.
 	t.Run("2_mysql_routing_and_username_policy", func(t *testing.T) {
 		dbA := openMultiKSDB(t, sqlAddr, ksA+".root", "")
 		dbB := openMultiKSDB(t, sqlAddr, ksB+".root", "")
@@ -267,7 +240,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, dbB.Close())
 	})
 
-	// Scenario 4: Shared RegionCache / TSO / SafeTS / etcd watch & bounded FDs.
 	t.Run("3_shared_transport_and_bounded_fds", func(t *testing.T) {
 		snap := fetchMultiKSStatus(ctx, t, statusURL)
 		require.True(t, snap.SharedTransport, "expected shared_transport=true on /multi-keyspace/status")
@@ -313,7 +285,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, dbB.Close())
 	})
 
-	// Scenario 5: Concurrent DDL/DML isolation across ks_a and ks_b.
 	t.Run("4_concurrent_ddl_dml_isolation", func(t *testing.T) {
 		dbA := openMultiKSDB(t, sqlAddr, ksA+".root", "")
 		dbB := openMultiKSDB(t, sqlAddr, ksB+".root", "")
@@ -368,7 +339,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, dbB.Close())
 	})
 
-	// Scenario 6: LazyDDL wake/sleep lifecycle on ks_c.
 	t.Run("5_lazy_ddl_wake_and_sleep", func(t *testing.T) {
 		waitForKeyspaceIdleOrEvicted(ctx, t, statusURL, ksA)
 		waitForKeyspaceIdleOrEvicted(ctx, t, statusURL, ksB)
@@ -407,7 +377,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		waitForKeyspaceIdleOrEvicted(ctx, t, statusURL, ksC)
 	})
 
-	// Scenario 7: KeyspaceVars, diagnostic table isolation, and IMPORT INTO fail-fast.
 	t.Run("6_keyspace_vars_diagnostics_and_import_fail_fast", func(t *testing.T) {
 		dbA := openMultiKSDB(t, sqlAddr, ksA+".root", "")
 		dbB := openMultiKSDB(t, sqlAddr, ksB+".root", "")
@@ -534,7 +503,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, dbB.Close())
 	})
 
-	// Scenario 8: pkg/extworkload per-tenant gRPC reporting (Ping, RegisterTTLTask, DeleteTTLTableInfo).
 	t.Run("7_extworkload_ttl_grpc_reporting", func(t *testing.T) {
 		dbA := openMultiKSDB(t, sqlAddr, ksA+".root", "")
 		dbB := openMultiKSDB(t, sqlAddr, ksB+".root", "")
@@ -584,7 +552,6 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, dbB.Close())
 	})
 
-	// Scenario 9: LRU eviction (max-active-keyspaces=2), TTL eviction (idle-timeout=2s), and cold re-hydration.
 	t.Run("8_lru_ttl_eviction_and_cold_rehydration", func(t *testing.T) {
 		dbA := openMultiKSDB(t, sqlAddr, ksA+".root", "")
 		dbB := openMultiKSDB(t, sqlAddr, ksB+".root", "")
@@ -668,17 +635,11 @@ func requireMultiKSEnv(t *testing.T) multiKSEnv {
 	}
 	require.GreaterOrEqual(t, len(keyspaces), 3, "need at least 3 distinct keyspaces in %s", envMultiKSKeyspaces)
 
-	pdStatusURL := strings.TrimRight(strings.TrimSpace(os.Getenv(envMultiKSPDStatusURL)), "/")
-	if pdStatusURL == "" {
-		pdStatusURL = "http://" + pdAddr
-	}
-
 	return multiKSEnv{
-		pdAddr:      pdAddr,
-		pdStatusURL: pdStatusURL,
-		tidbBin:     tidbBin,
-		workerURL:   strings.TrimSpace(os.Getenv(envMultiKSWorkerURL)),
-		keyspaces:   keyspaces,
+		pdAddr:    pdAddr,
+		tidbBin:   tidbBin,
+		workerURL: strings.TrimSpace(os.Getenv(envMultiKSWorkerURL)),
+		keyspaces: keyspaces,
 	}
 }
 
@@ -837,22 +798,22 @@ func openMultiKSDB(t *testing.T, addr, user, password string) *sql.DB {
 	return openStarterDBWithDSN(t, formatMultiKSDSN(addr, user, password))
 }
 
-func fetchMultiKSStatus(ctx context.Context, t *testing.T, statusURL string) multiKSStatusSnapshot {
+func fetchMultiKSStatus(ctx context.Context, t *testing.T, statusURL string) multiks.StatusSnapshot {
 	t.Helper()
 	code, body := getStarterStatusPath(ctx, t, statusURL, "/multi-keyspace/status")
 	require.Equal(t, http.StatusOK, code, string(body))
-	var snap multiKSStatusSnapshot
+	var snap multiks.StatusSnapshot
 	require.NoError(t, json.Unmarshal(body, &snap))
 	return snap
 }
 
-func findRuntimeStatus(snap multiKSStatusSnapshot, ks string) (multiKSRuntimeStatus, bool) {
+func findRuntimeStatus(snap multiks.StatusSnapshot, ks string) (multiks.RuntimeStatus, bool) {
 	for _, rt := range snap.Runtimes {
 		if rt.Keyspace == ks {
 			return rt, true
 		}
 	}
-	return multiKSRuntimeStatus{}, false
+	return multiks.RuntimeStatus{}, false
 }
 
 func waitForKeyspaceIdleOrEvicted(ctx context.Context, t *testing.T, statusURL, ks string) {
@@ -953,7 +914,6 @@ func execMySQLQueryWithAttrs(ctx context.Context, addr, user, password string, a
 		_ = conn.SetDeadline(deadline)
 	}
 
-	// 1. Read Initial Handshake Packet (v10).
 	pkt, seq, err := readMySQLPacket(conn)
 	if err != nil {
 		return "", err
@@ -986,7 +946,6 @@ func execMySQLQueryWithAttrs(ctx context.Context, addr, user, password string, a
 		salt = salt[:20]
 	}
 
-	// 2. Build HandshakeResponse41 with ClientConnectAtts.
 	const (
 		clientLongPassword     = 1 << 0
 		clientProtocol41       = 1 << 9
@@ -1028,7 +987,6 @@ func execMySQLQueryWithAttrs(ctx context.Context, addr, user, password string, a
 		return "", err
 	}
 
-	// 3. Read Auth Response (OK or ERR).
 	respPkt, _, err := readMySQLPacket(conn)
 	if err != nil {
 		return "", err
@@ -1043,7 +1001,6 @@ func execMySQLQueryWithAttrs(ctx context.Context, addr, user, password string, a
 		return "", fmt.Errorf("unexpected auth response header 0x%02x", respPkt[0])
 	}
 
-	// 4. Send COM_QUERY and decode single-cell string result.
 	var qBuf bytes.Buffer
 	qBuf.WriteByte(0x03) // COM_QUERY
 	qBuf.WriteString(query)

@@ -220,7 +220,7 @@ func TestBootstrapWithError(t *testing.T) {
 		globalVarsAccessor := variable.NewMockGlobalAccessor4Tests()
 		se.GetSessionVars().GlobalVarsAccessor = globalVarsAccessor
 		se.functionUsageMu.builtinFunctionUsage = make(telemetry.BuiltinFunctionsUsage)
-		se.txn.init()
+		se.txn.init("")
 		se.mu.values = make(map[fmt.Stringer]any)
 		se.SetValue(sessionctx.Initing, true)
 		err := InitDDLTables(store)
@@ -499,7 +499,9 @@ func TestIndexMergeInNewCluster(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	// Indicates we are in a new cluster.
-	require.Equal(t, int64(notBootstrapped), getStoreBootstrapVersionWithCache(store))
+	ver, err := getStoreBootstrapVersionWithCache(store)
+	require.NoError(t, err)
+	require.Equal(t, int64(notBootstrapped), ver)
 	dom, err := BootstrapSession(store)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
@@ -525,7 +527,9 @@ func TestTiDBOptAdvancedJoinHintInNewCluster(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	// Indicates we are in a new cluster.
-	require.Equal(t, int64(notBootstrapped), getStoreBootstrapVersionWithCache(store))
+	ver, err := getStoreBootstrapVersionWithCache(store)
+	require.NoError(t, err)
+	require.Equal(t, int64(notBootstrapped), ver)
 	dom, err := BootstrapSession(store)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
@@ -551,7 +555,9 @@ func TestTiDBCostModelInNewCluster(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	// Indicates we are in a new cluster.
-	require.Equal(t, int64(notBootstrapped), getStoreBootstrapVersionWithCache(store))
+	ver, err := getStoreBootstrapVersionWithCache(store)
+	require.NoError(t, err)
+	require.Equal(t, int64(notBootstrapped), ver)
 	dom, err := BootstrapSession(store)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()

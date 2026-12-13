@@ -2767,18 +2767,22 @@ func (s *SessionVars) getSystemVarRaw(name string) (string, bool) {
 	return "", false
 }
 
-// SetBaseSystems attaches an immutable shared map of session system variables
-// (typically Domain's sysvar cache snapshot) as a read-only base beneath the
-// per-session systems overlay.
-func (s *SessionVars) SetBaseSystems(base map[string]string) {
+// LoadBaseSystemVars attaches an immutable shared map of session system
+// variables beneath the per-session overlay and applies typed SessionVars side
+// effects for variables without a session-private override.
+func (s *SessionVars) LoadBaseSystemVars(base map[string]string) error {
 	s.baseSystems = base
-}
-
-// GetLocalSystemVar returns the session-private override for name, ignoring
-// any shared baseSystems snapshot.
-func (s *SessionVars) GetLocalSystemVar(name string) (string, bool) {
-	val, ok := s.systems[name]
-	return val, ok
+	for varName, varVal := range base {
+		if _, ok := s.systems[varName]; !ok {
+			if err := s.applyBaseSystemVar(varName, varVal); err != nil {
+				if ErrUnknownSystemVar.Equal(err) {
+					continue
+				}
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // GetCharsetInfo gets charset and collation for current context.
@@ -3254,10 +3258,10 @@ func (s *SessionVars) SetSystemVarWithRelaxedValidation(name string, val string)
 	return sv.SetSessionFromHook(s, val)
 }
 
-// ApplyBaseSystemVar applies the typed SessionVars side-effects for a variable
+// applyBaseSystemVar applies the typed SessionVars side-effects for a variable
 // already present in baseSystems without copying its string entry into the
 // per-session s.systems overlay unless normalization changes the value.
-func (s *SessionVars) ApplyBaseSystemVar(name string, val string) error {
+func (s *SessionVars) applyBaseSystemVar(name string, val string) error {
 	sv := GetSysVar(name)
 	if sv == nil {
 		return ErrUnknownSystemVar.GenWithStackByArgs(name)

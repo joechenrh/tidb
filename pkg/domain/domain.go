@@ -573,7 +573,7 @@ func (do *Domain) Close() {
 		do.info.ServerInfoSyncer().RemoveServerInfo()
 		do.info.RemoveMinStartTS()
 		do.info.ServerInfoSyncer().RemoveTopologyInfo()
-		if do.thinMode && do.store != nil {
+		if do.thinMode {
 			infosync.RemoveKeyspaceInfoSyncer(do.store.GetKeyspace(), do.info)
 		}
 	}
@@ -592,8 +592,7 @@ func (do *Domain) Close() {
 	do.dxfSessionPool.Close()
 	if !do.thinMode {
 		variable.UnregisterStatistics(do.BindingHandle())
-	}
-	if do.thinMode {
+	} else {
 		if do.thinPlanCacheCleanup != nil {
 			do.thinPlanCacheCleanup()
 		}
@@ -673,15 +672,13 @@ func newDomainImpl(
 	sysPoolSize := systemSessionPoolSize
 	dxfPoolSize := dxfSessionPoolSize
 	ksVars := vardef.DefaultKeyspaceVars()
-	if thinMode {
-		ksVars = vardef.NewKeyspaceVars()
-	}
 	infoCacheLimit := int(ksVars.SchemaVersionCacheLimit.Load())
 	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
 	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
 	if thinMode {
 		sysPoolSize = thinSystemSessionPoolSize
 		dxfPoolSize = 1
+		ksVars = vardef.NewKeyspaceVars()
 		infoCacheLimit = thinInfoCacheLimit
 		topNSlow = 0
 		recentSlow = 0
@@ -985,13 +982,11 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	do.wg.Run(func() {
 		do.isSyncer.MDLCheckLoop(do.ctx)
 	}, "mdlCheckLoop")
-	if !do.thinMode {
-		do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
-	}
 	do.wg.Run(func() {
 		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
 	}, "infoSyncerKeeper")
 	if !do.thinMode {
+		do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
 		do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
 		if do.runawayManager != nil {
 			do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
@@ -1640,9 +1635,6 @@ func (do *Domain) LoadPrivilegeLoop(sctx sessionctx.Context) error {
 }
 
 func privReloadEvent(h *privileges.Handle, event *PrivilegeEvent, ksVars *vardef.KeyspaceVars) (err error) {
-	if ksVars == nil {
-		ksVars = vardef.DefaultKeyspaceVars()
-	}
 	switch {
 	case !ksVars.AccelerateUserCreationUpdate.Load():
 		err = h.UpdateAll()

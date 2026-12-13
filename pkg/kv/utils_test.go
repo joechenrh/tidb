@@ -20,10 +20,13 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestIncInt64(t *testing.T) {
@@ -126,11 +129,16 @@ func (s *mockMap) Delete(k Key) error {
 
 type keyspaceGetterStore struct {
 	Storage
-	ks string
+	ks    string
+	codec tikv.Codec
 }
 
 func (s *keyspaceGetterStore) GetKeyspace() string {
 	return s.ks
+}
+
+func (s *keyspaceGetterStore) GetCodec() tikv.Codec {
+	return s.codec
 }
 
 func TestIsUserKS(t *testing.T) {
@@ -157,4 +165,29 @@ func TestIsSystemKS(t *testing.T) {
 		store.ks = keyspace.System
 		assert.True(t, IsSystemKS(store))
 	}
+}
+
+func TestKeyspaceHelpers(t *testing.T) {
+	assert.Empty(t, KeyspaceName(nil))
+	name, id := KeyspaceInfo(nil)
+	assert.Empty(t, name)
+	assert.Zero(t, id)
+	assert.Nil(t, KeyspaceBytes(nil))
+
+	v1Store := &keyspaceGetterStore{ks: "ks_a", codec: tikv.NewCodecV1(tikv.ModeTxn)}
+	assert.Equal(t, "ks_a", KeyspaceName(v1Store))
+	name, id = KeyspaceInfo(v1Store)
+	assert.Equal(t, "ks_a", name)
+	assert.Zero(t, id)
+
+	codecV2, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+		Name:     "ks_a",
+	})
+	require.NoError(t, err)
+	v2Store := &keyspaceGetterStore{ks: "ks_a", codec: codecV2}
+	name, id = KeyspaceInfo(v2Store)
+	assert.Equal(t, "ks_a", name)
+	assert.Equal(t, uint32(42), id)
+	assert.Equal(t, []byte("ks_a"), KeyspaceBytes(v2Store))
 }

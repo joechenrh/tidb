@@ -64,8 +64,8 @@ const (
 // keeper) are intentionally omitted.
 //
 // When runDDL and lazyDDL are both true, DDL workers, DDL owner election,
-// MDLCheckLoop, and ServerInfoSyncLoop are deferred until EnsureThinDDLStarted
-// or AcquireThinDDL is triggered by the keyspace's first DDL statement.
+// MDLCheckLoop, and ServerInfoSyncLoop are deferred until AcquireThinDDL is
+// triggered by the keyspace's first DDL statement.
 func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	do.initThinGuardrails()
 
@@ -73,8 +73,12 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	if !runDDL {
 		do.thinDDLStarted.Store(true)
 	} else if !lazyDDL {
-		if err := do.EnsureThinDDLStarted(); err != nil {
+		release, err := do.AcquireThinDDL()
+		if err != nil {
 			return err
+		}
+		if release != nil {
+			release()
 		}
 	}
 
@@ -127,23 +131,16 @@ func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
 	return do.ksMemTracker
 }
 
-// AcquireThinQuerySlot acquires a concurrency admission slot for a user SQL
-// statement on this keyspace (defaulting to heavy class for backward
-// compatibility). Returns (nil, nil) when concurrency limiting is disabled.
-func (do *Domain) AcquireThinQuerySlot(ctx context.Context) (func(), error) {
-	return do.AcquireThinQuerySlotForClass(ctx, true)
-}
-
-// AcquireThinQuerySlotForClass acquires a per-keyspace concurrency slot with
+// AcquireThinQuerySlot acquires a per-keyspace concurrency slot with
 // intra-tenant fast/heavy separation: heavy analytical queries (joins, group-by,
 // aggregations, scans) are capped at PerKeyspaceMaxConcurrency, while fast OLTP
 // queries (single-table point lookups, SHOW, simple DML) use reserved fast
 // slots so heavy queries cannot starve the same tenant's online point queries.
-func (do *Domain) AcquireThinQuerySlotForClass(ctx context.Context, heavy bool) (func(), error) {
+func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(), error) {
 	if do == nil || !do.thinMode || do.ksQuerySem == nil {
 		return nil, nil
 	}
-	if heavy && do.ksHeavyQuerySem != nil {
+	if heavy {
 		select {
 		case do.ksHeavyQuerySem <- struct{}{}:
 		case <-ctx.Done():
@@ -159,13 +156,13 @@ func (do *Domain) AcquireThinQuerySlotForClass(ctx context.Context, heavy bool) 
 			once.Do(func() {
 				do.ksActiveQueries.Add(-1)
 				<-do.ksQuerySem
-				if heavy && do.ksHeavyQuerySem != nil {
+				if heavy {
 					<-do.ksHeavyQuerySem
 				}
 			})
 		}, nil
 	case <-ctx.Done():
-		if heavy && do.ksHeavyQuerySem != nil {
+		if heavy {
 			<-do.ksHeavyQuerySem
 		}
 		do.ksRejectedQueries.Add(1)
@@ -260,20 +257,6 @@ func (do *Domain) startThinDDLLocked() error {
 	return nil
 }
 
-// EnsureThinDDLStarted lazily activates DDL workers, DDL owner campaign,
-// MDLCheckLoop, and ServerInfoSyncLoop for a thin multi-keyspace Domain on its
-// first DDL statement (or wakes it if sleeping).
-func (do *Domain) EnsureThinDDLStarted() error {
-	release, err := do.AcquireThinDDL()
-	if err != nil {
-		return err
-	}
-	if release != nil {
-		release()
-	}
-	return nil
-}
-
 // SleepThinDDLIfIdle retires the DDL owner and shuts down the heavy DDL worker
 // pool (~60+ goroutines and etcd owner lease) when a keyspace has executed no
 // DDL for at least idleTimeout. Subsequent DDL statements seamlessly re-campaign
@@ -306,12 +289,6 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
 	return true
-}
-
-// ThinDDLStarted reports whether DDL workers have been started on this thin
-// Domain.
-func (do *Domain) ThinDDLStarted() bool {
-	return do.thinDDLStarted.Load()
 }
 
 // ThinDDLState returns a human-readable lifecycle state for this keyspace's DDL
@@ -398,11 +375,7 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 		return
 	}
 
-	parentCtx := do.ctx
-	if parentCtx == nil {
-		parentCtx = ctx
-	}
-	loadCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+	loadCtx, cancel := context.WithTimeout(do.ctx, 5*time.Second)
 	defer cancel()
 	if err := sh.InitStats(loadCtx, do.InfoSchema(), physicalID); err != nil {
 		logutil.BgLogger().Warn("lazy thin stats load failed",
@@ -587,7 +560,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
 				}
 			case <-ticker.C:
-				if loadPriv && do.privHandle != nil {
+				if loadPriv {
 					event := PrivilegeEvent{All: true}
 					if privWatchCh != nil {
 						event = do.batchReadMoreData(privWatchCh, event)
@@ -606,123 +579,6 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 			}
 		}
 	}, "thinCacheWatchLoop")
-	return nil
-}
-
-// LoadPrivilegeThin initializes privilege handling for a thin keyspace Domain
-// without holding a permanently pinned internal session. Privilege table reads
-// borrow transient sessions from SysSessionPool, and invalidations arrive over
-// the shared etcd watch demultiplexer.
-func (do *Domain) LoadPrivilegeThin() error {
-	do.privHandle = privileges.NewHandle(do.SysSessionPool(), &thinGlobalVarAccessor{do: do})
-
-	var watchCh clientv3.WatchChan
-	duration := 5 * time.Minute
-	if do.etcdClient != nil {
-		watchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
-		duration = thinCacheFallbackInterval
-	}
-
-	do.wg.Run(func() {
-		defer func() {
-			logutil.BgLogger().Info("loadPrivilegeThin exited.")
-		}()
-		defer util.Recover(metrics.LabelDomain, "loadPrivilegeThin", nil, false)
-
-		var count int
-		for {
-			var event PrivilegeEvent
-			select {
-			case <-do.exit:
-				return
-			case resp, ok := <-watchCh:
-				if ok {
-					count = 0
-					event = do.decodePrivilegeEvent(resp)
-					event = do.batchReadMoreData(watchCh, event)
-				} else {
-					if do.ctx.Err() != nil {
-						return
-					}
-					logutil.BgLogger().Warn("load privilege thin watch channel closed")
-					watchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
-					count++
-					if count > 10 {
-						time.Sleep(time.Duration(count) * time.Second)
-					}
-					continue
-				}
-			case <-time.After(duration):
-				event.All = true
-				event = do.batchReadMoreData(watchCh, event)
-			}
-
-			if !event.All && len(event.UserList) == 0 {
-				continue
-			}
-
-			err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
-			metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
-			if err != nil {
-				logutil.BgLogger().Error("load privilege failed", zap.Error(err))
-			}
-		}
-	}, "loadPrivilegeThin")
-	return nil
-}
-
-// LoadSysVarCacheThin populates the sysvar cache using a transient session from
-// SysSessionPool and watches SysVarCacheKey using do.ctx (canceling cleanly on
-// keyspace eviction) with a 10-minute fallback refresh instead of 30s polling.
-func (do *Domain) LoadSysVarCacheThin() error {
-	if err := do.rebuildSysVarCache(nil); err != nil {
-		return err
-	}
-
-	var watchCh clientv3.WatchChan
-	duration := 30 * time.Second
-	if do.etcdClient != nil {
-		watchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
-		duration = thinCacheFallbackInterval
-	}
-
-	do.wg.Run(func() {
-		defer func() {
-			logutil.BgLogger().Info("LoadSysVarCacheThin exited.")
-		}()
-		defer util.Recover(metrics.LabelDomain, "LoadSysVarCacheThin", nil, false)
-
-		var count int
-		for {
-			ok := true
-			select {
-			case <-do.exit:
-				return
-			case _, ok = <-watchCh:
-			case <-time.After(duration):
-			}
-
-			if !ok {
-				if do.ctx.Err() != nil {
-					return
-				}
-				logutil.BgLogger().Warn("LoadSysVarCacheThin watch channel closed")
-				watchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
-				count++
-				if count > 10 {
-					time.Sleep(time.Duration(count) * time.Second)
-				}
-				continue
-			}
-			count = 0
-			logutil.BgLogger().Debug("Rebuilding thin sysvar cache from etcd watch event.")
-			err := do.rebuildSysVarCache(nil)
-			metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
-			if err != nil {
-				logutil.BgLogger().Warn("LoadSysVarCacheThin failed", zap.Error(err))
-			}
-		}
-	}, "LoadSysVarCacheThin")
 	return nil
 }
 

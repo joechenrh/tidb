@@ -17,6 +17,7 @@ package multiks
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -29,27 +30,23 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
 	kvstore "github.com/pingcap/tidb/pkg/store"
-	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/naming"
 	"go.uber.org/zap"
 )
 
 var (
-	// ErrEmptyKeyspace is returned when an empty keyspace name is requested.
-	ErrEmptyKeyspace = errors.New("keyspace name must not be empty")
-	// ErrManagerClosed is returned when Acquire is called on a closed Manager.
-	ErrManagerClosed = errors.New("multi-keyspace manager is closed")
-	// ErrMaxActiveKeyspacesReached is returned when all MaxActive slots hold active connections.
-	ErrMaxActiveKeyspacesReached = errors.New("maximum active keyspaces reached with no idle keyspaces to evict")
+	errEmptyKeyspace             = errors.New("keyspace name must not be empty")
+	errInvalidKeyspace           = errors.New("invalid keyspace name")
+	errManagerClosed             = errors.New("multi-keyspace manager is closed")
+	errMaxActiveKeyspacesReached = errors.New("maximum active keyspaces reached with no idle keyspaces to evict")
 )
 
 const (
-	defaultIdleTimeout      = 5 * time.Minute
-	defaultDDLIdleTimeout   = 30 * time.Second
-	defaultMaxActive        = 1000
 	minSweepInterval        = 200 * time.Millisecond
 	defaultSweepInterval    = 15 * time.Second
 	defaultHydrationTimeout = 30 * time.Second
@@ -69,26 +66,22 @@ type Config struct {
 // ConfigFromGlobal builds a Config from global TiDB configuration.
 func ConfigFromGlobal() Config {
 	mk := config.GetGlobalConfig().MultiKeyspace
-	idleTimeout := defaultIdleTimeout
+	var idleTimeout time.Duration
 	if mk.IdleTimeout != "" {
 		if d, err := time.ParseDuration(mk.IdleTimeout); err == nil && d >= 0 {
 			idleTimeout = d
 		}
 	}
-	ddlIdleTimeout := time.Duration(0)
+	var ddlIdleTimeout time.Duration
 	if mk.DDLIdleTimeout != "" {
 		if d, err := time.ParseDuration(mk.DDLIdleTimeout); err == nil && d >= 0 {
 			ddlIdleTimeout = d
 		}
 	}
-	maxActive := mk.MaxActiveKeyspaces
-	if maxActive <= 0 {
-		maxActive = defaultMaxActive
-	}
 	return Config{
 		IdleTimeout:     idleTimeout,
 		DDLIdleTimeout:  ddlIdleTimeout,
-		MaxActive:       maxActive,
+		MaxActive:       mk.MaxActiveKeyspaces,
 		SharedTransport: mk.SharedTransport,
 		RunDDL:          mk.RunDDL,
 		LazyDDL:         mk.LazyDDL,
@@ -132,19 +125,66 @@ type StatusSnapshot struct {
 
 type runtimeEntry struct {
 	keyspace        string
-	tenant          *TenantRuntime
+	keyspaceID      uint32
 	activeConns     int64
 	hydratedAt      time.Time
 	hydrateDuration time.Duration
 	lastActiveAt    time.Time
 	lastIdleAt      time.Time
-	evicting        bool
+
+	mu    sync.RWMutex
+	store kv.Storage
+	dom   *domain.Domain
+}
+
+func newRuntimeEntry(
+	keyspace string,
+	store kv.Storage,
+	dom *domain.Domain,
+	hydratedAt time.Time,
+	hydrateDuration time.Duration,
+) *runtimeEntry {
+	_, ksID := kv.KeyspaceInfo(store)
+	return &runtimeEntry{
+		keyspace:        keyspace,
+		keyspaceID:      ksID,
+		hydratedAt:      hydratedAt,
+		hydrateDuration: hydrateDuration,
+		lastActiveAt:    hydratedAt,
+		lastIdleAt:      hydratedAt,
+		store:           store,
+		dom:             dom,
+	}
+}
+
+func (e *runtimeEntry) storage() kv.Storage {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.store
+}
+
+func (e *runtimeEntry) domain() *domain.Domain {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.dom
+}
+
+func (e *runtimeEntry) close(closeFn CloseRuntimeFunc) {
+	e.mu.Lock()
+	store := e.store
+	dom := e.dom
+	e.store = nil
+	e.dom = nil
+	e.mu.Unlock()
+
+	if closeFn != nil {
+		closeFn(store, dom)
+	}
 }
 
 type hydrateCall struct {
-	done  chan struct{}
-	entry *runtimeEntry
-	err   error
+	done chan struct{}
+	err  error
 }
 
 // Handle represents a single active connection's reference to a hydrated keyspace.
@@ -160,19 +200,14 @@ func (h *Handle) Keyspace() string {
 	return h.entry.keyspace
 }
 
-// TenantRuntime returns the cohesive TenantRuntime container for this keyspace.
-func (h *Handle) TenantRuntime() *TenantRuntime {
-	return h.entry.tenant
-}
-
 // Store returns the keyspace's kv.Storage.
 func (h *Handle) Store() kv.Storage {
-	return h.entry.tenant.Store()
+	return h.entry.storage()
 }
 
 // Domain returns the keyspace's thin *domain.Domain.
 func (h *Handle) Domain() *domain.Domain {
-	return h.entry.tenant.Domain()
+	return h.entry.domain()
 }
 
 // Release decrements the keyspace's active connection count.
@@ -189,7 +224,6 @@ type Option func(*Manager)
 func WithHydrateFunc(fn HydrateFunc) Option {
 	return func(m *Manager) {
 		m.hydrateFn = fn
-		m.customHydrator = true
 	}
 }
 
@@ -201,14 +235,12 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 }
 
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
-// co-hosted TenantRuntimes inside a single PodRuntime.
+// co-hosted keyspace runtimes.
 type Manager struct {
-	pod            *PodRuntime
 	cfg            Config
 	hydrateFn      HydrateFunc
 	closeRuntimeFn CloseRuntimeFunc
 	onHydrateFn    func(keyspace string, dom *domain.Domain)
-	customHydrator bool
 
 	mu        sync.Mutex
 	closed    bool
@@ -227,18 +259,14 @@ type Manager struct {
 // NewManager creates and starts a multi-keyspace Manager.
 func NewManager(cfg Config, opts ...Option) *Manager {
 	if cfg.SweepInterval <= 0 {
-		minTimeout := defaultSweepInterval * 2
-		if cfg.IdleTimeout > 0 && cfg.IdleTimeout < minTimeout {
-			minTimeout = cfg.IdleTimeout
+		interval := defaultSweepInterval
+		if cfg.IdleTimeout > 0 {
+			interval = min(interval, cfg.IdleTimeout/2)
 		}
-		if cfg.DDLIdleTimeout > 0 && cfg.DDLIdleTimeout < minTimeout {
-			minTimeout = cfg.DDLIdleTimeout
+		if cfg.DDLIdleTimeout > 0 {
+			interval = min(interval, cfg.DDLIdleTimeout/2)
 		}
-		if minTimeout/2 < defaultSweepInterval {
-			cfg.SweepInterval = max(minTimeout/2, minSweepInterval)
-		} else {
-			cfg.SweepInterval = defaultSweepInterval
-		}
+		cfg.SweepInterval = max(interval, minSweepInterval)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
@@ -254,14 +282,6 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	for _, opt := range opts {
 		opt(m)
 	}
-	if m.pod == nil {
-		m.pod = &PodRuntime{
-			cfg:                 cfg,
-			newCollationEnabled: collate.NewCollationEnabled(),
-			mdlEnabled:          true,
-			mgr:                 m,
-		}
-	}
 	if m.cfg.IdleTimeout > 0 || m.cfg.DDLIdleTimeout > 0 {
 		m.wg.Add(1)
 		go m.sweepLoop()
@@ -269,25 +289,18 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	return m
 }
 
-// PodRuntime returns the owning PodRuntime container for this Manager.
-func (m *Manager) PodRuntime() *PodRuntime {
-	return m.pod
-}
-
 func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
 	cfg := config.GetGlobalConfig()
-	var fullPath string
+	v := url.Values{}
+	v.Set("keyspaceName", ks)
 	if cfg.Store == config.StoreTypeTiKV {
-		// Multi-keyspace frontend nodes delegate GC to external/control-plane
-		// workers and opt into the pooled shared PD/TiKV transport.
-		params := []string{"keyspaceName=" + ks, "disableGC=true"}
+		// Multi-keyspace frontend nodes delegate GC to external workers.
+		v.Set("disableGC", "true")
 		if m.cfg.SharedTransport {
-			params = append(params, "sharedTransport=true")
+			v.Set("sharedTransport", "true")
 		}
-		fullPath = fmt.Sprintf("%s://%s?%s", cfg.Store, cfg.Path, strings.Join(params, "&"))
-	} else {
-		fullPath = fmt.Sprintf("%s://%s?keyspaceName=%s", cfg.Store, cfg.Path, ks)
 	}
+	fullPath := fmt.Sprintf("%s://%s?%s", cfg.Store, cfg.Path, v.Encode())
 
 	store, err := kvstore.New(fullPath)
 	if err != nil {
@@ -331,7 +344,7 @@ func (m *Manager) defaultCloseRuntime(store kv.Storage, dom *domain.Domain) {
 }
 
 func initStoreExternalWorkloadManager(ctx context.Context, store kv.Storage, cfg config.ExternalWorkload) {
-	if !deploymode.IsStarter() || !cfg.Enable || store == nil {
+	if !deploymode.IsStarter() || !cfg.Enable {
 		return
 	}
 	meta := store.GetCodec().GetKeyspaceMeta()
@@ -368,28 +381,31 @@ func closeStoreExternalWorkloadManager(store kv.Storage) {
 // via singleflight.
 func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, error) {
 	if keyspaceName == "" {
-		return nil, ErrEmptyKeyspace
+		return nil, errEmptyKeyspace
+	}
+	if strings.EqualFold(keyspaceName, keyspace.System) {
+		return nil, fmt.Errorf("%w: SYSTEM keyspace cannot be acquired in multi-keyspace pool mode", errInvalidKeyspace)
+	}
+	if err := naming.CheckKeyspaceName(keyspaceName); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidKeyspace, err)
 	}
 
 	for {
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			return nil, ErrManagerClosed
+			return nil, errManagerClosed
 		}
 
-		// Fast path: already hydrated and not being evicted.
-		if entry, ok := m.entries[keyspaceName]; ok && !entry.evicting {
+		if entry, ok := m.entries[keyspaceName]; ok {
 			entry.activeConns++
 			entry.lastActiveAt = time.Now()
 			m.mu.Unlock()
 			return &Handle{mgr: m, entry: entry}, nil
 		}
 
-		// Wait for any in-flight eviction of this same keyspace to finish
-		// tearing down Domain, DDL OwnerManager, and Storage before starting
-		// re-hydration so teardown and re-open never race on per-keyspace
-		// registries (domap, globalOwnerManagers, storeCache).
+		// Serialize re-hydration after in-flight eviction so teardown and
+		// re-open never race on per-keyspace registries.
 		if evictDone, ok := m.evicting[keyspaceName]; ok {
 			m.mu.Unlock()
 			select {
@@ -400,7 +416,6 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			continue
 		}
 
-		// Coalesce concurrent cold hydrations for the same keyspace.
 		if call, ok := m.hydrating[keyspaceName]; ok {
 			m.mu.Unlock()
 			select {
@@ -411,21 +426,17 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			if call.err != nil {
 				return nil, call.err
 			}
-			// Loop around to atomically claim an activeConns reference on the
-			// now-installed entry (or retry if it was evicted in the meantime).
 			continue
 		}
 
-		// Enforce MaxActive by LRU-evicting an idle keyspace if needed.
 		var lruEvict *runtimeEntry
 		var lruEvictDone chan struct{}
 		if m.cfg.MaxActive > 0 && len(m.entries)+len(m.hydrating) >= m.cfg.MaxActive {
 			lruEvict = m.pickLRUIdleLocked()
 			if lruEvict == nil {
 				m.mu.Unlock()
-				return nil, errors.Annotatef(ErrMaxActiveKeyspacesReached, "max=%d keyspace=%s", m.cfg.MaxActive, keyspaceName)
+				return nil, errors.Annotatef(errMaxActiveKeyspacesReached, "max=%d keyspace=%s", m.cfg.MaxActive, keyspaceName)
 			}
-			lruEvict.evicting = true
 			delete(m.entries, lruEvict.keyspace)
 			lruEvictDone = make(chan struct{})
 			m.evicting[lruEvict.keyspace] = lruEvictDone
@@ -436,9 +447,8 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 		m.wg.Add(1)
 		m.mu.Unlock()
 
-		// Run hydration in a detached manager-owned goroutine so a single
-		// canceled client handshake cannot poison sibling connections coalesced
-		// on the same cold keyspace.
+		// Hydrate on m.ctx in a detached goroutine so one canceled caller
+		// cannot abort coalesced peers.
 		go func(evict *runtimeEntry, evictDone chan struct{}) {
 			defer m.wg.Done()
 			if evict != nil {
@@ -466,25 +476,14 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 				return
 			}
 			if m.closed {
-				call.err = ErrManagerClosed
+				call.err = errManagerClosed
 				close(call.done)
 				m.mu.Unlock()
 				m.closeRuntimeFn(store, dom)
 				return
 			}
 
-			now := time.Now()
-			entry := &runtimeEntry{
-				keyspace:        keyspaceName,
-				tenant:          newTenantRuntime(m.pod, keyspaceName, store, dom, now, elapsed),
-				activeConns:     0,
-				hydratedAt:      now,
-				hydrateDuration: elapsed,
-				lastActiveAt:    now,
-				lastIdleAt:      now,
-			}
-			m.entries[keyspaceName] = entry
-			call.entry = entry
+			m.entries[keyspaceName] = newRuntimeEntry(keyspaceName, store, dom, time.Now(), elapsed)
 			m.totalHydrations.Add(1)
 			close(call.done)
 			m.mu.Unlock()
@@ -502,15 +501,13 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 		if call.err != nil {
 			return nil, call.err
 		}
-		// Loop around to atomically claim an activeConns reference on the
-		// now-installed entry (or retry if it was evicted in the meantime).
 	}
 }
 
 func (m *Manager) pickLRUIdleLocked() *runtimeEntry {
 	var victim *runtimeEntry
 	for _, entry := range m.entries {
-		if entry.activeConns > 0 || entry.evicting {
+		if entry.activeConns > 0 {
 			continue
 		}
 		if victim == nil || entry.lastIdleAt.Before(victim.lastIdleAt) {
@@ -522,9 +519,7 @@ func (m *Manager) pickLRUIdleLocked() *runtimeEntry {
 
 func (m *Manager) release(entry *runtimeEntry) {
 	m.mu.Lock()
-	if entry.activeConns > 0 {
-		entry.activeConns--
-	}
+	entry.activeConns--
 	now := time.Now()
 	entry.lastActiveAt = now
 	if entry.activeConns == 0 {
@@ -552,35 +547,19 @@ func (m *Manager) sweepLoop() {
 	}
 }
 
-// SleepIdleDDLNow puts all hydrated keyspaces whose DDL runtime has been idle
-// for at least ddlIdleTimeout to sleep, returning the number of slept runtimes.
-func (m *Manager) SleepIdleDDLNow(ddlIdleTimeout time.Duration) int {
-	return m.sleepIdleDDL(ddlIdleTimeout)
-}
-
-func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) int {
-	if ddlIdleTimeout <= 0 {
-		return 0
-	}
+func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) {
 	m.mu.Lock()
 	doms := make([]*domain.Domain, 0, len(m.entries))
 	for _, entry := range m.entries {
-		if entry.evicting || entry.tenant == nil {
-			continue
-		}
-		if dom := entry.tenant.Domain(); dom != nil {
+		if dom := entry.domain(); dom != nil {
 			doms = append(doms, dom)
 		}
 	}
 	m.mu.Unlock()
 
-	slept := 0
 	for _, dom := range doms {
-		if dom.SleepThinDDLIfIdle(ddlIdleTimeout) {
-			slept++
-		}
+		dom.SleepThinDDLIfIdle(ddlIdleTimeout)
 	}
-	return slept
 }
 
 // EvictIdleNow immediately evicts all keyspaces that currently have zero active
@@ -599,13 +578,12 @@ func (m *Manager) sweepIdle(idleTimeout time.Duration) int {
 
 	m.mu.Lock()
 	for ks, entry := range m.entries {
-		if entry.activeConns > 0 || entry.evicting {
+		if entry.activeConns > 0 {
 			continue
 		}
 		if idleTimeout > 0 && now.Sub(entry.lastIdleAt) < idleTimeout {
 			continue
 		}
-		entry.evicting = true
 		delete(m.entries, ks)
 		done := make(chan struct{})
 		m.evicting[ks] = done
@@ -621,19 +599,15 @@ func (m *Manager) sweepIdle(idleTimeout time.Duration) int {
 
 func (m *Manager) closeEvicted(entry *runtimeEntry, reason string, done chan struct{}) {
 	defer func() {
-		if done != nil {
-			m.mu.Lock()
-			if m.evicting[entry.keyspace] == done {
-				delete(m.evicting, entry.keyspace)
-			}
-			close(done)
-			m.mu.Unlock()
+		m.mu.Lock()
+		if m.evicting[entry.keyspace] == done {
+			delete(m.evicting, entry.keyspace)
 		}
+		close(done)
+		m.mu.Unlock()
 	}()
 	start := time.Now()
-	if entry.tenant != nil {
-		entry.tenant.close(m.closeRuntimeFn)
-	}
+	entry.close(m.closeRuntimeFn)
 	m.totalEvictions.Add(1)
 	logutil.BgLogger().Info("evicted thin keyspace runtime",
 		zap.String("keyspace", entry.keyspace),
@@ -660,11 +634,9 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 			ddlState                 string
 			activeQ, rejectedQ, memB int64
 		)
-		if e.tenant != nil {
-			if dom := e.tenant.Domain(); dom != nil {
-				ddlState = dom.ThinDDLState()
-				activeQ, rejectedQ, memB = dom.ThinMetrics()
-			}
+		if dom := e.domain(); dom != nil {
+			ddlState = dom.ThinDDLState()
+			activeQ, rejectedQ, memB = dom.ThinMetrics()
 		}
 		st := RuntimeStatus{
 			Keyspace:         e.keyspace,
@@ -707,10 +679,8 @@ func (m *Manager) SetOnHydrateHook(fn func(keyspace string, dom *domain.Domain))
 	var existing []pair
 	if fn != nil {
 		for ks, e := range m.entries {
-			if !e.evicting && e.tenant != nil {
-				if dom := e.tenant.Domain(); dom != nil {
-					existing = append(existing, pair{ks: ks, dom: dom})
-				}
+			if dom := e.domain(); dom != nil {
+				existing = append(existing, pair{ks: ks, dom: dom})
 			}
 		}
 	}
@@ -736,22 +706,19 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	var chosen *runtimeEntry
 	switch {
 	case keyspaceName != "":
-		if e, ok := m.entries[keyspaceName]; ok && !e.evicting && e.tenant != nil && e.tenant.Domain() != nil {
+		if e, ok := m.entries[keyspaceName]; ok && e.domain() != nil {
 			chosen = e
 		}
 	case keyspaceID != 0:
 		for _, e := range m.entries {
-			if e.evicting || e.tenant == nil || e.tenant.Domain() == nil {
-				continue
-			}
-			if e.tenant.KeyspaceID() == keyspaceID {
+			if e.domain() != nil && e.keyspaceID == keyspaceID {
 				chosen = e
 				break
 			}
 		}
 	default:
 		for _, e := range m.entries {
-			if !e.evicting && e.tenant != nil && e.tenant.Domain() != nil {
+			if e.domain() != nil {
 				chosen = e
 				break
 			}
@@ -765,17 +732,8 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	return &Handle{mgr: m, entry: chosen}, true
 }
 
-// Close stops background sweeping, closes all hydrated TenantRuntimes, and
-// releases Pod-level shared infrastructure when using the production hydrator.
+// Close stops background sweeping and closes all hydrated keyspace runtimes.
 func (m *Manager) Close() {
-	if m.pod != nil {
-		m.pod.Close()
-		return
-	}
-	m.closeFromPod()
-}
-
-func (m *Manager) closeFromPod() {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -784,21 +742,22 @@ func (m *Manager) closeFromPod() {
 	m.closed = true
 	toClose := make([]*runtimeEntry, 0, len(m.entries))
 	for ks, e := range m.entries {
-		e.evicting = true
 		toClose = append(toClose, e)
 		delete(m.entries, ks)
+	}
+	inFlightEvicts := make([]<-chan struct{}, 0, len(m.evicting))
+	for _, ch := range m.evicting {
+		inFlightEvicts = append(inFlightEvicts, ch)
 	}
 	m.mu.Unlock()
 
 	m.cancel()
 	m.wg.Wait()
+	for _, ch := range inFlightEvicts {
+		<-ch
+	}
 
 	for _, e := range toClose {
-		if e.tenant != nil {
-			e.tenant.close(m.closeRuntimeFn)
-		}
-	}
-	if m.pod != nil {
-		m.pod.releaseSharedInfra(m.customHydrator)
+		e.close(m.closeRuntimeFn)
 	}
 }

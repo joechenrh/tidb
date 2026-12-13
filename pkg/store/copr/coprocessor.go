@@ -1825,7 +1825,7 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		BusyThresholdMs: uint32(task.busyThreshold.Milliseconds()),
 		BucketsVersion:  task.bucketsVer,
 	}
-	if task.storeType == kv.TiDB && worker.store != nil && worker.store.keyspaceID != 0 {
+	if task.storeType == kv.TiDB && worker.store.keyspaceID != 0 {
 		reqCtx.Keyspace = &kvrpcpb.Context_KeyspaceId{KeyspaceId: worker.store.keyspaceID}
 	}
 	req := tikvrpc.NewReplicaReadRequest(task.cmdType, &copReq, options.GetTiKVReplicaReadType(replicaRead), &worker.replicaReadSeed, reqCtx)

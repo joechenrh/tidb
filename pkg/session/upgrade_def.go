@@ -830,10 +830,7 @@ func upgradeToVer9(s sessionapi.Session, _ int64) error {
 }
 
 func doReentrantDDL(s sessionapi.Session, sql string, ignorableErrs ...error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(internalSQLTimeout)*time.Second)
-	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
-	_, err := s.ExecuteInternal(ctx, sql)
-	defer cancel()
+	err := executeBootstrapSQL(s, sql)
 	for _, ignorableErr := range ignorableErrs {
 		if terror.ErrorEqual(err, ignorableErr) {
 			return nil
@@ -842,7 +839,6 @@ func doReentrantDDL(s sessionapi.Session, sql string, ignorableErrs ...error) er
 	if err != nil {
 		return errors.Wrap(err, "doReentrantDDL error")
 	}
-
 	return nil
 }
 

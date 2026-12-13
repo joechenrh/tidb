@@ -91,11 +91,7 @@ func (txn *LazyTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 	txn.Transaction.CacheTableInfo(id, info)
 }
 
-func (txn *LazyTxn) init() {
-	txn.initWithKeyspace("")
-}
-
-func (txn *LazyTxn) initWithKeyspace(keyspaceName string) {
+func (txn *LazyTxn) init(keyspaceName string) {
 	txn.keyspaceName = keyspaceName
 	txn.mu.Lock()
 	defer txn.mu.Unlock()

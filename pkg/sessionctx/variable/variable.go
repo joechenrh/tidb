@@ -395,7 +395,7 @@ func (sv *SysVar) AllowThinGlobalWrite() bool {
 
 // GetGlobalFromHook calls the GetSession func if it exists.
 func (sv *SysVar) GetGlobalFromHook(ctx context.Context, s *SessionVars) (string, error) {
-	if s != nil && s.InMultiKSThinMode && sv.HasGlobalScope() && !sv.HasInstanceScope() && sv.GlobalConfigName == "" && sv.SetGlobal != nil && !sv.KeyspaceScopedHook && sv.HasSessionScope() {
+	if s != nil && s.InMultiKSThinMode && sv.AllowThinGlobalWrite() && sv.SetGlobal != nil && !sv.KeyspaceScopedHook {
 		if s.GlobalVarsAccessor != nil {
 			return s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name)
 		}
@@ -474,9 +474,6 @@ func (sv *SysVar) SetGlobalFromHook(ctx context.Context, s *SessionVars, val str
 	if sv.SetGlobal != nil {
 		if s == nil || !s.InMultiKSThinMode || sv.KeyspaceScopedHook {
 			return sv.SetGlobal(ctx, s, val)
-		}
-		if sv.Name == vardef.TiDBRedactLog {
-			s.EnableRedactLog = val
 		}
 	}
 

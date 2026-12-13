@@ -294,33 +294,46 @@ func (ts *TiDBStatement) GetRowContainer() *chunk.RowContainer {
 	return ts.rowContainer
 }
 
-// OpenCtx implements IDriver.
-func (qd *TiDBDriver) OpenCtx(connID uint64, capability uint32, collation uint8, _ string,
-	tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error) {
-	se, err := session.CreateSession(qd.store)
+func initDriverSessionCtx(
+	store kv.Storage,
+	connID uint64,
+	capability uint32,
+	collation uint8,
+	tlsState *tls.ConnectionState,
+	extensions *extension.SessionExtensions,
+	onClose func(),
+) (*TiDBContext, error) {
+	se, err := session.CreateSession(store)
 	if err != nil {
 		return nil, err
 	}
 	se.SetTLSState(tlsState)
-	err = se.SetCollation(int(collation))
-	if err != nil {
+	if err = se.SetCollation(int(collation)); err != nil {
+		se.Close()
 		return nil, err
 	}
 	se.SetClientCapability(capability)
 	se.SetConnectionID(connID)
 	if deploymode.IsStarter() {
-		err = se.GetSessionVars().SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10))
-		if err != nil {
+		if err = se.GetSessionVars().SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
+			se.Close()
 			return nil, err
 		}
 	}
 	tc := &TiDBContext{
 		Session: se,
 		stmts:   make(map[int]*TiDBStatement),
+		onClose: onClose,
 	}
 	se.SetSessionStatesHandler(sessionstates.StatePrepareStmt, tc)
 	se.SetExtensions(extensions)
 	return tc, nil
+}
+
+// OpenCtx implements IDriver.
+func (qd *TiDBDriver) OpenCtx(connID uint64, capability uint32, collation uint8, _ string,
+	tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error) {
+	return initDriverSessionCtx(qd.store, connID, capability, collation, tlsState, extensions, nil)
 }
 
 // GetWarnings implements QueryCtx GetWarnings method.

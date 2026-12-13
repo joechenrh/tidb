@@ -639,10 +639,7 @@ func TestStmtSummaryV2KeyspaceIsolation(t *testing.T) {
 	histC, err := NewHistoryReader(context.Background(), cols, "", time.UTC, nil, true, nil, nil, 2, WithHistoryKeyspaceFilter("ks_c"))
 	require.NoError(t, err)
 	defer histC.Close()
-	for {
-		batch, err := histC.Rows()
-		require.NoError(t, err)
-		require.Nil(t, batch)
-		break
-	}
+	batch, err := histC.Rows()
+	require.NoError(t, err)
+	require.Nil(t, batch)
 }

@@ -128,7 +128,7 @@ func (e *stmtSummaryRetriever) initEvictedRowsReader(sctx sessionctx.Context) (*
 
 	var rows [][]types.Datum
 	if sctx.GetSessionVars().InMultiKSThinMode {
-		rows = stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatumForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+		rows = stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatumForKeyspace(kv.KeyspaceName(sctx.GetStore()))
 	} else {
 		rows = stmtsummary.StmtSummaryByDigestMap.ToEvictedCountDatum()
 	}
@@ -159,7 +159,7 @@ func (e *stmtSummaryRetriever) initSummaryRowsReader(sctx sessionctx.Context) (*
 
 	reader := stmtsummary.NewStmtSummaryReader(user, priv, columns, instanceAddr, tz)
 	if vars.InMultiKSThinMode {
-		reader.SetKeyspaceFilter(kv.StoreKeyspaceName(sctx.GetStore()))
+		reader.SetKeyspaceFilter(kv.KeyspaceName(sctx.GetStore()))
 	}
 	if e.digests != nil {
 		// set checker to filter out statements not matching the given digests
@@ -233,7 +233,7 @@ func (r *stmtSummaryRetrieverV2) initEvictedRowsReader(sctx sessionctx.Context) 
 
 	var row []types.Datum
 	if sctx.GetSessionVars().InMultiKSThinMode {
-		row = r.stmtSummary.EvictedForKeyspace(kv.StoreKeyspaceName(sctx.GetStore()))
+		row = r.stmtSummary.EvictedForKeyspace(kv.KeyspaceName(sctx.GetStore()))
 	} else {
 		row = r.stmtSummary.Evicted()
 	}
@@ -276,7 +276,7 @@ func (r *stmtSummaryRetrieverV2) initSummaryRowsReader(ctx context.Context, sctx
 	mem := stmtsummaryv2.NewMemReader(stmtSummary, columns, instanceAddr, tz, user, priv, digests, timeRanges)
 	var historyOpts []stmtsummaryv2.HistoryReaderOption
 	if vars.InMultiKSThinMode {
-		ksName := kv.StoreKeyspaceName(sctx.GetStore())
+		ksName := kv.KeyspaceName(sctx.GetStore())
 		mem.SetKeyspaceFilter(ksName)
 		historyOpts = append(historyOpts, stmtsummaryv2.WithHistoryKeyspaceFilter(ksName))
 	}

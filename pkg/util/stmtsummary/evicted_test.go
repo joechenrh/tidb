@@ -709,12 +709,11 @@ func TestToEvictedCountDatumConcurrent(t *testing.T) {
 
 func TestMapToEvictedCountDatumForKeyspace(t *testing.T) {
 	ssMap := newStmtSummaryByDigestMap()
+	require.NoError(t, ssMap.summaryMap.SetCapacity(1))
 	ssMap.Clear()
 	now := time.Now().Unix()
 	interval := ssMap.refreshInterval()
 	ssMap.beginTimeForCurInterval = now + interval
-	require.NoError(t, ssMap.summaryMap.SetCapacity(1))
-	ssMap.Clear()
 
 	seiA1 := generateAnyExecInfo()
 	seiA1.KeyspaceName = "ks_a"

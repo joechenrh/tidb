@@ -108,7 +108,7 @@ func (r *MemReader) Rows() [][]types.Datum {
 	values := w.lru.Values()
 	var evicted *stmtEvicted
 	if r.checker.filterByKeyspace {
-		evicted = w.evictedForKeyspace(r.checker.keyspaceName)
+		evicted = w.evictedByKS[r.checker.keyspaceName]
 	} else {
 		evicted = w.evicted
 	}
@@ -158,7 +158,7 @@ func (r *MemReader) Rows() [][]types.Datum {
 
 // SetKeyspaceFilter restricts MemReader to records belonging to keyspaceName.
 func (r *MemReader) SetKeyspaceFilter(keyspaceName string) {
-	r.checker.SetKeyspaceFilter(keyspaceName)
+	r.checker.setKeyspaceFilter(keyspaceName)
 }
 
 // getInstanceAddr implements columnInfo.
@@ -196,7 +196,7 @@ type HistoryReaderOption func(*HistoryReader)
 // WithHistoryKeyspaceFilter restricts HistoryReader to records belonging to keyspaceName.
 func WithHistoryKeyspaceFilter(keyspaceName string) HistoryReaderOption {
 	return func(r *HistoryReader) {
-		r.checker.SetKeyspaceFilter(keyspaceName)
+		r.checker.setKeyspaceFilter(keyspaceName)
 	}
 }
 
@@ -247,9 +247,7 @@ func NewHistoryReader(
 		errCh:      errCh,
 	}
 	for _, opt := range opts {
-		if opt != nil {
-			opt(r)
-		}
+		opt(r)
 	}
 
 	r.wg.Add(1)
@@ -469,7 +467,7 @@ type stmtChecker struct {
 	filterByKeyspace bool
 }
 
-func (c *stmtChecker) SetKeyspaceFilter(keyspaceName string) {
+func (c *stmtChecker) setKeyspaceFilter(keyspaceName string) {
 	c.filterByKeyspace = true
 	c.keyspaceName = keyspaceName
 }

@@ -374,35 +374,6 @@ func AcquireSharedEtcdCli(store kv.Storage) (namespacedCli *clientv3.Client, unp
 	return newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix), newBorrowedEtcdView(entry.cli, entry.demux, ""), nil
 }
 
-// AcquireSharedEtcdCliWithAddrs returns a borrowed view of the process-wide
-// pooled etcd client for the specified endpoints and optional namespace prefix.
-func AcquireSharedEtcdCliWithAddrs(addrs []string, ebd kv.EtcdBackend, nsPrefix string) (*clientv3.Client, error) {
-	if len(addrs) == 0 {
-		return nil, nil
-	}
-	sorted := slices.Clone(addrs)
-	slices.Sort(sorted)
-	key := strings.Join(sorted, ",")
-
-	sharedEtcdClients.Lock()
-	entry, ok := sharedEtcdClients.byKey[key]
-	if !ok {
-		base, err := NewEtcdCliWithAddrs(addrs, ebd)
-		if err != nil {
-			sharedEtcdClients.Unlock()
-			return nil, err
-		}
-		entry = &sharedEtcdPoolEntry{
-			cli:   base,
-			demux: newSharedEtcdWatchDemux(base.Ctx(), base.Watcher),
-		}
-		sharedEtcdClients.byKey[key] = entry
-	}
-	sharedEtcdClients.Unlock()
-
-	return newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix), nil
-}
-
 // CloseSharedEtcdClients closes all pooled shared etcd clients on shutdown.
 func CloseSharedEtcdClients() {
 	sharedEtcdClients.Lock()

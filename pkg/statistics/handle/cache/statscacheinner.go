@@ -30,11 +30,14 @@ import (
 	"go.uber.org/zap"
 )
 
+func statsCacheQuotaEnabled() bool {
+	cfg := config.GetGlobalConfig()
+	return cfg.Performance.EnableStatsCacheMemQuota && !cfg.MultiKeyspace.Enabled
+}
+
 // NewStatsCache creates a new StatsCacheWrapper.
 func NewStatsCache() (*StatsCache, error) {
-	enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota &&
-		!config.GetGlobalConfig().MultiKeyspace.Enabled
-	if enableQuota {
+	if statsCacheQuotaEnabled() {
 		capacity := vardef.StatsCacheMemQuota.Load()
 		stats, err := lfu.NewLFU(capacity)
 		if err != nil {

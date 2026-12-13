@@ -97,7 +97,6 @@ var (
 	globalIdxV1FirstVer                = *semver.New("8.5.6")
 	modernECDSASessionTokenVer         = *semver.New("8.5.9")
 	detectClassicCompatibilityInterval = 10 * time.Second
-	multiKSCleanUpTempDirStarted       atomicutil.Bool
 )
 
 // StartMode is an enum type for the start mode of the DDL.
@@ -370,10 +369,7 @@ type ddlCtx struct {
 }
 
 func (dc *ddlCtx) keyspaceVars() *vardef.KeyspaceVars {
-	if dc != nil && dc.ksVars != nil {
-		return dc.ksVars
-	}
-	return vardef.DefaultKeyspaceVars()
+	return dc.ksVars
 }
 
 // SchemaLoader is used to reload info schema, the only impl is domain currently.
@@ -462,7 +458,7 @@ func (dc *ddlCtx) attachTopProfilingInfo(jobID int64, jobQuery string) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.attachTopProfilingInfo(jobQuery)
@@ -473,7 +469,7 @@ func (dc *ddlCtx) setDDLSourceForDiagnosis(jobID int64, jobType model.ActionType
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.setDDLLabelForDiagnosis(jobType)
@@ -494,7 +490,7 @@ func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeDone = ch
@@ -516,7 +512,7 @@ func (dc *ddlCtx) setAnalyzeStartTime(jobID int64, t time.Time) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeStartTime = t
@@ -549,7 +545,7 @@ func (dc *ddlCtx) setAnalyzeCumulativeTimeout(jobID int64, dur time.Duration) {
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
 	if !exists {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeCumulativeTimeout = dur
@@ -591,7 +587,7 @@ func (dc *ddlCtx) jobContext(jobID int64, reorgMeta *model.DDLReorgMeta) *ReorgC
 	if jobContext, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
 		ctx = jobContext
 	} else {
-		ctx = NewReorgContextWithStore(dc.store)
+		ctx = newReorgContextWithStore(dc.store)
 	}
 	if reorgMeta != nil && len(ctx.resourceGroupName) == 0 {
 		ctx.resourceGroupName = reorgMeta.ResourceGroupName
@@ -816,7 +812,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	// single-tenant mode. In thin multi-keyspace pool mode, registering closures
 	// capturing d (*ddl) into package-level globals would both clobber co-hosted
 	// tenants and pin evicted Domains in memory.
-	if !opt.ThinMode && !config.GetGlobalConfig().MultiKeyspace.Enabled {
+	if !opt.ThinMode {
 		taskexecutor.RegisterTaskType(proto.Backfill,
 			func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
 				return newBackfillDistExecutor(ctx, task, param, d)
@@ -968,7 +964,7 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 	metrics.DDLCounter.WithLabelValues(metrics.CreateDDLInstance).Inc()
 
 	// Start some background routine to manage TiFlash replica.
-	if !config.GetGlobalConfig().MultiKeyspace.Enabled {
+	if !d.thinMode {
 		d.wg.Run(d.PollTiFlashRoutine)
 	}
 
@@ -978,7 +974,7 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 			zap.Error(err))
 	} else {
 		ok := ingest.InitGlobalLightningEnv(ingestDataDir)
-		if ok && (!config.GetGlobalConfig().MultiKeyspace.Enabled || multiKSCleanUpTempDirStarted.CompareAndSwap(false, true)) {
+		if ok && !d.thinMode {
 			d.wg.Run(func() {
 				d.CleanUpTempDirLoop(d.ctx, ingestDataDir)
 			})

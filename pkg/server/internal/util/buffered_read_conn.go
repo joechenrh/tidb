@@ -40,9 +40,6 @@ func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
 
 // NewBufferedReadConnWithSize creates a BufferedReadConn with a custom buffer size.
 func NewBufferedReadConnWithSize(conn net.Conn, size int) *BufferedReadConn {
-	if size <= 0 {
-		size = DefaultReaderSize
-	}
 	return &BufferedReadConn{
 		Conn: conn,
 		rb:   bufio.NewReaderSize(conn, size),

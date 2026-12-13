@@ -17,33 +17,21 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"maps"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/multiks"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
-	"github.com/pingcap/tidb/pkg/parser/terror"
-	"github.com/pingcap/tidb/pkg/planner/core"
-	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"go.uber.org/zap"
 )
 
@@ -63,34 +51,24 @@ func NewMultiKeyspaceDriver(mgr *multiks.Manager) *MultiKeyspaceDriver {
 	return &MultiKeyspaceDriver{mgr: mgr}
 }
 
-// Manager returns the underlying multi-keyspace runtime Manager.
-func (d *MultiKeyspaceDriver) Manager() *multiks.Manager {
-	return d.mgr
-}
-
-// AttachServer binds s to d's runtime manager so every hydrated keyspace
+// attachServer binds s to d's runtime manager so every hydrated keyspace
 // Domain receives a strictly keyspace-scoped SessionManager on its InfoSyncer
 // rather than the unscoped global Server.
-func (d *MultiKeyspaceDriver) AttachServer(s *Server) {
-	if d == nil || d.mgr == nil || s == nil {
-		return
-	}
+func (d *MultiKeyspaceDriver) attachServer(s *Server) {
 	d.mgr.SetOnHydrateHook(func(keyspace string, dom *domain.Domain) {
 		s.attachDomainKeyspaceSessionManager(keyspace, dom)
 	})
 }
 
 // OpenCtx implements IDriver. Multi-keyspace connections must use
-// OpenCtxForKeyspace so a target keyspace is supplied.
+// openCtxForKeyspace so a target keyspace is supplied.
 func (*MultiKeyspaceDriver) OpenCtx(
 	uint64, uint32, uint8, string, *tls.ConnectionState, *extension.SessionExtensions,
 ) (*TiDBContext, error) {
 	return nil, errors.New("keyspace is required in multi-keyspace mode: connect as '<keyspace>.<user>' or set connection attribute 'keyspace'")
 }
 
-// OpenCtxForKeyspace acquires the target keyspace runtime and opens a session
-// bound to that keyspace's storage and thin Domain.
-func (d *MultiKeyspaceDriver) OpenCtxForKeyspace(
+func (d *MultiKeyspaceDriver) openCtxForKeyspace(
 	ctx context.Context,
 	keyspaceName string,
 	connID uint64,
@@ -104,34 +82,11 @@ func (d *MultiKeyspaceDriver) OpenCtxForKeyspace(
 	if err != nil {
 		return nil, err
 	}
-
-	se, err := session.CreateSession(handle.Store())
+	tc, err := initDriverSessionCtx(handle.Store(), connID, capability, collation, tlsState, extensions, handle.Release)
 	if err != nil {
 		handle.Release()
 		return nil, err
 	}
-	se.SetTLSState(tlsState)
-	if err = se.SetCollation(int(collation)); err != nil {
-		se.Close()
-		handle.Release()
-		return nil, err
-	}
-	se.SetClientCapability(capability)
-	se.SetConnectionID(connID)
-	if deploymode.IsStarter() {
-		if err = se.GetSessionVars().SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
-			se.Close()
-			handle.Release()
-			return nil, err
-		}
-	}
-	tc := &TiDBContext{
-		Session: se,
-		stmts:   make(map[int]*TiDBStatement),
-		onClose: handle.Release,
-	}
-	se.SetSessionStatesHandler(sessionstates.StatePrepareStmt, tc)
-	se.SetExtensions(extensions)
 	return tc, nil
 }
 
@@ -196,61 +151,15 @@ func (s *Server) newKeyspaceSessionManager(keyspace string, se sessionctx.Contex
 }
 
 func (m *keyspaceSessionManager) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	m.server.rwlock.RLock()
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			rs[pi.ID] = pi
-		}
-	}
-	m.server.rwlock.RUnlock()
-	if m.dom != nil {
-		maps.Copy(rs, m.dom.SysProcTracker().GetSysProcessList())
-	}
-	return rs
+	return m.server.showProcessList(m.keyspace, m.dom)
 }
 
 func (m *keyspaceSessionManager) ShowTxnList() []*txninfo.TxnInfo {
-	m.server.rwlock.RLock()
-	defer m.server.rwlock.RUnlock()
-	rs := make([]*txninfo.TxnInfo, 0)
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		if client.ctx.Session != nil {
-			info := client.ctx.Session.TxnInfo()
-			if info != nil && info.ProcessInfo != nil {
-				rs = append(rs, info)
-			}
-		}
-	}
-	return rs
+	return m.server.showTxnList(m.keyspace)
 }
 
 func (m *keyspaceSessionManager) GetProcessInfo(id uint64) (*sessmgr.ProcessInfo, bool) {
-	m.server.rwlock.RLock()
-	conn, ok := m.server.clients[id]
-	var sameKS bool
-	if ok {
-		sameKS = conn.keyspaceName == m.keyspace
-	}
-	m.server.rwlock.RUnlock()
-	if ok {
-		if !sameKS {
-			return &sessmgr.ProcessInfo{}, false
-		}
-		return conn.ctx.ShowProcess(), true
-	}
-	if m.dom != nil {
-		if pinfo, ok2 := m.dom.SysProcTracker().GetSysProcessList()[id]; ok2 {
-			return pinfo, true
-		}
-	}
-	return &sessmgr.ProcessInfo{}, false
+	return m.server.getProcessInfo(id, m.keyspace, m.dom)
 }
 
 func (m *keyspaceSessionManager) Kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool) {
@@ -288,29 +197,7 @@ func (m *keyspaceSessionManager) KillAllConnections() {
 	logutil.BgLogger().Info("kill all connections for keyspace",
 		zap.String("category", "server"),
 		zap.String("keyspace", m.keyspace))
-	m.server.rwlock.Lock()
-	defer m.server.rwlock.Unlock()
-	for _, conn := range m.server.clients {
-		if conn.keyspaceName != m.keyspace {
-			continue
-		}
-		conn.setStatus(connStatusShutdown)
-		if err := conn.closeWithoutLock(); err != nil {
-			terror.Log(err)
-		}
-		if conn.bufReadConn != nil {
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
-		}
-		killQuery(conn, false, false)
-	}
-	if m.dom != nil {
-		tracker := m.dom.SysProcTracker()
-		for connID := range tracker.GetSysProcessList() {
-			tracker.KillSysProcess(connID)
-		}
-	}
+	m.server.killAllConnections(m.keyspace, m.dom)
 }
 
 func (m *keyspaceSessionManager) UpdateTLSConfig(cfg *tls.Config) {
@@ -349,91 +236,17 @@ func (m *keyspaceSessionManager) GetInternalSessionStartTSList() []uint64 {
 }
 
 func (m *keyspaceSessionManager) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
-	m.server.rwlock.RLock()
-	defer m.server.rwlock.RUnlock()
-	printLog := false
-	nowNano := time.Now().UnixNano()
-	lastNano := m.lastPrintMDLLogNano.Load()
-	if nowNano-lastNano > int64(10*time.Second) && m.lastPrintMDLLogNano.CompareAndSwap(lastNano, nowNano) {
-		printLog = true
-	}
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		se := client.ctx.Session
-		if se != nil {
-			variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, printLog)
-		}
-	}
+	m.server.checkOldRunningTxn(jobs, m.keyspace, &m.lastPrintMDLLogNano)
 }
 
 func (m *keyspaceSessionManager) KillNonFlashbackClusterConn() {
-	m.server.rwlock.RLock()
-	var connIDs []uint64
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		if client.ctx.Session != nil {
-			processInfo := client.ctx.Session.ShowProcess()
-			if processInfo == nil || processInfo.StmtCtx == nil {
-				connIDs = append(connIDs, client.connectionID)
-				continue
-			}
-			ddlPlan, ok := processInfo.StmtCtx.GetPlan().(*core.DDL)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-				continue
-			}
-			_, ok = ddlPlan.Statement.(*ast.FlashBackToTimestampStmt)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-			}
-		}
-	}
-	m.server.rwlock.RUnlock()
-	for _, id := range connIDs {
-		m.Kill(id, false, false, false)
-	}
+	m.server.killNonFlashbackClusterConn(m.keyspace, m.Kill)
 }
 
 func (m *keyspaceSessionManager) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]string {
-	m.server.rwlock.RLock()
-	defer m.server.rwlock.RUnlock()
-	rs := make(map[uint64]map[string]string)
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		if user != nil {
-			if user.Username != client.user || user.Hostname != client.peerHost {
-				continue
-			}
-		}
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			rs[pi.ID] = client.attrs
-		}
-	}
-	return rs
+	return m.server.getConAttrs(user, m.keyspace)
 }
 
 func (m *keyspaceSessionManager) GetStatusVars() map[uint64]map[string]string {
-	m.server.rwlock.RLock()
-	defer m.server.rwlock.RUnlock()
-	rs := make(map[uint64]map[string]string)
-	for _, client := range m.server.clients {
-		if client.keyspaceName != m.keyspace {
-			continue
-		}
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			if connState := client.getTLSState(); connState != nil {
-				rs[pi.ID] = map[string]string{
-					"Ssl_cipher":  tlsutil.CipherSuiteName(connState.CipherSuite),
-					"Ssl_version": tlsutil.VersionName(connState.Version),
-				}
-			}
-		}
-	}
-	return rs
+	return m.server.getStatusVars(m.keyspace)
 }

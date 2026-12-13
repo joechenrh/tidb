@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
@@ -152,9 +153,12 @@ func IsStmtStaleness(sctx sessionctx.Context) bool {
 }
 
 // GetExternalTimestamp returns the external timestamp in cache, or get and store it in cache
-func GetExternalTimestamp(ctx context.Context, sc *stmtctx.StatementContext) (uint64, error) {
+func GetExternalTimestamp(ctx context.Context, store kv.Storage, sc *stmtctx.StatementContext) (uint64, error) {
 	// Try to get from the stmt cache to make sure this function is deterministic.
 	externalTimestamp, err := sc.GetOrEvaluateStmtCache(stmtctx.StmtExternalTSCacheKey, func() (any, error) {
+		if store != nil && store.GetOracle() != nil {
+			return store.GetOracle().GetExternalTimestamp(ctx)
+		}
 		if variable.GetExternalTimestamp == nil {
 			return uint64(0), errors.New("external timestamp provider is not initialized")
 		}

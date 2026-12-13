@@ -2236,6 +2236,11 @@ func TestMultiKeyspaceValid(t *testing.T) {
 	require.ErrorContains(t, conf.Valid(), "multi-keyspace can only be configured when deploy-mode is starter")
 
 	conf = NewConfig()
+	conf.MultiKeyspace.Enabled = true
+	conf.KeyspaceName = "ks1"
+	require.ErrorContains(t, conf.Valid(), "keyspace-name cannot be set when multi-keyspace mode is enabled")
+
+	conf = NewConfig()
 	confFile := filepath.Join(t.TempDir(), "tidb.toml")
 	require.NoError(t, os.WriteFile(confFile, []byte("[multi-keyspace]\nenabled = false\n"), 0644))
 	require.ErrorContains(t, conf.Load(confFile), "multi-keyspace can only be configured when deploy-mode is starter")
@@ -2263,6 +2268,10 @@ func TestMultiKeyspaceValid(t *testing.T) {
 	conf.KeyspaceActivateMode = true
 	require.ErrorContains(t, conf.Valid(), "can't set multi-keyspace mode with standby or keyspace-activate mode at the same time")
 	conf.KeyspaceActivateMode = false
+
+	conf.KeyspaceName = "ks1"
+	require.ErrorContains(t, conf.Valid(), "keyspace-name cannot be set when multi-keyspace mode is enabled")
+	conf.KeyspaceName = ""
 
 	conf.MultiKeyspace.IdleTimeout = "bad-duration"
 	require.ErrorContains(t, conf.Valid(), `invalid multi-keyspace.idle-timeout "bad-duration"`)

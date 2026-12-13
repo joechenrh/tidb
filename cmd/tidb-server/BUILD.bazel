@@ -125,6 +125,7 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/extworkload",
         "//pkg/parser/mysql",
+        "//pkg/session",
         "//pkg/sessionctx/stmtctx",
         "//pkg/sessionctx/vardef",
         "//pkg/sessionctx/variable",

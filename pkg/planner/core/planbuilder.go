@@ -4025,7 +4025,7 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			b.ctx.GetSessionVars().TxnReadTS.UseTxnReadTS()
 		} else if b.ctx.GetSessionVars().EnableExternalTSRead && !b.ctx.GetSessionVars().InRestrictedSQL {
 			// try to get the stale ts from external timestamp
-			startTS, err := staleread.GetExternalTimestamp(ctx, b.ctx.GetSessionVars().StmtCtx)
+			startTS, err := staleread.GetExternalTimestamp(ctx, b.ctx.GetStore(), b.ctx.GetSessionVars().StmtCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -4930,7 +4930,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 					return nil, err
 				}
 			}
-			ksName := kv.StoreKeyspaceName(b.ctx.GetStore())
+			ksName := kv.KeyspaceName(b.ctx.GetStore())
 			if err := checkNextGenS3PathWithSemForKeyspace(u, ksName); err != nil {
 				return nil, err
 			}

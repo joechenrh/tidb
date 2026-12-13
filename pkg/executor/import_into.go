@@ -332,7 +332,7 @@ func doSubmitImportTask(ctx context.Context, plan *importer.Plan, stmt string, i
 	if err = taskManager.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		runningOnUserKS = kv.IsUserKS(se.GetStore())
 		if taskKS == "" {
-			taskKS = kv.StoreKeyspaceName(se.GetStore())
+			taskKS = kv.KeyspaceName(se.GetStore())
 		}
 		var err2 error
 		exec := se.GetSQLExecutor()

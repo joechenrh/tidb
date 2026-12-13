@@ -36,9 +36,9 @@ import (
 )
 
 // FuzzMultiKSManagerDeterministicOps fuzzes arbitrary interleaved Acquire,
-// Release, EvictIdleNow, SleepIdleDDLNow, AcquireHydratedForRPC, SnapshotStatus,
-// and hydration errors across bounded MaxActive pools, verifying reference-count
-// invariants, zero double-close, and zero cross-keyspace RPC leakage.
+// Release, EvictIdleNow, AcquireHydratedForRPC, SnapshotStatus, and hydration
+// errors across bounded MaxActive pools, verifying reference-count invariants,
+// zero double-close, and zero cross-keyspace RPC leakage.
 func FuzzMultiKSManagerDeterministicOps(f *testing.F) {
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
 	f.Add([]byte{1, 1, 2, 2, 3, 4, 5, 0, 1, 2, 6, 7, 8, 9, 255, 128})
@@ -47,6 +47,7 @@ func FuzzMultiKSManagerDeterministicOps(f *testing.F) {
 		var mu sync.Mutex
 		liveStores := make(map[kv.Storage]string)
 		closedStores := make(map[kv.Storage]bool)
+		var doubleClosed atomic.Bool
 
 		ksNames := []string{"ks_a", "ks_b", "ks_c", "ks_d"}
 		var failToggle atomic.Uint32
@@ -75,11 +76,13 @@ func FuzzMultiKSManagerDeterministicOps(f *testing.F) {
 				mu.Lock()
 				liveStores[st] = ks
 				mu.Unlock()
-				return st, &domain.Domain{}, nil
+				return st, domain.NewMockDomain(), nil
 			}),
 			multiks.WithCloseRuntimeFunc(func(st kv.Storage, _ *domain.Domain) {
 				mu.Lock()
-				require.False(t, closedStores[st], "double close of keyspace store")
+				if closedStores[st] {
+					doubleClosed.Store(true)
+				}
 				closedStores[st] = true
 				delete(liveStores, st)
 				mu.Unlock()
@@ -135,39 +138,44 @@ func FuzzMultiKSManagerDeterministicOps(f *testing.F) {
 		mgr.Close()
 
 		mu.Lock()
+		require.False(t, doubleClosed.Load(), "double close of keyspace store")
 		require.Empty(t, liveStores, "all hydrated stores must be closed after Manager.Close")
 		mu.Unlock()
 	})
 }
 
 func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
-	st1, err := mockstore.NewMockStore(
-		mockstore.WithStoreType(mockstore.MockTiKV),
-		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101},
-			Name:     "ks_101",
-			State:    keyspacepb.KeyspaceState_ENABLED,
-		}),
-	)
-	require.NoError(t, err)
-	st2, err := mockstore.NewMockStore(
-		mockstore.WithStoreType(mockstore.MockTiKV),
-		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 202},
-			Name:     "ks_202",
-			State:    keyspacepb.KeyspaceState_ENABLED,
-		}),
-	)
-	require.NoError(t, err)
+	enableMultiKSConfigForTest(t)
 
-	stores := map[string]kv.Storage{"ks_101": st1, "ks_202": st2}
+	ksIDs := map[string]uint32{"ks_101": 101, "ks_202": 202}
 	mgr := multiks.NewManager(
 		multiks.Config{IdleTimeout: time.Minute, MaxActive: 10},
-		multiks.WithHydrateFunc(func(_ context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			return stores[ks], &domain.Domain{}, nil
+		multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			st, err := mockstore.NewMockStore(
+				mockstore.WithStoreType(mockstore.MockTiKV),
+				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+					Name:     ks,
+					State:    keyspacepb.KeyspaceState_ENABLED,
+				}),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
+			if err != nil {
+				_ = st.Close()
+				return nil, nil, err
+			}
+			return st, dom, nil
 		}),
-		multiks.WithCloseRuntimeFunc(func(st kv.Storage, _ *domain.Domain) {
-			_ = st.Close()
+		multiks.WithCloseRuntimeFunc(func(st kv.Storage, dom *domain.Domain) {
+			if dom != nil {
+				dom.Close()
+			}
+			if st != nil {
+				_ = st.Close()
+			}
 		}),
 	)
 	defer mgr.Close()
@@ -219,7 +227,7 @@ func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	sInit.Close()
 
 	// Saturate the single heavy slot (max-concurrency=1).
-	releaseHeavy, err := dom.AcquireThinQuerySlotForClass(context.Background(), true)
+	releaseHeavy, err := dom.AcquireThinQuerySlot(context.Background(), true)
 	require.NoError(t, err)
 	defer releaseHeavy()
 

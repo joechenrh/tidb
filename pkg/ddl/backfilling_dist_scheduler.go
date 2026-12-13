@@ -343,7 +343,7 @@ func generateReadIndexPlan(
 	if kerneltype.IsNextGen() {
 		// Planning also reads tenant data on the shared DXF service. Use an
 		// execution context independent of the foreground DDL owner's context.
-		jobReorgCtx = NewReorgContextWithStore(store)
+		jobReorgCtx = newReorgContextWithStore(store)
 		jobReorgCtx.ddlJobCtx = ctx
 		jobReorgCtx.resourceGroupName = resourcegroup.DefaultResourceGroupName
 		jobReorgCtx.setDDLLabelForDiagnosis(job.Type)

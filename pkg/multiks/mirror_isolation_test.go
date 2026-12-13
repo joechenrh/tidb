@@ -21,8 +21,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -86,20 +88,47 @@ func execSQLErr(ctx context.Context, se sessionapi.Session, sql string) error {
 	return nil
 }
 
-func mustQuerySingleString(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) string {
+func mustQueryAllRowsStrings(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) [][]string {
 	t.Helper()
 	rs, err := se.Execute(ctx, sql)
 	require.NoError(t, err, "SQL failed: %s", sql)
 	require.Len(t, rs, 1)
 	defer func() { _ = rs[0].Close() }()
 	fields := rs[0].Fields()
-	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 8)
+	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 32)
 	require.NoError(t, err)
+	out := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		cols := make([]string, len(fields))
+		for i := range fields {
+			d := r.GetDatum(i, &fields[i].Column.FieldType)
+			if d.IsNull() {
+				cols[i] = "<nil>"
+				continue
+			}
+			s, err := d.ToString()
+			require.NoError(t, err)
+			cols[i] = s
+		}
+		out = append(out, cols)
+	}
+	return out
+}
+
+func mustQuerySingleString(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) string {
+	t.Helper()
+	rows := mustQueryAllRowsStrings(ctx, t, se, sql)
 	require.Len(t, rows, 1)
-	d := rows[0].GetDatum(0, &fields[0].Column.FieldType)
-	val, err := d.ToString()
-	require.NoError(t, err)
-	return val
+	require.NotEmpty(t, rows[0])
+	return rows[0][0]
+}
+
+func mustQuerySecondColString(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) string {
+	t.Helper()
+	rows := mustQueryAllRowsStrings(ctx, t, se, sql)
+	require.Len(t, rows, 1)
+	require.GreaterOrEqual(t, len(rows[0]), 2)
+	return rows[0][1]
 }
 
 func mockStoreTypeForKeyspaceTest() mockstore.StoreType {
@@ -111,21 +140,83 @@ func mockStoreTypeForKeyspaceTest() mockstore.StoreType {
 
 func enableMultiKSConfigForTest(t *testing.T) {
 	t.Helper()
-	origCfg := *config.GetGlobalConfig()
-	t.Cleanup(func() {
-		cfg := origCfg
-		config.StoreGlobalConfig(&cfg)
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.Enabled = true
+		conf.MultiKeyspace.RunDDL = true
+		conf.MultiKeyspace.LazyDDL = true
+		conf.MultiKeyspace.LazyStats = true
 	})
-	cfg := origCfg
-	cfg.MultiKeyspace.Enabled = true
-	cfg.MultiKeyspace.RunDDL = true
-	cfg.MultiKeyspace.LazyDDL = true
-	cfg.MultiKeyspace.LazyStats = true
-	config.StoreGlobalConfig(&cfg)
+}
+
+func newKeyspaceStoreOpener(
+	t *testing.T,
+	storeType mockstore.StoreType,
+	ksIDs map[string]uint32,
+	paths map[string]string,
+) func(string) (kv.Storage, error) {
+	t.Helper()
+	baseDir := t.TempDir()
+	var seq atomic.Uint64
+	return func(ks string) (kv.Storage, error) {
+		path := ""
+		if paths != nil {
+			path = paths[ks]
+		}
+		if path == "" {
+			path = filepath.Join(baseDir, fmt.Sprintf("%s_%d", ks, seq.Add(1)))
+		}
+		return mockstore.NewMockStore(
+			mockstore.WithStoreType(storeType),
+			mockstore.WithPath(path),
+			mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+				Name:     ks,
+				State:    keyspacepb.KeyspaceState_ENABLED,
+			}),
+		)
+	}
+}
+
+func newTestPodRuntime(
+	t *testing.T,
+	openStore func(ks string) (kv.Storage, error),
+	extraOpts ...multiks.Option,
+) *multiks.PodRuntime {
+	t.Helper()
+	opts := make([]multiks.Option, 0, 1+len(extraOpts))
+	opts = append(opts, multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+		st, err := openStore(ks)
+		if err != nil {
+			return nil, nil, err
+		}
+		dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+		if err != nil {
+			if mgr := extworkload.GetManagerFromStore(st); mgr != nil {
+				extworkload.SetManagerForStore(st, nil)
+				_ = mgr.Close()
+			}
+			_ = st.Close()
+			return nil, nil, err
+		}
+		return st, dom, nil
+	}))
+	opts = append(opts, extraOpts...)
+	pod := multiks.NewPodRuntime(
+		multiks.Config{
+			IdleTimeout: time.Hour,
+			MaxActive:   16,
+			RunDDL:      true,
+			LazyDDL:     true,
+		},
+		opts...,
+	)
+	t.Cleanup(pod.Close)
+	return pod
 }
 
 // TestMirrorKeyspaceGlobalVariableIsolation verifies that two co-hosted
-// TenantRuntimes inside a single PodRuntime can configure completely opposite
+// keyspace runtimes inside a single PodRuntime can configure completely opposite
 // Layer-1 (GLOBAL|SESSION) and Layer-2 (KeyspaceVars GLOBAL) system variables,
 // enforce them independently on concurrent SQL workloads, survive eviction and
 // cold re-hydration from mysql.global_variables, and leave zero retained
@@ -148,49 +239,21 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 		errors.RedactLogEnabled.Store(origRedact)
 	})
 
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   16,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			st, err := mockstore.NewMockStore(
-				mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
-				mockstore.WithPath(backingPaths[ks]),
-				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
-					Name:     ks,
-					State:    keyspacepb.KeyspaceState_ENABLED,
-				}),
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-	)
-	defer pod.Close()
+	pod := newTestPodRuntime(t, newKeyspaceStoreOpener(t, mockStoreTypeForKeyspaceTest(), ksIDs, backingPaths))
 
 	hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
 	require.NoError(t, err)
 	hBeta, err := pod.Manager().Acquire(ctx, "ks_beta")
 	require.NoError(t, err)
 
-	trAlpha := hAlpha.TenantRuntime()
-	trBeta := hBeta.TenantRuntime()
-	require.Same(t, pod, trAlpha.Pod())
-	require.Same(t, pod, trBeta.Pod())
-	require.NotSame(t, trAlpha.Vars(), trBeta.Vars())
-	require.NotSame(t, trAlpha.Vars(), vardef.DefaultKeyspaceVars())
-	require.Equal(t, uint32(101), trAlpha.KeyspaceID())
-	require.Equal(t, uint32(102), trBeta.KeyspaceID())
+	varsAlpha := hAlpha.Domain().KeyspaceVars()
+	varsBeta := hBeta.Domain().KeyspaceVars()
+	require.NotSame(t, varsAlpha, varsBeta)
+	require.NotSame(t, varsAlpha, vardef.DefaultKeyspaceVars())
+	_, alphaID := kv.KeyspaceInfo(hAlpha.Store())
+	_, betaID := kv.KeyspaceInfo(hBeta.Store())
+	require.Equal(t, uint32(101), alphaID)
+	require.Equal(t, uint32(102), betaID)
 
 	seAlphaAdmin, err := session.CreateSession(hAlpha.Store())
 	require.NoError(t, err)
@@ -282,22 +345,32 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	// 2. SuperReadOnly enforcement under concurrent execution: ks_alpha rejects DML,
 	//    ks_beta commits DML cleanly.
 	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := range 10 {
 			wErr := execSQLErr(ctx, seAlphaUser, fmt.Sprintf("INSERT INTO mirror_db.items VALUES (%d, 'blocked')", i))
-			require.Error(t, wErr)
-			require.Contains(t, wErr.Error(), "read-only")
+			if wErr == nil || !strings.Contains(wErr.Error(), "read-only") {
+				errCh <- fmt.Errorf("expected read-only error at iter %d, got %v", i, wErr)
+				return
+			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		for i := range 10 {
-			mustExecSQL(ctx, t, seBetaUser, fmt.Sprintf("INSERT INTO mirror_db.items VALUES (%d, 'ok')", i))
+			if wErr := execSQLErr(ctx, seBetaUser, fmt.Sprintf("INSERT INTO mirror_db.items VALUES (%d, 'ok')", i)); wErr != nil {
+				errCh <- wErr
+				return
+			}
 		}
 	}()
 	wg.Wait()
+	close(errCh)
+	for gErr := range errCh {
+		require.NoError(t, gErr)
+	}
 	require.Equal(t, "0", mustQuerySingleString(ctx, t, seAlphaUser, "SELECT COUNT(*) FROM mirror_db.items"))
 	require.Equal(t, "10", mustQuerySingleString(ctx, t, seBetaUser, "SELECT COUNT(*) FROM mirror_db.items"))
 
@@ -314,7 +387,7 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 
 	// 4. Eviction + weak.Pointer GC proof + Cold Re-hydration persistence check!
 	weakDomAlpha := weak.Make(hAlpha.Domain())
-	weakVarsAlpha := weak.Make(trAlpha.Vars())
+	weakVarsAlpha := weak.Make(varsAlpha)
 
 	seAlphaUser.Close()
 	seBetaUser.Close()
@@ -326,13 +399,13 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	seBetaAdmin = nil
 	hAlpha.Release()
 	hBeta.Release()
-	trAlpha = nil
-	trBeta = nil
+	varsAlpha = nil
+	varsBeta = nil
 
 	evicted := pod.Manager().EvictIdleNow()
 	require.Equal(t, 2, evicted)
 	// Even while local variables hAlpha/hBeta still exist after Release+Evict,
-	// TenantRuntime.close nilled out dom/vars/store so nothing retains them!
+	// runtimeEntry.close nilled out dom and store so nothing retains them!
 	// Note: under -tags=deadlock, sasha-s/go-deadlock's global lock-order table
 	// intentionally retains interface{} pointers to syncutil.Mutex instances.
 	if !syncutil.EnableDeadlock {
@@ -351,12 +424,12 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	require.NoError(t, err)
 	defer hBeta2.Release()
 
-	require.True(t, hAlpha2.TenantRuntime().Vars().SuperReadOnly.Load())
-	require.False(t, hBeta2.TenantRuntime().Vars().SuperReadOnly.Load())
-	require.Equal(t, int64(2), hAlpha2.TenantRuntime().Vars().MaxPreparedStmtCountValue.Load())
-	require.Equal(t, int64(50), hBeta2.TenantRuntime().Vars().MaxPreparedStmtCountValue.Load())
-	require.Equal(t, int32(14), hAlpha2.TenantRuntime().Vars().PasswordValidationLength.Load())
-	require.Equal(t, int32(8), hBeta2.TenantRuntime().Vars().PasswordValidationLength.Load())
+	require.True(t, hAlpha2.Domain().KeyspaceVars().SuperReadOnly.Load())
+	require.False(t, hBeta2.Domain().KeyspaceVars().SuperReadOnly.Load())
+	require.Equal(t, int64(2), hAlpha2.Domain().KeyspaceVars().MaxPreparedStmtCountValue.Load())
+	require.Equal(t, int64(50), hBeta2.Domain().KeyspaceVars().MaxPreparedStmtCountValue.Load())
+	require.Equal(t, int32(14), hAlpha2.Domain().KeyspaceVars().PasswordValidationLength.Load())
+	require.Equal(t, int32(8), hBeta2.Domain().KeyspaceVars().PasswordValidationLength.Load())
 
 	seAlphaRehydrated, err := session.CreateSession(hAlpha2.Store())
 	require.NoError(t, err)
@@ -426,27 +499,7 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 		require.NoError(t, stOldCol.Close())
 	}
 
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   16,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			st, err := openStore(ks)
-			if err != nil {
-				return nil, nil, err
-			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-	)
-	defer pod.Close()
+	pod := newTestPodRuntime(t, openStore)
 
 	// 1. Normal keyspace hydrates cleanly.
 	hGood, err := pod.Manager().Acquire(ctx, "ks_good")
@@ -537,22 +590,7 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 	// SHOW GLOBAL VARIABLES iterates GetGlobalFromHook across every non-session
 	// sysvar — verify zero nil-callback panics when initDomainSysVars is skipped.
 	mustExecSQL(ctx, t, se, "SHOW GLOBAL VARIABLES")
-}
-
-func mustQuerySecondColString(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) string {
-	t.Helper()
-	rs, err := se.Execute(ctx, sql)
-	require.NoError(t, err, "SQL failed: %s", sql)
-	require.Len(t, rs, 1)
-	defer func() { _ = rs[0].Close() }()
-	fields := rs[0].Fields()
-	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 8)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	d := rows[0].GetDatum(1, &fields[1].Column.FieldType)
-	val, err := d.ToString()
-	require.NoError(t, err)
-	return val
+	mustExecSQL(ctx, t, se, "SET SESSION sql_mode = ''")
 }
 
 // TestThinKeyspaceLazyUpgradeAndFaultIsolation verifies that:
@@ -664,27 +702,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 		require.NoError(t, stNoMDL.Close())
 	}
 
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   16,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			st, err := openStore(ks)
-			if err != nil {
-				return nil, nil, err
-			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-	)
-	defer pod.Close()
+	pod := newTestPodRuntime(t, openStore)
 
 	// 1. Hydrate healthy keyspace and create user schema.
 	hHealthy, err := pod.Manager().Acquire(ctx, "ks_healthy")
@@ -813,6 +831,28 @@ func (m *recordingCloudExtWorkloadMgr) UpdateTTLJobEnable(_ context.Context, ttl
 func (*recordingCloudExtWorkloadMgr) RegisterAutoAnalyze(context.Context, uint64) error { return nil }
 func (*recordingCloudExtWorkloadMgr) RecycleAutoAnalyze(context.Context, uint64) error  { return nil }
 
+type cloudExtWorkloadSnapshot struct {
+	closed              bool
+	initGCV2LifeTimes   []time.Duration
+	updateGCLifeTimes   []time.Duration
+	ttlEnableUpdates    []bool
+	registeredTTLTables []registeredTTLTableCall
+	deletedTTLTables    []int64
+}
+
+func (m *recordingCloudExtWorkloadMgr) snapshot() cloudExtWorkloadSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return cloudExtWorkloadSnapshot{
+		closed:              m.closed,
+		initGCV2LifeTimes:   slices.Clone(m.initGCV2LifeTimes),
+		updateGCLifeTimes:   slices.Clone(m.updateGCLifeTimes),
+		ttlEnableUpdates:    slices.Clone(m.ttlEnableUpdates),
+		registeredTTLTables: slices.Clone(m.registeredTTLTables),
+		deletedTTLTables:    slices.Clone(m.deletedTTLTables),
+	}
+}
+
 // TestThinCloudExternalWorkloadIsolation verifies that co-hosted cloud tenants
 // independently coordinate GCV2, TTL, and Auto-Analyze settings with their own
 // per-keyspace extworkload.Manager instances (zero cross-tenant global leakage)
@@ -824,15 +864,12 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 	ksIDs := map[string]uint32{"ks_cloud_a": 501, "ks_cloud_b": 502}
 	mgrs := make(map[string]*recordingCloudExtWorkloadMgr, 2)
 	var mu sync.Mutex
+	baseDir := t.TempDir()
+	var seq atomic.Uint64
 
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   8,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+	pod := newTestPodRuntime(
+		t,
+		func(ks string) (kv.Storage, error) {
 			meta := &keyspacepb.KeyspaceMeta{
 				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
 				Name:     ks,
@@ -843,27 +880,19 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 			}
 			st, err := mockstore.NewMockStore(
 				mockstore.WithStoreType(mockstore.MockTiKV),
-				mockstore.WithPath(t.TempDir()),
+				mockstore.WithPath(filepath.Join(baseDir, fmt.Sprintf("%s_%d", ks, seq.Add(1)))),
 				mockstore.WithCurrentKeyspaceMeta(meta),
 			)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			recMgr := &recordingCloudExtWorkloadMgr{meta: meta}
 			extworkload.SetManagerForStore(st, recMgr)
 			mu.Lock()
 			mgrs[ks] = recMgr
 			mu.Unlock()
-
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				extworkload.SetManagerForStore(st, nil)
-				_ = recMgr.Close()
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
+			return st, nil
+		},
 		multiks.WithCloseRuntimeFunc(func(st kv.Storage, dom *domain.Domain) {
 			if dom != nil {
 				dom.Close()
@@ -877,17 +906,18 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 			}
 		}),
 	)
-	defer pod.Close()
 
 	hA, err := pod.Manager().Acquire(ctx, "ks_cloud_a")
 	require.NoError(t, err)
 	hB, err := pod.Manager().Acquire(ctx, "ks_cloud_b")
 	require.NoError(t, err)
 
+	mu.Lock()
 	mgrA := mgrs["ks_cloud_a"]
 	mgrB := mgrs["ks_cloud_b"]
-	require.Equal(t, []time.Duration{10 * time.Minute}, mgrA.initGCV2LifeTimes)
-	require.Equal(t, []time.Duration{10 * time.Minute}, mgrB.initGCV2LifeTimes)
+	mu.Unlock()
+	require.Equal(t, []time.Duration{10 * time.Minute}, mgrA.snapshot().initGCV2LifeTimes)
+	require.Equal(t, []time.Duration{10 * time.Minute}, mgrB.snapshot().initGCV2LifeTimes)
 
 	seA, err := session.CreateSession(hA.Store())
 	require.NoError(t, err)
@@ -912,28 +942,30 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 	mustExecSQL(ctx, t, seB, "CREATE TABLE cloud_db.t_ttl (id INT PRIMARY KEY, ts TIMESTAMP) TTL = `ts` + INTERVAL 1 DAY")
 	mustExecSQL(ctx, t, seB, "DROP TABLE cloud_db.t_ttl")
 
-	require.Equal(t, []time.Duration{25 * time.Minute}, mgrA.updateGCLifeTimes)
-	require.Empty(t, mgrB.updateGCLifeTimes)
-	require.Equal(t, []bool{false}, mgrA.ttlEnableUpdates)
-	require.Empty(t, mgrB.ttlEnableUpdates)
-	require.Len(t, mgrA.registeredTTLTables, 1)
-	require.False(t, mgrA.registeredTTLTables[0].ttlJobEnable)
-	require.Empty(t, mgrA.deletedTTLTables)
-	require.Len(t, mgrB.registeredTTLTables, 1)
-	require.True(t, mgrB.registeredTTLTables[0].ttlJobEnable)
-	require.Len(t, mgrB.deletedTTLTables, 1)
+	snapA := mgrA.snapshot()
+	snapB := mgrB.snapshot()
+	require.Equal(t, []time.Duration{25 * time.Minute}, snapA.updateGCLifeTimes)
+	require.Empty(t, snapB.updateGCLifeTimes)
+	require.Equal(t, []bool{false}, snapA.ttlEnableUpdates)
+	require.Empty(t, snapB.ttlEnableUpdates)
+	require.Len(t, snapA.registeredTTLTables, 1)
+	require.False(t, snapA.registeredTTLTables[0].ttlJobEnable)
+	require.Empty(t, snapA.deletedTTLTables)
+	require.Len(t, snapB.registeredTTLTables, 1)
+	require.True(t, snapB.registeredTTLTables[0].ttlJobEnable)
+	require.Len(t, snapB.deletedTTLTables, 1)
 
 	seA.Close()
 	hA.Release()
 
 	require.Equal(t, 1, pod.Manager().EvictIdleNow())
-	require.True(t, mgrA.closed)
-	require.False(t, mgrB.closed)
+	require.True(t, mgrA.snapshot().closed)
+	require.False(t, mgrB.snapshot().closed)
 
 	seB.Close()
 	hB.Release()
 	require.Equal(t, 1, pod.Manager().EvictIdleNow())
-	require.True(t, mgrB.closed)
+	require.True(t, mgrB.snapshot().closed)
 }
 
 func TestThinSQLRegressionBugFixes(t *testing.T) {
@@ -942,31 +974,14 @@ func TestThinSQLRegressionBugFixes(t *testing.T) {
 		conf.MultiKeyspace.SharedPlanCacheMB = 16
 		conf.MultiKeyspace.LazyStats = true
 	})
-	session.ResetThinPodBaselineForTest()
 
 	ctx := context.Background()
 	var uniDriver mockstore.EmbedUnistoreDriver
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			MaxActive:   8,
-			IdleTimeout: time.Hour,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			st, err := uniDriver.Open("unistore://" + t.TempDir() + "?keyspaceName=" + ks)
-			if err != nil {
-				return nil, nil, err
-			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-	)
-	defer pod.Close()
+	baseDir := t.TempDir()
+	var seq atomic.Uint64
+	pod := newTestPodRuntime(t, func(ks string) (kv.Storage, error) {
+		return uniDriver.Open("unistore://" + filepath.Join(baseDir, fmt.Sprintf("%s_%d", ks, seq.Add(1))) + "?keyspaceName=" + ks)
+	})
 
 	hA, err := pod.Manager().Acquire(ctx, "ks_reg_a")
 	require.NoError(t, err)
@@ -1109,35 +1124,7 @@ func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
 		"ks_beta":  102,
 	}
 
-	pod := multiks.NewPodRuntime(
-		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   8,
-			RunDDL:      true,
-			LazyDDL:     true,
-		},
-		multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-			st, err := mockstore.NewMockStore(
-				mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
-				mockstore.WithPath(t.TempDir()),
-				mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
-					Name:     ks,
-					State:    keyspacepb.KeyspaceState_ENABLED,
-				}),
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-			if err != nil {
-				_ = st.Close()
-				return nil, nil, err
-			}
-			return st, dom, nil
-		}),
-	)
-	defer pod.Close()
+	pod := newTestPodRuntime(t, newKeyspaceStoreOpener(t, mockStoreTypeForKeyspaceTest(), ksIDs, nil))
 
 	hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
 	require.NoError(t, err)
@@ -1147,21 +1134,21 @@ func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
 	defer hBeta.Release()
 
 	// 1. Explicit Store keyspace helpers.
-	require.Equal(t, "", kv.StoreKeyspaceName(nil))
-	nilName, nilID := kv.StoreKeyspaceInfo(nil)
+	require.Equal(t, "", kv.KeyspaceName(nil))
+	nilName, nilID := kv.KeyspaceInfo(nil)
 	require.Equal(t, "", nilName)
 	require.Equal(t, uint32(0), nilID)
-	require.Nil(t, kv.StoreKeyspaceBytes(nil))
+	require.Nil(t, kv.KeyspaceBytes(nil))
 
-	alphaName, alphaID := kv.StoreKeyspaceInfo(hAlpha.Store())
+	alphaName, alphaID := kv.KeyspaceInfo(hAlpha.Store())
 	require.Equal(t, "ks_alpha", alphaName)
 	require.Equal(t, uint32(101), alphaID)
-	require.Equal(t, []byte("ks_alpha"), kv.StoreKeyspaceBytes(hAlpha.Store()))
+	require.Equal(t, []byte("ks_alpha"), kv.KeyspaceBytes(hAlpha.Store()))
 
-	betaName, betaID := kv.StoreKeyspaceInfo(hBeta.Store())
+	betaName, betaID := kv.KeyspaceInfo(hBeta.Store())
 	require.Equal(t, "ks_beta", betaName)
 	require.Equal(t, uint32(102), betaID)
-	require.Equal(t, []byte("ks_beta"), kv.StoreKeyspaceBytes(hBeta.Store()))
+	require.Equal(t, []byte("ks_beta"), kv.KeyspaceBytes(hBeta.Store()))
 
 	// 2. ServerInfo.Keyspace per tenant InfoSyncer (and empty on pod-shared InfoSyncer).
 	require.Equal(t, "ks_alpha", hAlpha.Domain().InfoSyncer().ServerInfoSyncer().GetLocalServerInfo().Keyspace)
@@ -1212,44 +1199,12 @@ func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
 	}
 }
 
-func mustQueryAllRowsStrings(ctx context.Context, t *testing.T, se sessionapi.Session, sql string) [][]string {
-	t.Helper()
-	rs, err := se.Execute(ctx, sql)
-	require.NoError(t, err, "SQL failed: %s", sql)
-	require.Len(t, rs, 1)
-	defer func() { _ = rs[0].Close() }()
-	fields := rs[0].Fields()
-	rows, err := sqlexec.DrainRecordSet(ctx, rs[0], 32)
-	require.NoError(t, err)
-	out := make([][]string, 0, len(rows))
-	for _, r := range rows {
-		cols := make([]string, len(fields))
-		for i := range fields {
-			d := r.GetDatum(i, &fields[i].Column.FieldType)
-			if d.IsNull() {
-				cols[i] = "<nil>"
-				continue
-			}
-			s, err := d.ToString()
-			require.NoError(t, err)
-			cols[i] = s
-		}
-		out = append(out, cols)
-	}
-	return out
-}
-
 // TestR2DiagnosticTableIsolationAndImportIntoGuardrail verifies dual-tenant
 // isolation on process-wide diagnostic tables (STATEMENTS_SUMMARY* v1/v2,
 // SLOW_QUERY, DEADLOCKS, TRX_SUMMARY) and fail-fast IMPORT INTO rejection in
 // Thin Multi-Keyspace Pool mode.
 func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 	enableMultiKSConfigForTest(t)
-	origCfg := *config.GetGlobalConfig()
-	t.Cleanup(func() {
-		cfg := origCfg
-		config.StoreGlobalConfig(&cfg)
-	})
 
 	slowBuf := &lockedSlowLogBuffer{}
 	origSlowLogger := logutil.SlowQueryLogger
@@ -1273,46 +1228,18 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 	})
 
 	ctx := context.Background()
+	backingPaths := map[string]string{
+		"ks_alpha": t.TempDir(),
+		"ks_beta":  t.TempDir(),
+	}
 	ksIDs := map[string]uint32{
 		"ks_alpha": 601,
 		"ks_beta":  602,
 	}
-
-	newTestPod := func() *multiks.PodRuntime {
-		return multiks.NewPodRuntime(
-			multiks.Config{
-				IdleTimeout: time.Hour,
-				MaxActive:   8,
-				RunDDL:      true,
-				LazyDDL:     true,
-			},
-			multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-				st, err := mockstore.NewMockStore(
-					mockstore.WithStoreType(mockStoreTypeForKeyspaceTest()),
-					mockstore.WithPath(t.TempDir()),
-					mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-						Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
-						Name:     ks,
-						State:    keyspacepb.KeyspaceState_ENABLED,
-					}),
-				)
-				if err != nil {
-					return nil, nil, err
-				}
-				dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
-				if err != nil {
-					_ = st.Close()
-					return nil, nil, err
-				}
-				return st, dom, nil
-			}),
-		)
-	}
+	opener := newKeyspaceStoreOpener(t, mockStoreTypeForKeyspaceTest(), ksIDs, backingPaths)
 
 	t.Run("v1_slow_query_deadlocks_trx_summary_import_into", func(t *testing.T) {
-		pod := newTestPod()
-		defer pod.Close()
-
+		pod := newTestPodRuntime(t, opener)
 		hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
 		require.NoError(t, err)
 		defer hAlpha.Release()
@@ -1350,7 +1277,7 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		mustExecSQL(ctx, t, seAlpha, "SELECT * FROM r2_db.t WHERE id = 1")
 		mustExecSQL(ctx, t, seAlpha, "SELECT COUNT(*) FROM r2_db.t")
 		mustExecSQL(ctx, t, seAlpha, "SELECT MAX(id) FROM r2_db.t") // evicts alpha_evict_1 (ks_alpha)
-		mustExecSQL(ctx, t, seBeta, "SELECT 'beta_only_probe'")    // evicts ks_alpha WHERE id = 1
+		mustExecSQL(ctx, t, seBeta, "SELECT 'beta_only_probe'")     // evicts ks_alpha WHERE id = 1
 
 		// Query from seBeta first so ks_beta's entry stays un-evicted; every evicted digest belongs to ks_alpha.
 		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
@@ -1489,30 +1416,29 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		v2Dir := t.TempDir()
 		v2LogPath := filepath.Join(v2Dir, "tidb-statements.log")
 		prevV2 := stmtsummaryv2.GlobalStmtSummary
-		config.UpdateGlobal(func(conf *config.Config) {
-			conf.Instance.StmtSummaryEnablePersistent = true
-			conf.Instance.StmtSummaryFilename = v2LogPath
-		})
 		require.NoError(t, stmtsummaryv2.Setup(&stmtsummaryv2.Config{
 			Filename:       v2LogPath,
 			FileMaxSize:    10,
 			FileMaxDays:    1,
 			FileMaxBackups: 1,
 		}))
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.Instance.StmtSummaryEnablePersistent = true
+			conf.Instance.StmtSummaryFilename = v2LogPath
+		})
 		require.NoError(t, stmtsummaryv2.SetMaxStmtCount(3))
 
-		pod := newTestPod()
 		t.Cleanup(func() {
-			pod.Close()
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.Instance.StmtSummaryEnablePersistent = false
+			})
 			if stmtsummaryv2.GlobalStmtSummary != nil && stmtsummaryv2.GlobalStmtSummary != prevV2 {
 				stmtsummaryv2.GlobalStmtSummary.Close()
 			}
 			stmtsummaryv2.GlobalStmtSummary = prevV2
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.Instance.StmtSummaryEnablePersistent = false
-			})
 		})
 
+		pod := newTestPodRuntime(t, opener)
 		hAlpha, err := pod.Manager().Acquire(ctx, "ks_alpha")
 		require.NoError(t, err)
 		defer hAlpha.Release()
@@ -1540,7 +1466,7 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		mustExecSQL(ctx, t, seAlpha, "SELECT * FROM r2_v2_db.t WHERE id = 1")
 		mustExecSQL(ctx, t, seAlpha, "SELECT COUNT(*) FROM r2_v2_db.t")
 		mustExecSQL(ctx, t, seAlpha, "SELECT MAX(id) FROM r2_v2_db.t") // evicts v2_alpha_1 (ks_alpha)
-		mustExecSQL(ctx, t, seBeta, "SELECT 'v2_beta_only'")          // evicts ks_alpha WHERE id = 1
+		mustExecSQL(ctx, t, seBeta, "SELECT 'v2_beta_only'")           // evicts ks_alpha WHERE id = 1
 
 		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
 		require.NotEmpty(t, mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))

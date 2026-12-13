@@ -2427,7 +2427,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 		execDetail.TimeDetail.WaitTime += stmtCtx.WaitLockLeaseTime
 	}
 
-	keyspaceName, keyspaceID := kv.StoreKeyspaceInfo(a.Ctx.GetStore())
+	keyspaceName, keyspaceID := kv.KeyspaceInfo(a.Ctx.GetStore())
 
 	if sessVars.CacheStmtExecInfo == nil {
 		sessVars.CacheStmtExecInfo = &stmtsummary.StmtExecInfo{}

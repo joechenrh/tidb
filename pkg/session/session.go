@@ -1472,14 +1472,11 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	if sv == nil {
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
-	if !s.sessionVars.InRestrictedSQL {
-		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
-			if !sv.AllowThinGlobalWrite() {
-				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
-					"SUPER or SYSTEM_VARIABLES_ADMIN (process-global variable cannot be modified in multi-keyspace pool mode)",
-				)
-			}
-		}
+	dom := domain.GetDomain(s)
+	if !s.sessionVars.InRestrictedSQL && dom.IsThinMode() && !sv.AllowThinGlobalWrite() {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
+			"SUPER or SYSTEM_VARIABLES_ADMIN (process-global variable cannot be modified in multi-keyspace pool mode)",
+		)
 	}
 	if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeGlobal); err != nil {
 		return err
@@ -1489,7 +1486,7 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	// through the session's own Domain in thin multi-keyspace mode instead of
 	// relying on a single-tenant process-wide callback.
 	if sv.Name == vardef.TiDBTTLJobEnable {
-		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
+		if dom.IsThinMode() {
 			if err = dom.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
 				return err
 			}
@@ -1503,7 +1500,7 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 		return err
 	}
 	if sv.GlobalConfigName != "" {
-		domain.GetDomain(s).NotifyGlobalConfigChange(sv.GlobalConfigName, variable.OnOffToTrueFalse(value))
+		dom.NotifyGlobalConfigChange(sv.GlobalConfigName, variable.OnOffToTrueFalse(value))
 	}
 	return s.replaceGlobalVariablesTableValue(context.TODO(), sv.Name, value, true)
 }
@@ -1528,12 +1525,11 @@ func (s *session) SetInstanceSysVar(ctx context.Context, name string, value stri
 	if sv == nil {
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
-	if !s.sessionVars.InRestrictedSQL {
-		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
-			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
-				"INSTANCE_ADMIN (SET INSTANCE is disabled in multi-keyspace pool mode)",
-			)
-		}
+	dom := domain.GetDomain(s)
+	if !s.sessionVars.InRestrictedSQL && dom.IsThinMode() {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
+			"INSTANCE_ADMIN (SET INSTANCE is disabled in multi-keyspace pool mode)",
+		)
 	}
 	if value, err = sv.Validate(s.sessionVars, value, vardef.ScopeInstance); err != nil {
 		return err
@@ -2546,7 +2542,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		if guard, heavy := classifyThinQuery(stmtNode); guard {
 			if dom := domain.GetDomain(s); dom != nil {
 				var acquireErr error
-				releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlotForClass(ctx, heavy)
+				releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlot(ctx, heavy)
 				if acquireErr != nil {
 					return nil, acquireErr
 				}
@@ -4658,7 +4654,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if diagnosticmode.Enabled() {
 		return bootstrapSessionImplDiagnostic(ctx, store)
 	}
-	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	ver, err := getStoreBootstrapVersionWithCache(store)
 	if err != nil {
 		return nil, err
 	}
@@ -5224,7 +5220,7 @@ func createSessionWithOpt(
 
 	// session implements variable.GlobalVarAccessor. Bind it to ctx.
 	s.sessionVars.GlobalVarsAccessor = s
-	s.txn.initWithKeyspace(store.GetKeyspace())
+	s.txn.init(store.GetKeyspace())
 
 	sessionBindHandle := bindinfo.NewSessionBindingHandle()
 	s.SetValue(bindinfo.SessionBindInfoKeyType, sessionBindHandle)
@@ -5351,7 +5347,7 @@ func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
 	return ver
 }
 
-func getStoreBootstrapVersionWithCacheErr(store kv.Storage) (int64, error) {
+func getStoreBootstrapVersionWithCache(store kv.Storage) (int64, error) {
 	// check in memory
 	_, ok := store.GetOption(StoreBootstrappedKey)
 	if ok {
@@ -5370,14 +5366,6 @@ func getStoreBootstrapVersionWithCacheErr(store kv.Storage) (int64, error) {
 
 	modifyBootstrapVersionForTest(ver)
 	return ver, nil
-}
-
-func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
-	ver, err := getStoreBootstrapVersionWithCacheErr(store)
-	if err != nil {
-		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
-	}
-	return ver
 }
 
 func finishBootstrap(store kv.Storage) error {
@@ -5420,22 +5408,10 @@ func (s *session) loadCommonGlobalVariablesIfNeeded() error {
 		if err != nil {
 			return err
 		}
-		vars.SetBaseSystems(sessionCache)
-		for varName, varVal := range sessionCache {
-			if _, ok := vars.GetLocalSystemVar(varName); !ok {
-				err = vars.ApplyBaseSystemVar(varName, varVal)
-				if err != nil {
-					if variable.ErrUnknownSystemVar.Equal(err) {
-						continue // sessionCache is stale; sysvar has likely been unregistered
-					}
-					return err
-				}
-			}
+		if err := vars.LoadBaseSystemVars(sessionCache); err != nil {
+			return err
 		}
-		// Preserve TiDB's canonical execution/CBO defaults and any tenant-persisted
-		// mysql.global_variables (including tidb_stats_load_sync_wait so inline
-		// stats loading works seamlessly), applying only explicit multi-keyspace
-		// memory and plan-cache guardrails.
+		// Apply multi-keyspace memory and plan-cache guardrails without overriding tenant-configured mysql.global_variables.
 		mk := config.GetGlobalConfig().MultiKeyspace
 		if mk.PerQueryMemQuotaMB > 0 {
 			defMemStr := strconv.FormatInt(vardef.DefTiDBMemQuotaQuery, 10)

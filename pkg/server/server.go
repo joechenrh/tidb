@@ -165,7 +165,7 @@ type Server struct {
 	autoIDService       *autoid.Service
 	authTokenCancelFunc context.CancelFunc
 	wg                  sync.WaitGroup
-	printMDLLogTime     time.Time
+	printMDLLogNano     atomic.Int64
 	needRequestMgrFree  *uatomic.Bool
 
 	StandbyController
@@ -331,7 +331,7 @@ func NewMultiKeyspaceServer(cfg *config.Config, mkDriver *MultiKeyspaceDriver) (
 	}
 	s.multiKSDriver = mkDriver
 	infosync.SetDefaultSessionManager(s)
-	mkDriver.AttachServer(s)
+	mkDriver.attachServer(s)
 	return s, nil
 }
 
@@ -348,9 +348,9 @@ func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 		health:             uatomic.NewBool(false),
 		inShutdownMode:     uatomic.NewBool(false),
 		forceShutdown:      uatomic.NewBool(false),
-		printMDLLogTime:    time.Now(),
 		needRequestMgrFree: uatomic.NewBool(false),
 	}
+	s.printMDLLogNano.Store(time.Now().UnixNano())
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
 	if !cfg.MultiKeyspace.Enabled {
@@ -996,20 +996,30 @@ func (s *Server) checkConnectionCount() error {
 
 // ShowProcessList implements the SessionManager interface.
 func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	maps.Copy(rs, s.GetUserProcessList())
-	if s.dom != nil {
-		maps.Copy(rs, s.dom.SysProcTracker().GetSysProcessList())
+	return s.showProcessList("", s.dom)
+}
+
+func (s *Server) showProcessList(keyspaceFilter string, dom *domain.Domain) map[uint64]*sessmgr.ProcessInfo {
+	rs := s.userProcessList(keyspaceFilter)
+	if dom != nil {
+		maps.Copy(rs, dom.SysProcTracker().GetSysProcessList())
 	}
 	return rs
 }
 
 // GetUserProcessList returns all process info that are created by user.
 func (s *Server) GetUserProcessList() map[uint64]*sessmgr.ProcessInfo {
+	return s.userProcessList("")
+}
+
+func (s *Server) userProcessList(keyspaceFilter string) map[uint64]*sessmgr.ProcessInfo {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]*sessmgr.ProcessInfo)
 	for _, client := range s.clients {
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
 		if pi := client.ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = pi
 		}
@@ -1033,10 +1043,21 @@ func (s *Server) GetClientCapabilityList() map[uint64]uint32 {
 // ShowTxnList shows all txn info for displaying in `TIDB_TRX`.
 // Internal sessions are not taken into consideration.
 func (s *Server) ShowTxnList() []*txninfo.TxnInfo {
+	return s.showTxnList("")
+}
+
+func (s *Server) showTxnList(keyspaceFilter string) []*txninfo.TxnInfo {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
-	rs := make([]*txninfo.TxnInfo, 0, len(s.clients))
+	capHint := 0
+	if keyspaceFilter == "" {
+		capHint = len(s.clients)
+	}
+	rs := make([]*txninfo.TxnInfo, 0, capHint)
 	for _, client := range s.clients {
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
 		if client.ctx.Session != nil {
 			info := client.ctx.Session.TxnInfo()
 			if info != nil && info.ProcessInfo != nil {
@@ -1064,33 +1085,43 @@ func (s *Server) UpdateProcessCPUTime(connID uint64, sqlID uint64, cpuTime time.
 
 // GetProcessInfo implements the SessionManager interface.
 func (s *Server) GetProcessInfo(id uint64) (*sessmgr.ProcessInfo, bool) {
+	return s.getProcessInfo(id, "", s.dom)
+}
+
+func (s *Server) getProcessInfo(id uint64, keyspaceFilter string, dom *domain.Domain) (*sessmgr.ProcessInfo, bool) {
 	s.rwlock.RLock()
 	conn, ok := s.clients[id]
+	matched := ok && (keyspaceFilter == "" || conn.keyspaceName == keyspaceFilter)
 	s.rwlock.RUnlock()
-	if !ok {
-		if s.dom != nil {
-			if pinfo, ok2 := s.dom.SysProcTracker().GetSysProcessList()[id]; ok2 {
-				return pinfo, true
-			}
+	if ok {
+		if !matched {
+			return &sessmgr.ProcessInfo{}, false
 		}
-		return &sessmgr.ProcessInfo{}, false
+		return conn.ctx.ShowProcess(), true
 	}
-	return conn.ctx.ShowProcess(), ok
+	if dom != nil {
+		if pinfo, ok := dom.SysProcTracker().GetSysProcessList()[id]; ok {
+			return pinfo, true
+		}
+	}
+	return &sessmgr.ProcessInfo{}, false
 }
 
 // GetConAttrs returns the connection attributes
 func (s *Server) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]string {
+	return s.getConAttrs(user, "")
+}
+
+func (s *Server) getConAttrs(user *auth.UserIdentity, keyspaceFilter string) map[uint64]map[string]string {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
 	for _, client := range s.clients {
-		if user != nil {
-			if user.Username != client.user {
-				continue
-			}
-			if user.Hostname != client.peerHost {
-				continue
-			}
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
+		if user != nil && (user.Username != client.user || user.Hostname != client.peerHost) {
+			continue
 		}
 		if pi := client.ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = client.attrs
@@ -1169,10 +1200,14 @@ func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
 
 // KillSysProcesses kill sys processes such as auto analyze.
 func (s *Server) KillSysProcesses() {
-	if s.dom == nil {
+	killDomainSysProcesses(s.dom)
+}
+
+func killDomainSysProcesses(dom *domain.Domain) {
+	if dom == nil {
 		return
 	}
-	sysProcTracker := s.dom.SysProcTracker()
+	sysProcTracker := dom.SysProcTracker()
 	for connID := range sysProcTracker.GetSysProcessList() {
 		sysProcTracker.KillSysProcess(connID)
 	}
@@ -1182,10 +1217,16 @@ func (s *Server) KillSysProcesses() {
 // KillAllConnections kills all connections.
 func (s *Server) KillAllConnections() {
 	logutil.BgLogger().Info("kill all connections.", zap.String("category", "server"))
+	s.killAllConnections("", s.dom)
+}
 
+func (s *Server) killAllConnections(keyspaceFilter string, dom *domain.Domain) {
 	s.rwlock.Lock()
 	defer s.rwlock.Unlock()
 	for _, conn := range s.clients {
+		if keyspaceFilter != "" && conn.keyspaceName != keyspaceFilter {
+			continue
+		}
 		conn.setStatus(connStatusShutdown)
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
@@ -1197,8 +1238,7 @@ func (s *Server) KillAllConnections() {
 		}
 		killQuery(conn, false, false)
 	}
-
-	s.KillSysProcesses()
+	killDomainSysProcesses(dom)
 }
 
 // DrainClients drain all connections in drainWait.
@@ -1348,17 +1388,24 @@ func setSystemTimeZoneVariable() {
 
 // CheckOldRunningTxn implements SessionManager interface.
 func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
+	s.checkOldRunningTxn(jobs, "", &s.printMDLLogNano)
+}
+
+func (s *Server) checkOldRunningTxn(jobs map[int64]*mdldef.JobMDL, keyspaceFilter string, lastPrintNano *atomic.Int64) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 
 	printLog := false
-	if time.Since(s.printMDLLogTime) > 10*time.Second {
+	nowNano := time.Now().UnixNano()
+	lastNano := lastPrintNano.Load()
+	if nowNano-lastNano > int64(10*time.Second) && lastPrintNano.CompareAndSwap(lastNano, nowNano) {
 		printLog = true
-		s.printMDLLogTime = time.Now()
 	}
 	for _, client := range s.clients {
-		se := client.ctx.Session
-		if se != nil {
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
+		if se := client.ctx.Session; se != nil {
 			variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, printLog)
 		}
 	}
@@ -1366,9 +1413,20 @@ func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
 
 // KillNonFlashbackClusterConn implements SessionManager interface.
 func (s *Server) KillNonFlashbackClusterConn() {
+	s.killNonFlashbackClusterConn("", s.Kill)
+}
+
+func (s *Server) killNonFlashbackClusterConn(keyspaceFilter string, kill func(uint64, bool, bool, bool)) {
 	s.rwlock.RLock()
-	connIDs := make([]uint64, 0, len(s.clients))
+	capHint := 0
+	if keyspaceFilter == "" {
+		capHint = len(s.clients)
+	}
+	connIDs := make([]uint64, 0, capHint)
 	for _, client := range s.clients {
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
 		if client.ctx.Session != nil {
 			processInfo := client.ctx.Session.ShowProcess()
 			if processInfo == nil || processInfo.StmtCtx == nil {
@@ -1380,25 +1438,30 @@ func (s *Server) KillNonFlashbackClusterConn() {
 				connIDs = append(connIDs, client.connectionID)
 				continue
 			}
-			_, ok = ddl.Statement.(*ast.FlashBackToTimestampStmt)
-			if !ok {
+			if _, ok = ddl.Statement.(*ast.FlashBackToTimestampStmt); !ok {
 				connIDs = append(connIDs, client.connectionID)
-				continue
 			}
 		}
 	}
 	s.rwlock.RUnlock()
 	for _, id := range connIDs {
-		s.Kill(id, false, false, false)
+		kill(id, false, false, false)
 	}
 }
 
 // GetStatusVars is getting the per process status variables from the server
 func (s *Server) GetStatusVars() map[uint64]map[string]string {
+	return s.getStatusVars("")
+}
+
+func (s *Server) getStatusVars(keyspaceFilter string) map[uint64]map[string]string {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
 	for _, client := range s.clients {
+		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
+			continue
+		}
 		if pi := client.ctx.ShowProcess(); pi != nil {
 			if connState := client.getTLSState(); connState != nil {
 				rs[pi.ID] = map[string]string{

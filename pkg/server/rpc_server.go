@@ -51,12 +51,10 @@ type rpcDomainResolver func(req *coprocessor.Request) (*domain.Domain, func())
 
 // NewRPCServer creates a new rpc server.
 func NewRPCServer(config *config.Config, dom *domain.Domain, sm sessmgr.Manager) *grpc.Server {
-	return NewRPCServerWithDomainResolver(config, dom, sm, nil)
+	return newRPCServerWithDomainResolver(config, dom, sm, nil)
 }
 
-// NewRPCServerWithDomainResolver creates a new rpc server that resolves a
-// per-request Domain via resolver when dom is nil (multi-keyspace pool mode).
-func NewRPCServerWithDomainResolver(config *config.Config, dom *domain.Domain, sm sessmgr.Manager, resolver rpcDomainResolver) *grpc.Server {
+func newRPCServerWithDomainResolver(config *config.Config, dom *domain.Domain, sm sessmgr.Manager, resolver rpcDomainResolver) *grpc.Server {
 	defer func() {
 		if v := recover(); v != nil {
 			logutil.BgLogger().Error("panic in TiDB RPC server", zap.Any("r", v),
@@ -242,9 +240,6 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 		dom, release = s.domResolver(req)
 	}
 	if dom == nil {
-		if release != nil {
-			release()
-		}
 		return nil, nil, errors.New("domain is not initialized")
 	}
 	se, err := session.CreateSessionWithDomain(dom.Store(), dom)
@@ -262,9 +257,8 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 		}
 		return nil, nil, err
 	}
-	do := domain.GetDomain(se)
-	is := do.InfoSchema()
-	pm := privileges.NewUserPrivileges(do.PrivilegeHandle(), extensions)
+	is := dom.InfoSchema()
+	pm := privileges.NewUserPrivileges(dom.PrivilegeHandle(), extensions)
 	privilege.BindPrivilegeManager(se, pm)
 	vars := se.GetSessionVars()
 	vars.TxnCtx.InfoSchema = is

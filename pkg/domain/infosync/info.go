@@ -292,10 +292,8 @@ func initInfoSyncer(
 		keyspaceName = string(codec.GetKeyspace())
 	}
 	hasKeyspace := keyspaceName != ""
-	if hasKeyspace {
+	if hasKeyspace || !overwriteGlobal {
 		serverInfoOptions = append([]serverinfo.SyncerOption{serverinfo.WithKeyspace(keyspaceName)}, serverInfoOptions...)
-	} else if !overwriteGlobal {
-		serverInfoOptions = append([]serverinfo.SyncerOption{serverinfo.WithKeyspace("")}, serverInfoOptions...)
 	}
 	is.svrInfoSyncer = serverinfo.NewSyncer(uuid, serverIDGetter, etcdCli, is, serverInfoOptions...)
 	err := is.init(ctx, skipRegisterToDashBoard)

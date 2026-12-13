@@ -138,7 +138,7 @@ func (e *slowQueryRetriever) initialize(ctx context.Context, sctx sessionctx.Con
 		hasProcessPriv:   hasProcessPriv,
 		user:             sctx.GetSessionVars().User,
 		filterByKeyspace: sctx.GetSessionVars().InMultiKSThinMode,
-		keyspaceName:     kv.StoreKeyspaceName(sctx.GetStore()),
+		keyspaceName:     kv.KeyspaceName(sctx.GetStore()),
 	}
 	e.stats = &slowQueryRuntimeStats{}
 	if e.extractor != nil {

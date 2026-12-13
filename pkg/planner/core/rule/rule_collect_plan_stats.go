@@ -106,11 +106,7 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 		return plan, planChanged, nil
 	}
 	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.IsThinMode() {
-		// Thin multi-keyspace domains run zero per-keyspace stats sync/async
-		// background workers. Table metadata and index histograms/TopN/buckets
-		// are loaded on demand by EnsureThinTableStatsLoaded, and missing
-		// non-indexed column histograms are loaded synchronously inline via
-		// EnsureThinStatsItemsLoaded with singleflight + negative caching.
+		// Thin domains run no background stats workers, so load missing column and index histograms inline.
 		if !plan.SCtx().GetSessionVars().InRestrictedSQL {
 			dom.EnsureThinStatsItemsLoaded(context.Background(), histNeededItems)
 		}

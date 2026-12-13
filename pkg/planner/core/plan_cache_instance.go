@@ -56,7 +56,7 @@ func NewScopedInstancePlanCache(prefix string, softMemLimit, hardMemLimit int64)
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
-			shared.EvictByPrefix(prefix)
+			shared.evictByPrefix(prefix)
 			releaseSharedMultiKSPlanCache()
 		})
 	}
@@ -292,8 +292,8 @@ func (pc *instancePlanCache) SetLimits(softLimit, hardLimit int64) {
 	pc.hardMemLimit.Store(hardLimit)
 }
 
-// AllWithPrefix returns cached values whose keys start with prefix.
-func (pc *instancePlanCache) AllWithPrefix(prefix string) (values []any) {
+// allWithPrefix returns cached values whose keys start with prefix.
+func (pc *instancePlanCache) allWithPrefix(prefix string) (values []any) {
 	keys, headNodes := pc.headNodes()
 	for i, headNode := range headNodes {
 		if !strings.HasPrefix(keys[i], prefix) {
@@ -306,8 +306,8 @@ func (pc *instancePlanCache) AllWithPrefix(prefix string) (values []any) {
 	return values
 }
 
-// EvictByPrefix removes all cached entries whose keys start with prefix.
-func (pc *instancePlanCache) EvictByPrefix(prefix string) (numEvicted int) {
+// evictByPrefix removes all cached entries whose keys start with prefix.
+func (pc *instancePlanCache) evictByPrefix(prefix string) (numEvicted int) {
 	pc.evictMutex.Lock()
 	defer pc.evictMutex.Unlock()
 	pc.inEvict.Store(true)
@@ -408,12 +408,12 @@ func (s *scopedInstancePlanCache) Put(key string, value, paramTypes any) bool {
 }
 
 func (s *scopedInstancePlanCache) All() []any {
-	return s.shared.AllWithPrefix(s.prefix)
+	return s.shared.allWithPrefix(s.prefix)
 }
 
 func (s *scopedInstancePlanCache) Evict(evictAll bool) (string, int) {
 	if evictAll {
-		n := s.shared.EvictByPrefix(s.prefix)
+		n := s.shared.evictByPrefix(s.prefix)
 		return fmt.Sprintf("evicted keyspace prefix %q", s.prefix), n
 	}
 	return s.shared.Evict(false)
