@@ -413,10 +413,10 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.NoError(t, execSQL(ctx, dbB, "INSERT INTO e2e_iso.items VALUES (99, 'ks_b_writable') ON DUPLICATE KEY UPDATE tenant='ks_b_writable'"))
 		require.NoError(t, execSQL(ctx, dbA, "SET GLOBAL tidb_super_read_only = OFF"))
 
-		// 1. STATEMENTS_SUMMARY, STATEMENTS_SUMMARY_HISTORY, STATEMENTS_SUMMARY_EVICTED.
-		// Run ksA's burst first so ksA does not evict pre-existing ksB entries from the
-		// shared 4-slot LRU after ksB's baseline is captured.
 		const evictedSumSQL = "SELECT COALESCE(SUM(EVICTED_COUNT), 0) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"
+		// The first probe can itself evict a digest from B's four-slot cache.
+		_ = queryInt(ctx, t, dbB, evictedSumSQL)
+		evictedBeforeB := queryInt(ctx, t, dbB, evictedSumSQL)
 		evictedBeforeA := queryInt(ctx, t, dbA, evictedSumSQL)
 
 		// Exceed tidb_stmt_summary_max_stmt_count=4 in ksA with distinct SQL digests.
@@ -436,14 +436,13 @@ func TestExternalStarterMultiKS(t *testing.T) {
 		require.GreaterOrEqual(t, queryInt(ctx, t, dbA,
 			"SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY WHERE DIGEST_TEXT LIKE '%ss_ks_a%'"), 1)
 		require.Greater(t, queryInt(ctx, t, dbA, evictedSumSQL), evictedBeforeA)
+		require.Equal(t, evictedBeforeB, queryInt(ctx, t, dbB, evictedSumSQL),
+			"ks_a must not evict statements from ks_b")
 
-		evictedBeforeB := queryInt(ctx, t, dbB, evictedSumSQL)
 		require.Equal(t, 0, queryInt(ctx, t, dbB,
 			"SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY WHERE DIGEST_TEXT LIKE '%ss_ks_a%' OR SCHEMA_NAME = 'diag_ks_a'"))
 		require.Equal(t, 0, queryInt(ctx, t, dbB,
 			"SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY WHERE DIGEST_TEXT LIKE '%ss_ks_a%' OR SCHEMA_NAME = 'diag_ks_a'"))
-		require.Equal(t, evictedBeforeB, queryInt(ctx, t, dbB, evictedSumSQL),
-			"ks_b must not observe evicted summary counts from ks_a")
 
 		// 2. SLOW_QUERY isolation (tidb_slow_log_threshold = 20ms).
 		require.Equal(t, "2", queryString(ctx, t, dbA, "SELECT COUNT(*) FROM diag_ks_a.ss_ks_a WHERE SLEEP(0.05) = 0"))

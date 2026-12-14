@@ -226,13 +226,13 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
 	require.Equal(t, "dormant", dom.ThinDDLState())
 
-	se, err := session.CreateSession(st)
+	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	defer se.Close()
 
@@ -284,7 +284,7 @@ func TestIntraTenantFastVsHeavyQueryIsolation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
@@ -331,10 +331,10 @@ func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 
-	se, err := session.CreateSession(st)
+	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.nonidx_t (id INT PRIMARY KEY, cat INT)")
 	require.NoError(t, err)
@@ -355,11 +355,11 @@ func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	dom.Close()
 
 	// Cold-wake fresh thin Domain with empty stats cache and zero background stats workers.
-	dom2, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom2.Close()
 
-	se2, err := session.CreateSession(st)
+	se2, err := session.CreateSessionWithDomain(st, dom2)
 	require.NoError(t, err)
 	defer se2.Close()
 

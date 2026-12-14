@@ -111,6 +111,19 @@ func TestNewEtcdCliUsesMetaServiceGroupAndNamespace(t *testing.T) {
 	metaResp, err := metaCluster.Client(0).Get(ctx, namespacePrefix, clientv3.WithPrefix())
 	require.NoError(t, err)
 	require.Len(t, metaResp.Kvs, 1)
+
+	pool := NewEtcdPool()
+	defer pool.Close()
+	namespaced, raw, err := pool.Acquire(backend)
+	require.NoError(t, err)
+	defer raw.Close()
+	_, err = namespaced.Put(ctx, "pooled", "value")
+	require.NoError(t, err)
+	_ = namespaced.Close()
+	resp, err := raw.Get(ctx, namespacePrefix+"pooled")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.Equal(t, "value", string(resp.Kvs[0].Value))
 }
 
 type spyEtcdWatcher struct {

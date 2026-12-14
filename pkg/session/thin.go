@@ -29,8 +29,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
@@ -44,10 +46,18 @@ var (
 	thinProcessInitDone bool
 )
 
-// BootstrapThinKeyspaceSessionWithLazyDDL bootstraps or hydrates a lightweight
-// Domain for a co-hosted keyspace in a multi-keyspace TiDB pool. When lazyDDL
-// is true, DDL workers and owner election stay dormant until the first DDL statement.
-func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Storage, runDDL, lazyDDL bool) (_ *domain.Domain, err error) {
+// ThinBootstrapOptions supplies the services owned by a tenant runtime.
+type ThinBootstrapOptions struct {
+	RunDDL            bool
+	LazyDDL           bool
+	ExtWorkloadMgr    extworkload.Manager
+	EtcdPool          *kvstore.EtcdPool
+	SessionMgr        sessmgr.Manager
+	SessionMgrFactory func(*domain.Domain) sessmgr.Manager
+}
+
+// BootstrapThinKeyspaceSession starts a tenant domain outside the global domain map.
+func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts ThinBootstrapOptions) (_ *domain.Domain, err error) {
 	if err = initLegacyECDSASessionToken(store, false); err != nil {
 		return nil, err
 	}
@@ -67,10 +77,10 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	if err = InitTiDBSchemaCacheSize(store); err != nil {
 		return nil, err
 	}
-	extMgr := extworkload.GetManagerFromStore(store)
 	domOpts := domainCreateOptions{
 		thinMode:       true,
-		extWorkloadMgr: extMgr,
+		extWorkloadMgr: opts.ExtWorkloadMgr,
+		etcdPool:       opts.EtcdPool,
 	}
 	if ver < currentBootstrapVersion {
 		logutil.BgLogger().Info("bootstrapping new keyspace in thin multi-keyspace mode",
@@ -87,13 +97,16 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		return nil, err
 	}
 
-	dom, err := domap.getWithEtcdClient(store, nil, nil, domOpts)
+	dom, err := newDomain(store, nil, nil, domOpts)
 	if err != nil {
 		return nil, err
 	}
-	dom.SetOnClose(func() {
-		domap.Delete(store)
-	})
+	if opts.SessionMgrFactory != nil {
+		opts.SessionMgr = opts.SessionMgrFactory(dom)
+	}
+	if opts.SessionMgr != nil && dom.InfoSyncer() != nil {
+		dom.InfoSyncer().SetSessionManager(opts.SessionMgr)
+	}
 	defer func() {
 		if err != nil {
 			dom.Close()
@@ -104,7 +117,7 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 		return nil, err
 	}
 
-	if err = dom.StartThin(runDDL, lazyDDL); err != nil {
+	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL); err != nil {
 		return nil, err
 	}
 
@@ -126,7 +139,7 @@ func BootstrapThinKeyspaceSessionWithLazyDDL(ctx context.Context, store kv.Stora
 	} else {
 		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
 	}
-	InitializeExternalWorkloadGCV2(ctx, store, dom, extMgr)
+	InitializeExternalWorkloadGCV2(ctx, store, dom, opts.ExtWorkloadMgr)
 	return dom, nil
 }
 
@@ -137,11 +150,11 @@ func InitializeExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *
 	if diagnosticmode.Enabled() || !extworkload.IsMaster(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
 		return
 	}
-	se, err := CreateSession(store)
+	se, err := CreateSessionWithDomain(store, dom)
 	if err != nil {
 		logutil.BgLogger().Warn("failed to open session for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(dom, mgr)
 		return
 	}
 	defer se.Close()
@@ -149,28 +162,25 @@ func InitializeExternalWorkloadGCV2(ctx context.Context, store kv.Storage, dom *
 	if err != nil {
 		logutil.BgLogger().Warn("failed to load GC life time for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(dom, mgr)
 		return
 	}
 	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
 	if err != nil {
 		logutil.BgLogger().Warn("failed to parse GC life time for external workload GCV2 init; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(dom, mgr)
 		return
 	}
 	if err := mgr.InitializeGCV2(ctx, gcLifeTime); err != nil {
 		logutil.BgLogger().Warn("failed to initialize external workload GCV2 task; detaching manager",
 			zap.String("keyspace", store.GetKeyspace()), zap.Error(err))
-		detachExternalWorkloadManager(store, dom, mgr)
+		detachExternalWorkloadManager(dom, mgr)
 	}
 }
 
-func detachExternalWorkloadManager(store kv.Storage, dom *domain.Domain, mgr extworkload.Manager) {
-	extworkload.SetManagerForStore(store, nil)
-	if dom != nil {
-		dom.SetExternalWorkloadManager(nil)
-	}
+func detachExternalWorkloadManager(dom *domain.Domain, mgr extworkload.Manager) {
+	dom.SetExternalWorkloadManager(nil)
 	if err := mgr.Close(); err != nil {
 		logutil.BgLogger().Warn("failed to close detached external workload manager", zap.Error(err))
 	}

@@ -24,10 +24,9 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
-// IDriver opens IContext.
+// IDriver opens a session after handshake routing.
 type IDriver interface {
-	// OpenCtx opens an IContext with connection id, client capability, collation, dbname and optionally the tls state.
-	OpenCtx(connID uint64, capability uint32, collation uint8, dbname string, tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error)
+	OpenCtx(ctx context.Context, connID uint64, capability uint32, collation uint8, dbname, keyspaceName string, tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error)
 }
 
 // PreparedStatement is the interface to use a prepared statement.

@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -69,6 +70,7 @@ type domainCreateOptions struct {
 	extWorkloadMgr          extworkload.Manager
 	serverInfoSyncerOptions []serverinfo.SyncerOption
 	thinMode                bool
+	etcdPool                *kvstore.EtcdPool
 }
 
 // Get or create the domain for store.
@@ -87,10 +89,12 @@ func (dm *domainMap) GetOrCreateWithFilter(store kv.Storage, filter issyncer.Fil
 }
 
 func (dm *domainMap) getDomainForGlobalVarInit(store kv.Storage) (d *domain.Domain, err error) {
-	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, domainCreateOptions{
-		thinMode:                config.GetGlobalConfig().MultiKeyspace.Enabled,
-		serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()},
-	})
+	opts := domainCreateOptions{serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()}}
+	if config.GetGlobalConfig().MultiKeyspace.Enabled {
+		opts.thinMode = true
+		return newDomain(store, nil, systemDBFilter{}, opts)
+	}
+	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, opts)
 }
 
 func (dm *domainMap) getWithEtcdClient(
@@ -120,21 +124,33 @@ func (dm *domainMap) getWithEtcdClient(
 		return
 	}
 
+	d, err = newDomain(store, etcdClient, schemaFilter, opts)
+	if err != nil {
+		return nil, err
+	}
+	dm.domains[key] = d
+	d.SetOnClose(func() { dm.Delete(store) })
+	return d, nil
+}
+
+func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyncer.Filter, opts domainCreateOptions) (*domain.Domain, error) {
+	var result *domain.Domain
 	ddlLease := vardef.GetSchemaLease()
 	statisticLease := vardef.GetStatsLease()
 	planReplayerGCLease := vardef.GetPlanReplayerGCLease()
-	err = util.RunWithRetry(util.DefaultMaxRetries, util.RetryInterval, func() (retry bool, err1 error) {
+	err := util.RunWithRetry(util.DefaultMaxRetries, util.RetryInterval, func() (retry bool, err1 error) {
 		logutil.BgLogger().Info("new domain",
 			zap.String("store", store.UUID()),
 			zap.Stringer("ddl lease", ddlLease),
 			zap.Stringer("stats lease", statisticLease))
-		factory := getSessionFactory(store)
-		sysFactory := getSessionFactoryWithDom(store)
+		var d *domain.Domain
+		sysFactory := getSessionFactoryInternal(store, createSessionWithDomain)
+		factory := func() (pools.Resource, error) { return sysFactory(d) }
 		crossKSGetter := func(targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
-			return getCrossKSSessionFactory(store, targetKS, schemaValidator)
+			return getCrossKSSessionFactory(store, d, targetKS, schemaValidator)
 		}
 		if opts.thinMode {
-			d = domain.NewThinDomain(store, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
+			d = domain.NewThinDomain(store, opts.etcdPool, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
 		} else {
 			d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
 				crossKSGetter,
@@ -156,17 +172,13 @@ func (dm *domainMap) getWithEtcdClient(
 			logutil.BgLogger().Error("init domain failed", zap.String("category", "ddl"),
 				zap.Error(err1))
 		}
+		result = d
 		return true, err1
 	})
 	if err != nil {
 		return nil, err
 	}
-	dm.domains[key] = d
-	d.SetOnClose(func() {
-		dm.Delete(store)
-	})
-
-	return
+	return result, nil
 }
 
 func (dm *domainMap) Delete(store kv.Storage) {

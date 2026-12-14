@@ -54,15 +54,20 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
+type storeKey struct {
+	uuid      string
+	transport *ClusterTransport
+}
+
 type storeCache struct {
 	sync.Mutex
-	cache map[string]*tikvStore
+	cache map[storeKey]*tikvStore
 }
 
 var mc storeCache
 
 func init() {
-	mc.cache = make(map[string]*tikvStore)
+	mc.cache = make(map[storeKey]*tikvStore)
 
 	// Setup the Hooks to dynamic control global resource controller.
 	variable.EnableGlobalResourceControlFunc = tikv.EnableResourceControl
@@ -146,10 +151,6 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	if strings.Contains(path, "sharedTransport=true") {
-		return d.openWithSharedTransport(pdAddrsInConfigPath, disableGC, keyspaceName)
-	}
-
 	var (
 		pdCli pd.Client
 		spkv  *tikv.EtcdSafePointKV
@@ -198,7 +199,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	// FIXME: uuid will be a very long and ugly string, simplify it.
 	clusterID := pdCli.GetClusterID(context.TODO())
 	uuid := fmt.Sprintf("tikv-%v/%s", clusterID, keyspaceName)
-	if store, ok := mc.cache[uuid]; ok {
+	if store, ok := mc.cache[storeKey{uuid: uuid}]; ok {
 		pdCli.Close()
 		return store, nil
 	}
@@ -256,7 +257,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if d.txnLocalLatches.Enabled {
 		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
 	}
-	return buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, uuid)
+	return buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, storeKey{uuid: uuid})
 }
 
 func buildTiKVStore(
@@ -267,7 +268,7 @@ func buildTiKVStore(
 	clusterID uint64,
 	keyspaceName string,
 	metaServiceInfo *metaservice.Info,
-	uuid string,
+	key storeKey,
 ) (kv.Storage, error) {
 	var (
 		coprStore *copr.Store
@@ -300,6 +301,7 @@ func buildTiKVStore(
 	}
 
 	store := &tikvStore{
+		cacheKey:  key,
 		KVStore:   s,
 		tlsConfig: tlsConfig,
 		memCache:  kv.NewCacheDB(),
@@ -312,7 +314,7 @@ func buildTiKVStore(
 		metaServiceInfo: metaServiceInfo,
 	}
 
-	mc.cache[uuid] = store
+	mc.cache[key] = store
 	return store, nil
 }
 
@@ -366,6 +368,7 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 }
 
 type tikvStore struct {
+	cacheKey storeKey
 	*tikv.KVStore
 	tlsConfig *tls.Config
 	memCache  kv.MemManager // this is used to query from memory
@@ -480,7 +483,7 @@ func (s *tikvStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	delete(mc.cache, s.UUID())
+	delete(mc.cache, s.cacheKey)
 	if s.gcWorker != nil {
 		s.gcWorker.Close()
 	}

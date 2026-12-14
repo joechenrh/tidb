@@ -27,15 +27,19 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
@@ -56,6 +60,28 @@ const (
 	// tables are not repeatedly queried against TiKV during CBO compilation.
 	thinStatsRetryInterval = 5 * time.Minute
 )
+
+func (do *Domain) initThinDiagnostics() {
+	cfg := config.GetGlobalConfig()
+	limit := uint64(256)
+	if n := cfg.Instance.StmtSummaryMaxStmtCount; n > 0 {
+		limit = min(n, limit)
+	}
+	do.stmtSummary = stmtsummary.NewStmtSummaryMap()
+	terror.Log(do.stmtSummary.SetMaxStmtCount(uint(limit)))
+	do.deadlockHistory = deadlockhistory.NewDeadlockHistory(cfg.PessimisticTxn.DeadlockHistoryCapacity)
+	do.trxHistoryRecorder = txninfo.NewTrxHistoryRecorder(cfg.TrxSummary.TransactionSummaryCapacity,
+		time.Duration(cfg.TrxSummary.TransactionIDDigestMinDuration)*time.Millisecond)
+}
+
+// StmtSummary returns the tenant's in-memory summary, or nil for a regular domain.
+func (do *Domain) StmtSummary() *stmtsummary.StmtSummaryMap { return do.stmtSummary }
+
+// DeadlockHistory returns the tenant's deadlocks, or nil for a regular domain.
+func (do *Domain) DeadlockHistory() *deadlockhistory.DeadlockHistory { return do.deadlockHistory }
+
+// TrxHistoryRecorder returns the tenant's transaction recorder, or nil for a regular domain.
+func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder { return do.trxHistoryRecorder }
 
 // StartThin starts only the minimal services needed to serve full client SQL
 // (and optional lightweight DDL) for a co-hosted keyspace inside a
@@ -321,7 +347,9 @@ func (do *Domain) ThinPlanCachePrefix() string {
 // InstancePlanCache (and optional eviction cleanup hook) to a thin Domain.
 func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, cleanup func()) {
 	do.instancePlanCache = cache
-	do.thinPlanCacheCleanup = cleanup
+	if cleanup != nil {
+		do.addCloseHook(cleanup)
+	}
 }
 
 // EnsureThinTableStatsLoaded performs singleflight on-demand loading of a

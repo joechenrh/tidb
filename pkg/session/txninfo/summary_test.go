@@ -23,41 +23,17 @@ import (
 )
 
 func TestTrxHistoryRecorderKeyspaceIsolation(t *testing.T) {
-	recorder := newTrxHistoryRecorder(4)
-	recorder.SetMinDuration(0)
-
+	a := NewTrxHistoryRecorder(2, 0)
+	b := NewTrxHistoryRecorder(1, 0)
 	startTS := oracle.GoTimeToTS(time.Now().Add(-2 * time.Second))
-	digests := []string{"d1", "d2"}
-
-	// Identical SQL digest sequences in ks_a and ks_b must be retained separately
-	// and never collide in the LRU map.
-	recorder.OnTrxEnd(&TxnInfo{
-		StartTS:       startTS,
-		KeyspaceName:  "ks_a",
-		AllSQLDigests: digests,
-	})
-	recorder.OnTrxEnd(&TxnInfo{
-		StartTS:       startTS,
-		KeyspaceName:  "ks_b",
-		AllSQLDigests: digests,
-	})
-	recorder.OnTrxEnd(&TxnInfo{
-		StartTS:       startTS,
-		KeyspaceName:  "ks_a",
-		AllSQLDigests: []string{"d3"},
-	})
-
-	require.Len(t, recorder.DumpTrxSummary(), 3)
-	require.Len(t, recorder.DumpTrxSummaryForKeyspace("ks_a"), 2)
-	require.Len(t, recorder.DumpTrxSummaryForKeyspace("ks_b"), 1)
-	require.Empty(t, recorder.DumpTrxSummaryForKeyspace("ks_c"))
-
-	// Resize to 1 keeps only the most recently recorded entry ("ks_a", ["d3"]).
-	recorder.ResizeSummaries(1)
-	require.Len(t, recorder.DumpTrxSummaryForKeyspace("ks_a"), 1)
-	require.Empty(t, recorder.DumpTrxSummaryForKeyspace("ks_b"))
-
-	recorder.Clean()
-	require.Empty(t, recorder.DumpTrxSummary())
-	require.Empty(t, recorder.DumpTrxSummaryForKeyspace("ks_a"))
+	info := &TxnInfo{StartTS: startTS, AllSQLDigests: []string{"d1", "d2"}}
+	a.OnTrxEnd(info)
+	b.OnTrxEnd(info)
+	a.OnTrxEnd(&TxnInfo{StartTS: startTS, AllSQLDigests: []string{"d3"}})
+	require.Len(t, a.DumpTrxSummary(), 2)
+	a.ResizeSummaries(1)
+	require.Equal(t, `["d3"]`, a.DumpTrxSummary()[0][1].GetString())
+	a.Clean()
+	require.Empty(t, a.DumpTrxSummary())
+	require.Equal(t, `["d1","d2"]`, b.DumpTrxSummary()[0][1].GetString())
 }

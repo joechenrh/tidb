@@ -21,16 +21,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
-	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -51,38 +50,21 @@ func NewMultiKeyspaceDriver(mgr *multiks.Manager) *MultiKeyspaceDriver {
 	return &MultiKeyspaceDriver{mgr: mgr}
 }
 
-// attachServer binds s to d's runtime manager so every hydrated keyspace
-// Domain receives a strictly keyspace-scoped SessionManager on its InfoSyncer
-// rather than the unscoped global Server.
-func (d *MultiKeyspaceDriver) attachServer(s *Server) {
-	d.mgr.SetOnHydrateHook(func(keyspace string, dom *domain.Domain) {
-		s.attachDomainKeyspaceSessionManager(keyspace, dom)
-	})
-}
-
-// OpenCtx implements IDriver. Multi-keyspace connections must use
-// openCtxForKeyspace so a target keyspace is supplied.
-func (*MultiKeyspaceDriver) OpenCtx(
-	uint64, uint32, uint8, string, *tls.ConnectionState, *extension.SessionExtensions,
-) (*TiDBContext, error) {
-	return nil, errors.New("keyspace is required in multi-keyspace mode: connect as '<keyspace>.<user>' or set connection attribute 'keyspace'")
-}
-
-func (d *MultiKeyspaceDriver) openCtxForKeyspace(
-	ctx context.Context,
-	keyspaceName string,
-	connID uint64,
-	capability uint32,
-	collation uint8,
-	_ string,
-	tlsState *tls.ConnectionState,
+// OpenCtx pins the selected tenant until the connection closes.
+func (d *MultiKeyspaceDriver) OpenCtx(ctx context.Context, connID uint64, capability uint32, collation uint8, _ string, keyspaceName string, tlsState *tls.ConnectionState,
 	extensions *extension.SessionExtensions,
 ) (*TiDBContext, error) {
 	handle, err := d.mgr.Acquire(ctx, keyspaceName)
 	if err != nil {
 		return nil, err
 	}
-	tc, err := initDriverSessionCtx(handle.Store(), connID, capability, collation, tlsState, extensions, handle.Release)
+	se, err := session.CreateSessionWithDomain(handle.Store(), handle.Domain())
+	if err != nil {
+		handle.Release()
+		return nil, err
+	}
+	se.SetSessionManager(handle.Domain().InfoSyncer().GetSessionManager())
+	tc, err := initDriverSessionCtx(se, connID, capability, collation, tlsState, extensions, handle.Release)
 	if err != nil {
 		handle.Release()
 		return nil, err
@@ -124,30 +106,14 @@ var (
 	_ sessmgr.NormalCloseKiller = (*keyspaceSessionManager)(nil)
 )
 
-func (s *Server) attachDomainKeyspaceSessionManager(keyspace string, dom *domain.Domain) sessmgr.Manager {
+func (s *Server) newKeyspaceSessionManager(keyspace string, dom *domain.Domain) sessmgr.Manager {
 	ksm := &keyspaceSessionManager{
 		server:   s,
 		keyspace: keyspace,
 		dom:      dom,
 	}
 	ksm.lastPrintMDLLogNano.Store(time.Now().UnixNano())
-	if dom != nil && dom.InfoSyncer() != nil {
-		dom.InfoSyncer().SetSessionManager(ksm)
-	}
 	return ksm
-}
-
-func (s *Server) newKeyspaceSessionManager(keyspace string, se sessionctx.Context) sessmgr.Manager {
-	var dom *domain.Domain
-	if se != nil {
-		dom = domain.GetDomain(se)
-	}
-	if dom != nil && dom.InfoSyncer() != nil {
-		if sm := dom.InfoSyncer().GetSessionManager(); sm != nil && sm != s {
-			return sm
-		}
-	}
-	return s.attachDomainKeyspaceSessionManager(keyspace, dom)
 }
 
 func (m *keyspaceSessionManager) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {

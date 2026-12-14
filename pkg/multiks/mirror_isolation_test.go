@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
-	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -52,7 +51,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
-	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/stretchr/testify/require"
@@ -190,12 +188,8 @@ func newTestPodRuntime(
 		if err != nil {
 			return nil, nil, err
 		}
-		dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(hCtx, st, true, true)
+		dom, err := session.BootstrapThinKeyspaceSession(hCtx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		if err != nil {
-			if mgr := extworkload.GetManagerFromStore(st); mgr != nil {
-				extworkload.SetManagerForStore(st, nil)
-				_ = mgr.Close()
-			}
 			_ = st.Close()
 			return nil, nil, err
 		}
@@ -255,9 +249,9 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	require.Equal(t, uint32(101), alphaID)
 	require.Equal(t, uint32(102), betaID)
 
-	seAlphaAdmin, err := session.CreateSession(hAlpha.Store())
+	seAlphaAdmin, err := session.CreateSessionWithDomain(hAlpha.Store(), hAlpha.Domain())
 	require.NoError(t, err)
-	seBetaAdmin, err := session.CreateSession(hBeta.Store())
+	seBetaAdmin, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 	require.NoError(t, err)
 
 	// Prepare identical schema and non-SUPER writer users in both tenants BEFORE
@@ -320,11 +314,11 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	// Verify brand-new sessions inherit tenant-isolated GLOBAL defaults and enforce
 	// read-only & prepared-stmt quotas concurrently without cross-talk.
 	writerIdentity := auth.UserIdentity{Username: "u_writer", Hostname: "%"}
-	seAlphaUser, err := session.CreateSession(hAlpha.Store())
+	seAlphaUser, err := session.CreateSessionWithDomain(hAlpha.Store(), hAlpha.Domain())
 	require.NoError(t, err)
 	require.NoError(t, seAlphaUser.Auth(&writerIdentity, nil, nil, nil))
 
-	seBetaUser, err := session.CreateSession(hBeta.Store())
+	seBetaUser, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 	require.NoError(t, err)
 	require.NoError(t, seBetaUser.Auth(&writerIdentity, nil, nil, nil))
 
@@ -431,7 +425,7 @@ func TestMirrorKeyspaceGlobalVariableIsolation(t *testing.T) {
 	require.Equal(t, int32(14), hAlpha2.Domain().KeyspaceVars().PasswordValidationLength.Load())
 	require.Equal(t, int32(8), hBeta2.Domain().KeyspaceVars().PasswordValidationLength.Load())
 
-	seAlphaRehydrated, err := session.CreateSession(hAlpha2.Store())
+	seAlphaRehydrated, err := session.CreateSessionWithDomain(hAlpha2.Store(), hAlpha2.Domain())
 	require.NoError(t, err)
 	defer seAlphaRehydrated.Close()
 	require.NoError(t, seAlphaRehydrated.Auth(&writerIdentity, nil, nil, nil))
@@ -477,7 +471,7 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 	{
 		stNoMDL, err := openStore("ks_legacy_no_mdl")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stNoMDL, true, true)
+		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stNoMDL, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		domTmp.Close()
 		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stNoMDL, true, func(_ context.Context, txn kv.Transaction) error {
@@ -489,9 +483,9 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 	{
 		stOldCol, err := openStore("ks_legacy_oldcol")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stOldCol, true, true)
+		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stOldCol, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
-		seTmp, err := session.CreateSession(stOldCol)
+		seTmp, err := session.CreateSessionWithDomain(stOldCol, domTmp)
 		require.NoError(t, err)
 		mustExecSQL(ctx, t, seTmp, "UPDATE mysql.tidb SET VARIABLE_VALUE = 'False' WHERE VARIABLE_NAME = 'new_collation_enabled'")
 		seTmp.Close()
@@ -556,11 +550,11 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = st.Close() }()
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
-	se, err := session.CreateSession(st)
+	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	defer se.Close()
 
@@ -638,9 +632,9 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	{
 		stUpg, err := openStore("ks_upgrade")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stUpg, true, true)
+		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stUpg, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
-		seTmp, err := session.CreateSession(stUpg)
+		seTmp, err := session.CreateSessionWithDomain(stUpg, domTmp)
 		require.NoError(t, err)
 		mustExecSQL(ctx, t, seTmp, "ALTER TABLE mysql.analyze_options DROP COLUMN ndv_rate")
 		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
@@ -658,13 +652,13 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	{
 		stCorrupt, err := openStore("ks_corrupt_upgrade")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stCorrupt, true, true)
+		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stCorrupt, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		mysqlDB, ok := domTmp.InfoSchema().SchemaByName(ast.NewCIStr("mysql"))
 		require.True(t, ok)
 		analyzeOptTbl, err := domTmp.InfoSchema().TableByName(ctx, ast.NewCIStr("mysql"), ast.NewCIStr("analyze_options"))
 		require.NoError(t, err)
-		seTmp, err := session.CreateSession(stCorrupt)
+		seTmp, err := session.CreateSessionWithDomain(stCorrupt, domTmp)
 		require.NoError(t, err)
 		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
 		seTmp.Close()
@@ -684,9 +678,9 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		stNoMDL, err := openStore("ks_upgrade_no_mdl")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, stNoMDL, true, true)
+		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stNoMDL, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
-		seTmp, err := session.CreateSession(stNoMDL)
+		seTmp, err := session.CreateSessionWithDomain(stNoMDL, domTmp)
 		require.NoError(t, err)
 		mustExecSQL(ctx, t, seTmp, fmt.Sprintf("UPDATE mysql.tidb SET VARIABLE_VALUE = '%d' WHERE VARIABLE_NAME = 'tidb_server_version'", oldVer))
 		seTmp.Close()
@@ -708,7 +702,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	hHealthy, err := pod.Manager().Acquire(ctx, "ks_healthy")
 	require.NoError(t, err)
 	defer hHealthy.Release()
-	seHealthy, err := session.CreateSession(hHealthy.Store())
+	seHealthy, err := session.CreateSessionWithDomain(hHealthy.Store(), hHealthy.Domain())
 	require.NoError(t, err)
 	defer seHealthy.Close()
 	mustExecSQL(ctx, t, seHealthy, "CREATE DATABASE healthy_db")
@@ -720,7 +714,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	hUpg, err := pod.Manager().Acquire(ctx, "ks_upgrade")
 	require.NoError(t, err)
 	defer hUpg.Release()
-	seUpg, err := session.CreateSession(hUpg.Store())
+	seUpg, err := session.CreateSessionWithDomain(hUpg.Store(), hUpg.Domain())
 	require.NoError(t, err)
 	defer seUpg.Close()
 	// Verify ndv_rate column was restored by upgradeToVer319.
@@ -862,66 +856,50 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	ksIDs := map[string]uint32{"ks_cloud_a": 501, "ks_cloud_b": 502}
-	mgrs := make(map[string]*recordingCloudExtWorkloadMgr, 2)
-	var mu sync.Mutex
 	baseDir := t.TempDir()
 	var seq atomic.Uint64
 
-	pod := newTestPodRuntime(
-		t,
-		func(ks string) (kv.Storage, error) {
-			meta := &keyspacepb.KeyspaceMeta{
-				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
-				Name:     ks,
-				State:    keyspacepb.KeyspaceState_ENABLED,
-				Config: map[string]string{
-					pd.KeyspaceConfigGCManagementType: pd.KeyspaceConfigGCManagementTypeKeyspaceLevel,
-				},
-			}
-			st, err := mockstore.NewMockStore(
-				mockstore.WithStoreType(mockstore.MockTiKV),
-				mockstore.WithPath(filepath.Join(baseDir, fmt.Sprintf("%s_%d", ks, seq.Add(1)))),
-				mockstore.WithCurrentKeyspaceMeta(meta),
-			)
-			if err != nil {
-				return nil, err
-			}
-			recMgr := &recordingCloudExtWorkloadMgr{meta: meta}
-			extworkload.SetManagerForStore(st, recMgr)
-			mu.Lock()
-			mgrs[ks] = recMgr
-			mu.Unlock()
-			return st, nil
-		},
-		multiks.WithCloseRuntimeFunc(func(st kv.Storage, dom *domain.Domain) {
-			if dom != nil {
-				dom.Close()
-			}
-			if mgr := extworkload.GetManagerFromStore(st); mgr != nil {
-				extworkload.SetManagerForStore(st, nil)
-				_ = mgr.Close()
-			}
-			if st != nil {
-				_ = st.Close()
-			}
-		}),
-	)
+	pod := multiks.NewPodRuntime(multiks.Config{RunDDL: true, LazyDDL: true}, multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+		meta := &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
+			Name:     ks,
+			State:    keyspacepb.KeyspaceState_ENABLED,
+			Config: map[string]string{
+				pd.KeyspaceConfigGCManagementType: pd.KeyspaceConfigGCManagementTypeKeyspaceLevel,
+			},
+		}
+		st, err := mockstore.NewMockStore(
+			mockstore.WithStoreType(mockstore.MockTiKV),
+			mockstore.WithPath(filepath.Join(baseDir, fmt.Sprintf("%s_%d", ks, seq.Add(1)))),
+			mockstore.WithCurrentKeyspaceMeta(meta),
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		recMgr := &recordingCloudExtWorkloadMgr{meta: meta}
+		dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, ExtWorkloadMgr: recMgr})
+		if err != nil {
+			_ = recMgr.Close()
+			_ = st.Close()
+			return nil, nil, err
+		}
+		return st, dom, nil
+	}))
+	t.Cleanup(pod.Close)
 
 	hA, err := pod.Manager().Acquire(ctx, "ks_cloud_a")
 	require.NoError(t, err)
 	hB, err := pod.Manager().Acquire(ctx, "ks_cloud_b")
 	require.NoError(t, err)
 
-	mu.Lock()
-	mgrA := mgrs["ks_cloud_a"]
-	mgrB := mgrs["ks_cloud_b"]
-	mu.Unlock()
+	mgrA := hA.Domain().GetExternalWorkloadManager().(*recordingCloudExtWorkloadMgr)
+	mgrB := hB.Domain().GetExternalWorkloadManager().(*recordingCloudExtWorkloadMgr)
 	require.Equal(t, []time.Duration{10 * time.Minute}, mgrA.snapshot().initGCV2LifeTimes)
 	require.Equal(t, []time.Duration{10 * time.Minute}, mgrB.snapshot().initGCV2LifeTimes)
 
-	seA, err := session.CreateSession(hA.Store())
+	seA, err := session.CreateSessionWithDomain(hA.Store(), hA.Domain())
 	require.NoError(t, err)
-	seB, err := session.CreateSession(hB.Store())
+	seB, err := session.CreateSessionWithDomain(hB.Store(), hB.Domain())
 	require.NoError(t, err)
 
 	// Tenant A customizes GCV2 lifetime, disables TTL job scheduling, enables auto-analyze,
@@ -990,10 +968,10 @@ func TestThinSQLRegressionBugFixes(t *testing.T) {
 	require.NoError(t, err)
 	defer hB.Release()
 
-	seA, err := session.CreateSession(hA.Store())
+	seA, err := session.CreateSessionWithDomain(hA.Store(), hA.Domain())
 	require.NoError(t, err)
 	defer seA.Close()
-	seB, err := session.CreateSession(hB.Store())
+	seB, err := session.CreateSessionWithDomain(hB.Store(), hB.Domain())
 	require.NoError(t, err)
 	defer seB.Close()
 
@@ -1016,10 +994,10 @@ func TestThinSQLRegressionBugFixes(t *testing.T) {
 	require.Equal(t, "0", mustQuerySingleString(ctx, t, seA, "SELECT @@GLOBAL.tidb_enable_foreign_key"))
 	require.Equal(t, "1", mustQuerySingleString(ctx, t, seB, "SELECT @@GLOBAL.tidb_enable_foreign_key"))
 
-	seA2, err := session.CreateSession(hA.Store())
+	seA2, err := session.CreateSessionWithDomain(hA.Store(), hA.Domain())
 	require.NoError(t, err)
 	defer seA2.Close()
-	seB2, err := session.CreateSession(hB.Store())
+	seB2, err := session.CreateSessionWithDomain(hB.Store(), hB.Domain())
 	require.NoError(t, err)
 	defer seB2.Close()
 	mustExecSQL(ctx, t, seA2, "CREATE TABLE reg_db.chk_t (id INT PRIMARY KEY, v INT, CHECK (v > 0))")
@@ -1159,11 +1137,11 @@ func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
 
 	// 3. StmtSummary KeyspaceName/KeyspaceID and SlowLog # Keyspace_name/# Keyspace_ID.
 	rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
-	seAlpha, err := session.CreateSession(hAlpha.Store())
+	seAlpha, err := session.CreateSessionWithDomain(hAlpha.Store(), hAlpha.Domain())
 	require.NoError(t, err)
 	defer seAlpha.Close()
 	require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
-	seBeta, err := session.CreateSession(hBeta.Store())
+	seBeta, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 	require.NoError(t, err)
 	defer seBeta.Close()
 	require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
@@ -1248,13 +1226,13 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		defer hBeta.Release()
 
 		rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
-		seAlpha, err := session.CreateSession(hAlpha.Store())
+		seAlpha, err := session.CreateSessionWithDomain(hAlpha.Store(), hAlpha.Domain())
 		require.NoError(t, err)
 		defer seAlpha.Close()
 		require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
 		require.True(t, seAlpha.GetSessionVars().InMultiKSThinMode)
 
-		seBeta, err := session.CreateSession(hBeta.Store())
+		seBeta, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 		require.NoError(t, err)
 		defer seBeta.Close()
 		require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
@@ -1265,26 +1243,23 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		mustExecSQL(ctx, t, seBeta, "CREATE DATABASE r2_db")
 		mustExecSQL(ctx, t, seBeta, "CREATE TABLE r2_db.t (id INT PRIMARY KEY, v VARCHAR(32))")
 
-		// 1. STATEMENTS_SUMMARY* (v1 in-memory + eviction isolation).
-		require.NoError(t, stmtsummary.StmtSummaryByDigestMap.SetMaxStmtCount(3))
-		t.Cleanup(func() {
-			_ = stmtsummary.StmtSummaryByDigestMap.SetMaxStmtCount(3000)
-			stmtsummary.StmtSummaryByDigestMap.Clear()
-		})
-		stmtsummary.StmtSummaryByDigestMap.Clear()
-
-		mustExecSQL(ctx, t, seAlpha, "SELECT 'alpha_evict_1'")
-		mustExecSQL(ctx, t, seAlpha, "SELECT * FROM r2_db.t WHERE id = 1")
-		mustExecSQL(ctx, t, seAlpha, "SELECT COUNT(*) FROM r2_db.t")
-		mustExecSQL(ctx, t, seAlpha, "SELECT MAX(id) FROM r2_db.t") // evicts alpha_evict_1 (ks_alpha)
-		mustExecSQL(ctx, t, seBeta, "SELECT 'beta_only_probe'")     // evicts ks_alpha WHERE id = 1
-
-		// Query from seBeta first so ks_beta's entry stays un-evicted; every evicted digest belongs to ks_alpha.
+		alphaSummary := hAlpha.Domain().StmtSummary()
+		betaSummary := hBeta.Domain().StmtSummary()
+		require.NoError(t, alphaSummary.SetMaxStmtCount(2))
+		alphaSummary.Clear()
+		betaSummary.Clear()
+		mustExecSQL(ctx, t, seBeta, "SELECT 'beta_only_probe'")
+		for i := range 10 {
+			mustExecSQL(ctx, t, seAlpha, fmt.Sprintf("SELECT id AS alpha_evict_%d FROM r2_db.t", i))
+		}
+		require.NotEmpty(t, alphaSummary.ToEvictedCountDatum())
+		require.Empty(t, betaSummary.ToEvictedCountDatum())
 		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
 		require.Empty(t, mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT * FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY_EVICTED"))
 		require.NotEmpty(t, mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT * FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_EVICTED"))
 
 		betaSumRows := mustQueryAllRowsStrings(ctx, t, seBeta, "SELECT QUERY_SAMPLE_TEXT FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY")
+		require.Contains(t, betaSumRows, []string{"SELECT 'beta_only_probe'"})
 		for _, r := range betaSumRows {
 			require.NotContains(t, r[0], "alpha_evict")
 			require.NotContains(t, r[0], "r2_db")
@@ -1317,22 +1292,13 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 			require.NotContains(t, r[0], "unscoped_secret")
 		}
 
-		// 3. DEADLOCKS isolation.
-		deadlockhistory.GlobalDeadlockHistory.Clear()
-		deadlockhistory.GlobalDeadlockHistory.Resize(10)
-		t.Cleanup(func() {
-			deadlockhistory.GlobalDeadlockHistory.Clear()
-			deadlockhistory.GlobalDeadlockHistory.Resize(0)
+		hAlpha.Domain().DeadlockHistory().Push(&deadlockhistory.DeadlockRecord{
+			OccurTime: time.Now(),
+			WaitChain: []deadlockhistory.WaitChainItem{{TryLockTxn: 111, TxnHoldingLock: 112}},
 		})
-		deadlockhistory.GlobalDeadlockHistory.Push(&deadlockhistory.DeadlockRecord{
-			OccurTime:    time.Now(),
-			KeyspaceName: "ks_alpha",
-			WaitChain:    []deadlockhistory.WaitChainItem{{TryLockTxn: 111, TxnHoldingLock: 112}},
-		})
-		deadlockhistory.GlobalDeadlockHistory.Push(&deadlockhistory.DeadlockRecord{
-			OccurTime:    time.Now(),
-			KeyspaceName: "ks_beta",
-			WaitChain:    []deadlockhistory.WaitChainItem{{TryLockTxn: 221, TxnHoldingLock: 222}},
+		hBeta.Domain().DeadlockHistory().Push(&deadlockhistory.DeadlockRecord{
+			OccurTime: time.Now(),
+			WaitChain: []deadlockhistory.WaitChainItem{{TryLockTxn: 221, TxnHoldingLock: 222}},
 		})
 		alphaDL := mustQueryAllRowsStrings(ctx, t, seAlpha, "SELECT TRY_LOCK_TRX_ID FROM INFORMATION_SCHEMA.DEADLOCKS")
 		require.Equal(t, [][]string{{"111"}}, alphaDL)
@@ -1340,14 +1306,13 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		require.Equal(t, [][]string{{"221"}}, betaDL)
 
 		// 4. TRX_SUMMARY isolation across multiple transactions (resetTxnInfo / changeToInvalid).
-		txninfo.Recorder.Clean()
-		txninfo.Recorder.ResizeSummaries(16)
-		txninfo.Recorder.SetMinDuration(0)
-		t.Cleanup(func() {
-			txninfo.Recorder.Clean()
-			txninfo.Recorder.ResizeSummaries(0)
-			txninfo.Recorder.SetMinDuration(time.Second)
-		})
+		alphaRecorder := hAlpha.Domain().TrxHistoryRecorder()
+		betaRecorder := hBeta.Domain().TrxHistoryRecorder()
+		for _, recorder := range []*txninfo.TrxHistoryRecorder{alphaRecorder, betaRecorder} {
+			recorder.Clean()
+			recorder.ResizeSummaries(16)
+			recorder.SetMinDuration(0)
+		}
 
 		mustExecSQL(ctx, t, seAlpha, "BEGIN")
 		mustExecSQL(ctx, t, seAlpha, "INSERT INTO r2_db.t VALUES (1, 'a1')")
@@ -1392,14 +1357,8 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		require.NotEmpty(t, alphaUnique4Stmt, "ks_alpha 4-stmt txn digest must appear in ks_alpha TRX_SUMMARY")
 		require.False(t, betaDigests[alphaUnique4Stmt], "ks_alpha 4-stmt txn must never leak into ks_beta TRX_SUMMARY")
 
-		// Verify the global recorder holds two distinct entries for the shared digest (zero LRU key collision).
-		sharedCount := 0
-		for _, r := range txninfo.Recorder.DumpTrxSummary() {
-			if r[0].GetString() == shared3Stmt {
-				sharedCount++
-			}
-		}
-		require.Equal(t, 2, sharedCount)
+		alphaRecorder.Clean()
+		require.NotEmpty(t, betaRecorder.DumpTrxSummary())
 
 		// 5. IMPORT INTO & CANCEL IMPORT JOB fail-fast guardrail in Thin Pool mode.
 		impErr := execSQLErr(ctx, seAlpha, "IMPORT INTO r2_db.t FROM 's3://bucket/nonexistent.csv'")
@@ -1447,11 +1406,11 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		defer hBeta.Release()
 
 		rootIdentity := auth.UserIdentity{Username: "root", Hostname: "%"}
-		seAlpha, err := session.CreateSession(hAlpha.Store())
+		seAlpha, err := session.CreateSessionWithDomain(hAlpha.Store(), hAlpha.Domain())
 		require.NoError(t, err)
 		defer seAlpha.Close()
 		require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
-		seBeta, err := session.CreateSession(hBeta.Store())
+		seBeta, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 		require.NoError(t, err)
 		defer seBeta.Close()
 		require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))

@@ -269,6 +269,8 @@ type ddl struct {
 	wg tidbutil.WaitGroupWrapper // It's only used to deal with data race in restart_test.
 
 	*ddlCtx
+	enableHostServices            bool
+	registeredGlobalStats         bool
 	sessPool                      *sess.Pool
 	delRangeMgr                   delRangeManager
 	enableTiFlashPoll             *atomicutil.Bool
@@ -356,7 +358,6 @@ type ddlCtx struct {
 	schemaLoader SchemaLoader
 	extWorkload  extworkload.Manager
 	ksVars       *vardef.KeyspaceVars
-	thinMode     bool
 
 	// reorgCtx is used for reorganization.
 	reorgCtx reorgContexts
@@ -794,7 +795,6 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		autoidCli:         opt.AutoIDClient,
 		schemaLoader:      opt.SchemaLoader,
 		extWorkload:       opt.ExtWorkloadMgr,
-		thinMode:          opt.ThinMode,
 	}
 	ddlCtx.reorgCtx.reorgCtxMap = make(map[int64]*reorgCtx)
 	ddlCtx.jobCtx.jobCtxMap = make(map[int64]*ReorgContext)
@@ -802,17 +802,15 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	ddlCtx.ctx, ddlCtx.cancel = context.WithCancel(ctx)
 
 	d := &ddl{
-		ddlCtx:            ddlCtx,
-		enableTiFlashPoll: atomicutil.NewBool(true),
-		eventPublishStore: opt.EventPublishStore,
+		ddlCtx:             ddlCtx,
+		enableHostServices: !opt.DisableHostServices,
+		enableTiFlashPoll:  atomicutil.NewBool(true),
+		eventPublishStore:  opt.EventPublishStore,
 	}
 	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
 
-	// Register global DXF factories and DDL variable callbacks only in classic
-	// single-tenant mode. In thin multi-keyspace pool mode, registering closures
-	// capturing d (*ddl) into package-level globals would both clobber co-hosted
-	// tenants and pin evicted Domains in memory.
-	if !opt.ThinMode {
+	// Global factories capture d and would pin evicted tenant domains.
+	if d.enableHostServices {
 		taskexecutor.RegisterTaskType(proto.Backfill,
 			func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
 				return newBackfillDistExecutor(ctx, task, param, d)
@@ -957,14 +955,10 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 		}
 	}
 
-	if !d.thinMode {
-		variable.RegisterStatistics(d)
-	}
-
 	metrics.DDLCounter.WithLabelValues(metrics.CreateDDLInstance).Inc()
-
-	// Start some background routine to manage TiFlash replica.
-	if !d.thinMode {
+	if d.enableHostServices {
+		variable.RegisterStatistics(d)
+		d.registeredGlobalStats = true
 		d.wg.Run(d.PollTiFlashRoutine)
 	}
 
@@ -974,7 +968,7 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 			zap.Error(err))
 	} else {
 		ok := ingest.InitGlobalLightningEnv(ingestDataDir)
-		if ok && !d.thinMode {
+		if ok && d.enableHostServices {
 			d.wg.Run(func() {
 				d.CleanUpTempDirLoop(d.ctx, ingestDataDir)
 			})
@@ -1209,7 +1203,7 @@ func (d *ddl) close() {
 	if d.sessPool != nil {
 		d.sessPool.Close()
 	}
-	if !d.thinMode {
+	if d.registeredGlobalStats {
 		variable.UnregisterStatistics(d)
 	}
 

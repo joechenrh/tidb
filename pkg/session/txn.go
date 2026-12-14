@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -78,7 +79,7 @@ type LazyTxn struct {
 
 	// commit ts of the last successful transaction, to ensure ordering of TS
 	lastCommitTS uint64
-	keyspaceName string
+	recorder     *txninfo.TrxHistoryRecorder
 }
 
 // GetTableInfo returns the cached index name.
@@ -91,12 +92,10 @@ func (txn *LazyTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 	txn.Transaction.CacheTableInfo(id, info)
 }
 
-func (txn *LazyTxn) init(keyspaceName string) {
-	txn.keyspaceName = keyspaceName
-	txn.mu.Lock()
-	defer txn.mu.Unlock()
-	txn.mu.TxnInfo = txninfo.TxnInfo{
-		KeyspaceName: keyspaceName,
+func (txn *LazyTxn) init(dom *domain.Domain) {
+	txn.recorder = &txninfo.Recorder
+	if dom != nil && dom.TrxHistoryRecorder() != nil {
+		txn.recorder = dom.TrxHistoryRecorder()
 	}
 }
 
@@ -190,11 +189,9 @@ func (txn *LazyTxn) resetTxnInfo(
 		txninfo.TxnDurationHistogram(lastState, hasLockLbl).Observe(time.Since(txn.mu.TxnInfo.LastStateChangeTime).Seconds())
 	}
 	if txn.mu.TxnInfo.StartTS != 0 {
-		txninfo.Recorder.OnTrxEnd(&txn.mu.TxnInfo)
+		txn.recorder.OnTrxEnd(&txn.mu.TxnInfo)
 	}
-	txn.mu.TxnInfo = txninfo.TxnInfo{
-		KeyspaceName: txn.keyspaceName,
-	}
+	txn.mu.TxnInfo = txninfo.TxnInfo{}
 	txn.mu.TxnInfo.StartTS = startTS
 	txn.mu.TxnInfo.State = state
 	txninfo.TxnStatusEnteringCounter(state).Inc()
@@ -360,11 +357,9 @@ func (txn *LazyTxn) changeToInvalid() {
 	lastStateChangeTime := txn.mu.TxnInfo.LastStateChangeTime
 	hasLock := !txn.mu.TxnInfo.BlockStartTime.IsZero()
 	if txn.mu.TxnInfo.StartTS != 0 {
-		txninfo.Recorder.OnTrxEnd(&txn.mu.TxnInfo)
+		txn.recorder.OnTrxEnd(&txn.mu.TxnInfo)
 	}
-	txn.mu.TxnInfo = txninfo.TxnInfo{
-		KeyspaceName: txn.keyspaceName,
-	}
+	txn.mu.TxnInfo = txninfo.TxnInfo{}
 	txn.mu.Unlock()
 	if !lastStateChangeTime.IsZero() {
 		txninfo.TxnDurationHistogram(lastState, hasLock).Observe(time.Since(lastStateChangeTime).Seconds())

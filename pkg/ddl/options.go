@@ -31,16 +31,16 @@ type Option func(*Options)
 
 // Options represents all the options of the DDL module needs
 type Options struct {
-	EtcdCli           *clientv3.Client
-	Store             kv.Storage
-	AutoIDClient      *autoid.ClientDiscover
-	InfoCache         *infoschema.InfoCache
-	Lease             time.Duration
-	SchemaLoader      SchemaLoader
-	EventPublishStore notifier.Store
-	ExtWorkloadMgr    extworkload.Manager
-	ThinMode          bool
-	KeyspaceVars      *vardef.KeyspaceVars
+	EtcdCli             *clientv3.Client
+	Store               kv.Storage
+	AutoIDClient        *autoid.ClientDiscover
+	InfoCache           *infoschema.InfoCache
+	Lease               time.Duration
+	SchemaLoader        SchemaLoader
+	EventPublishStore   notifier.Store
+	ExtWorkloadMgr      extworkload.Manager
+	DisableHostServices bool
+	KeyspaceVars        *vardef.KeyspaceVars
 }
 
 // WithEtcdClient specifies the `clientv3.Client` of DDL used to request the etcd service
@@ -99,11 +99,10 @@ func WithExternalWorkloadManager(manager extworkload.Manager) Option {
 	}
 }
 
-// WithThinMode configures DDL for a lightweight tenant Domain inside a
-// multi-keyspace pool (avoiding global DXF/variable callback registrations).
-func WithThinMode(thin bool) Option {
+// WithoutHostServices skips process-wide registrations and maintenance loops.
+func WithoutHostServices() Option {
 	return func(options *Options) {
-		options.ThinMode = thin
+		options.DisableHostServices = true
 	}
 }
 

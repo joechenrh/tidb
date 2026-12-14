@@ -33,9 +33,12 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
+	tikvcfg "github.com/tikv/client-go/v2/config"
 	"go.uber.org/zap"
 )
 
@@ -237,10 +240,13 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
 // co-hosted keyspace runtimes.
 type Manager struct {
-	cfg            Config
-	hydrateFn      HydrateFunc
-	closeRuntimeFn CloseRuntimeFunc
-	onHydrateFn    func(keyspace string, dom *domain.Domain)
+	cfg               Config
+	hydrateFn         HydrateFunc
+	closeRuntimeFn    CloseRuntimeFunc
+	sessionMgrFactory func(string, *domain.Domain) sessmgr.Manager
+	etcdPool          *kvstore.EtcdPool
+	transportMu       sync.Mutex
+	transport         *driver.ClusterTransport
 
 	mu        sync.Mutex
 	closed    bool
@@ -277,7 +283,9 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 		ctx:       ctx,
 		cancel:    cancel,
 	}
-	m.hydrateFn = m.defaultHydrate
+	if cfg.SharedTransport {
+		m.etcdPool = kvstore.NewEtcdPool()
+	}
 	m.closeRuntimeFn = m.defaultCloseRuntime
 	for _, opt := range opts {
 		opt(m)
@@ -289,37 +297,61 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	return m
 }
 
-func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
-	cfg := config.GetGlobalConfig()
-	v := url.Values{}
-	v.Set("keyspaceName", ks)
-	if cfg.Store == config.StoreTypeTiKV {
-		// Multi-keyspace frontend nodes delegate GC to external workers.
-		v.Set("disableGC", "true")
-		if m.cfg.SharedTransport {
-			v.Set("sharedTransport", "true")
-		}
+func (m *Manager) clusterTransport(path string) (*driver.ClusterTransport, error) {
+	m.transportMu.Lock()
+	defer m.transportMu.Unlock()
+	if m.transport != nil {
+		return m.transport, nil
 	}
-	fullPath := fmt.Sprintf("%s://%s?%s", cfg.Store, cfg.Path, v.Encode())
+	addrs, _, _, err := tikvcfg.ParsePath("tikv://" + path)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := driver.NewClusterTransport(addrs, tikvcfg.GetGlobalConfig().Security)
+	if err != nil {
+		return nil, err
+	}
+	m.transport = tr
+	return tr, nil
+}
 
-	store, err := kvstore.New(fullPath)
+func (m *Manager) openStore(cfg *config.Config, ks string) (kv.Storage, error) {
+	if cfg.Store == config.StoreTypeTiKV && m.cfg.SharedTransport {
+		tr, err := m.clusterTransport(cfg.Path)
+		if err != nil {
+			return nil, err
+		}
+		return tr.OpenKeyspaceStore(ks)
+	}
+	v := url.Values{"keyspaceName": {ks}}
+	if cfg.Store == config.StoreTypeTiKV {
+		v.Set("disableGC", "true")
+	}
+	return kvstore.New(fmt.Sprintf("%s://%s?%s", cfg.Store, cfg.Path, v.Encode()))
+}
+
+func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*domain.Domain) sessmgr.Manager) (kv.Storage, *domain.Domain, error) {
+	cfg := config.GetGlobalConfig()
+	store, err := m.openStore(cfg, ks)
 	if err != nil {
 		return nil, nil, errors.Trace(err)
 	}
-	initStoreExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	if m.cfg.RunDDL {
-		if err := ddl.StartOwnerManager(m.ctx, store); err != nil {
-			closeStoreExternalWorkloadManager(store)
+		if err := ddl.StartOwnerManagerWithEtcdPool(m.ctx, store, m.etcdPool); err != nil {
 			_ = store.Close()
 			return nil, nil, errors.Trace(err)
 		}
 	}
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, store, m.cfg.RunDDL, m.cfg.LazyDDL)
+	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
+	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, session.ThinBootstrapOptions{
+		RunDDL: m.cfg.RunDDL, LazyDDL: m.cfg.LazyDDL,
+		ExtWorkloadMgr: extMgr, EtcdPool: m.etcdPool, SessionMgrFactory: factory,
+	})
 	if err != nil {
 		if m.cfg.RunDDL {
 			ddl.CloseOwnerManager(store)
 		}
-		closeStoreExternalWorkloadManager(store)
+		closeExternalWorkloadManager(store, extMgr)
 		_ = store.Close()
 		return nil, nil, errors.Trace(err)
 	}
@@ -329,11 +361,11 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string) (kv.Storage, *d
 func (m *Manager) defaultCloseRuntime(store kv.Storage, dom *domain.Domain) {
 	if dom != nil {
 		dom.Close()
+		closeExternalWorkloadManager(store, dom.GetExternalWorkloadManager())
 	}
 	if m.cfg.RunDDL && store != nil {
 		ddl.CloseOwnerManager(store)
 	}
-	closeStoreExternalWorkloadManager(store)
 	if store != nil {
 		if err := store.Close(); err != nil {
 			logutil.BgLogger().Warn("failed to close evicted keyspace store",
@@ -343,32 +375,30 @@ func (m *Manager) defaultCloseRuntime(store kv.Storage, dom *domain.Domain) {
 	}
 }
 
-func initStoreExternalWorkloadManager(ctx context.Context, store kv.Storage, cfg config.ExternalWorkload) {
+func newExternalWorkloadManager(ctx context.Context, store kv.Storage, cfg config.ExternalWorkload) extworkload.Manager {
 	if !deploymode.IsStarter() || !cfg.Enable {
-		return
+		return nil
 	}
 	meta := store.GetCodec().GetKeyspaceMeta()
 	if meta == nil {
 		logutil.BgLogger().Warn("external workload controller enabled but keyspace meta is unavailable; continuing without external workload coordination",
 			zap.String("keyspace", store.GetKeyspace()))
-		return
+		return nil
 	}
 	mgr, err := extworkload.NewManager(ctx, meta, cfg)
 	if err != nil {
 		logutil.BgLogger().Warn("failed to initialize external workload manager for keyspace; continuing without external workload coordination",
 			zap.String("keyspace", store.GetKeyspace()),
 			zap.Error(err))
-		return
+		return nil
 	}
-	extworkload.SetManagerForStore(store, mgr)
+	return mgr
 }
 
-func closeStoreExternalWorkloadManager(store kv.Storage) {
-	mgr := extworkload.GetManagerFromStore(store)
+func closeExternalWorkloadManager(store kv.Storage, mgr extworkload.Manager) {
 	if mgr == nil {
 		return
 	}
-	extworkload.SetManagerForStore(store, nil)
 	if err := mgr.Close(); err != nil {
 		logutil.BgLogger().Warn("failed to close keyspace external workload manager",
 			zap.String("keyspace", store.GetKeyspace()),
@@ -445,6 +475,7 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 		call := &hydrateCall{done: make(chan struct{})}
 		m.hydrating[keyspaceName] = call
 		m.wg.Add(1)
+		sessionFactory := m.sessionMgrFactory
 		m.mu.Unlock()
 
 		// Hydrate on m.ctx in a detached goroutine so one canceled caller
@@ -456,16 +487,20 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			}
 			hydrateCtx, cancelHydrate := context.WithTimeout(m.ctx, defaultHydrationTimeout)
 			start := time.Now()
-			store, dom, err := m.hydrateFn(hydrateCtx, keyspaceName)
+			var store kv.Storage
+			var dom *domain.Domain
+			var err error
+			if m.hydrateFn != nil {
+				store, dom, err = m.hydrateFn(hydrateCtx, keyspaceName)
+			} else {
+				var factory func(*domain.Domain) sessmgr.Manager
+				if sessionFactory != nil {
+					factory = func(dom *domain.Domain) sessmgr.Manager { return sessionFactory(keyspaceName, dom) }
+				}
+				store, dom, err = m.defaultHydrate(hydrateCtx, keyspaceName, factory)
+			}
 			cancelHydrate()
 			elapsed := time.Since(start)
-
-			m.mu.Lock()
-			hook := m.onHydrateFn
-			m.mu.Unlock()
-			if err == nil && hook != nil && dom != nil {
-				hook(keyspaceName, dom)
-			}
 
 			m.mu.Lock()
 			delete(m.hydrating, keyspaceName)
@@ -483,6 +518,9 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 				return
 			}
 
+			if m.sessionMgrFactory != nil && (sessionFactory == nil || m.hydrateFn != nil) {
+				dom.InfoSyncer().SetSessionManager(m.sessionMgrFactory(keyspaceName, dom))
+			}
 			m.entries[keyspaceName] = newRuntimeEntry(keyspaceName, store, dom, time.Now(), elapsed)
 			m.totalHydrations.Add(1)
 			close(call.done)
@@ -667,26 +705,15 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 	return snap
 }
 
-// SetOnHydrateHook registers a callback invoked whenever a keyspace Domain is
-// hydrated (and immediately for any runtimes already hydrated).
-func (m *Manager) SetOnHydrateHook(fn func(keyspace string, dom *domain.Domain)) {
-	type pair struct {
-		ks  string
-		dom *domain.Domain
-	}
+// SetSessionManagerFactory binds tenant-scoped managers before serving connections,
+// including domains warmed before the server was created.
+func (m *Manager) SetSessionManagerFactory(fn func(string, *domain.Domain) sessmgr.Manager) {
 	m.mu.Lock()
-	m.onHydrateFn = fn
-	var existing []pair
-	if fn != nil {
-		for ks, e := range m.entries {
-			if dom := e.domain(); dom != nil {
-				existing = append(existing, pair{ks: ks, dom: dom})
-			}
-		}
-	}
-	m.mu.Unlock()
-	for _, p := range existing {
-		fn(p.ks, p.dom)
+	defer m.mu.Unlock()
+	m.sessionMgrFactory = fn
+	for ks, e := range m.entries {
+		dom := e.domain()
+		dom.InfoSyncer().SetSessionManager(fn(ks, dom))
 	}
 }
 
@@ -759,5 +786,11 @@ func (m *Manager) Close() {
 
 	for _, e := range toClose {
 		e.close(m.closeRuntimeFn)
+	}
+	if m.etcdPool != nil {
+		m.etcdPool.Close()
+	}
+	if m.transport != nil {
+		m.transport.Close()
 	}
 }

@@ -25,7 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 )
 
-// stmtSummaryByDigestEvicted contents digests evicted from stmtSummaryByDigestMap
+// stmtSummaryByDigestEvicted contents digests evicted from StmtSummaryMap
 type stmtSummaryByDigestEvicted struct {
 	sync.Mutex
 	// record evicted data in intervals
@@ -226,19 +226,9 @@ func evictedCountToDatum(beginTime, endTime, count int64) []types.Datum {
 	return datum
 }
 
-func (ssMap *stmtSummaryByDigestMap) ToEvictedCountDatum() [][]types.Datum {
+// ToEvictedCountDatum returns eviction counts by summary interval.
+func (ssMap *StmtSummaryMap) ToEvictedCountDatum() [][]types.Datum {
 	return ssMap.other.ToEvictedCountDatum()
-}
-
-// ToEvictedCountDatumForKeyspace converts evicted counts for the given keyspace to Datum rows.
-func (ssMap *stmtSummaryByDigestMap) ToEvictedCountDatumForKeyspace(keyspaceName string) [][]types.Datum {
-	ssMap.Lock()
-	ssbde := ssMap.otherByKS[keyspaceName]
-	ssMap.Unlock()
-	if ssbde == nil {
-		return nil
-	}
-	return ssbde.ToEvictedCountDatum()
 }
 
 func (ssbde *stmtSummaryByDigestEvicted) collectHistorySummaries(historySize int) []*stmtSummaryByDigestEvictedElement {

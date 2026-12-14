@@ -312,7 +312,13 @@ func redactAPIKey(value string) string {
 }
 
 func notifyExternalWorkloadGCLifeTime(ctx context.Context, sctx sessionctx.Context, setValue string) {
-	mgr := extworkload.GetManagerFromStore(sctx.GetStore())
+	var mgr extworkload.Manager
+	if dom := domain.GetDomain(sctx); dom != nil {
+		mgr = dom.GetExternalWorkloadManager()
+	}
+	if mgr == nil {
+		mgr = extworkload.GetManagerFromStore(sctx.GetStore())
+	}
 	if !extworkload.IsEnabled(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
 		return
 	}

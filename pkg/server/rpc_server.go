@@ -32,8 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extension"
-	"github.com/pingcap/tidb/pkg/privilege"
-	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
@@ -258,8 +256,6 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 		return nil, nil, err
 	}
 	is := dom.InfoSchema()
-	pm := privileges.NewUserPrivileges(dom.PrivilegeHandle(), extensions)
-	privilege.BindPrivilegeManager(se, pm)
 	vars := se.GetSessionVars()
 	vars.TxnCtx.InfoSchema = is
 	// This is for disable parallel hash agg.

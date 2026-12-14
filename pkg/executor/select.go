@@ -352,7 +352,7 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 	}
 
 	ksBytes := kv.KeyspaceBytes(sctx.GetStore())
-	ksName := kv.KeyspaceName(sctx.GetStore())
+	history := deadlockHistory(sctx)
 	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
 		if req == nil {
 			return nil
@@ -379,14 +379,19 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 		if deadlock.IsRetryable && !cfg.PessimisticTxn.DeadlockHistoryCollectRetryable {
 			return
 		}
-		rec := deadlockhistory.ErrDeadlockToDeadlockRecord(deadlock)
-		rec.KeyspaceName = ksName
-		deadlockhistory.GlobalDeadlockHistory.Push(rec)
+		history.Push(deadlockhistory.ErrDeadlockToDeadlockRecord(deadlock))
 	}
 	if lockCtx.ForUpdateTS > 0 && seVars.AssertionLevel != variable.AssertionLevelOff {
 		lockCtx.InitCheckExistence(numKeys)
 	}
 	return lockCtx, nil
+}
+
+func deadlockHistory(sctx sessionctx.Context) *deadlockhistory.DeadlockHistory {
+	if dom := domain.GetDomain(sctx); dom != nil && dom.DeadlockHistory() != nil {
+		return dom.DeadlockHistory()
+	}
+	return deadlockhistory.GlobalDeadlockHistory
 }
 
 // doLockKeys is the main entry for pessimistic lock keys

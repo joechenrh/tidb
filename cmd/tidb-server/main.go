@@ -696,7 +696,10 @@ func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.D
 		return nil, nil, nil, err
 	}
 	session.InitializeExternalWorkloadGCV2(context.Background(), storage, dom, externalWorkloadManager)
-	externalWorkloadManager = extworkload.GetManagerFromStore(storage)
+	externalWorkloadManager = dom.GetExternalWorkloadManager()
+	if externalWorkloadManager == nil {
+		extworkload.SetManagerForStore(storage, nil)
+	}
 	return storage, dom, externalWorkloadManager, nil
 }
 

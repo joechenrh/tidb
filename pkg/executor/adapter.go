@@ -2374,7 +2374,18 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	// Internal SQLs must also be recorded to keep the consistency of `PrevStmt` and `PrevStmtDigest`.
 	// If this SQL is under `explain explore {SQL}`, we still want to record them in stmt summary.
 	isInternalSQL := (sessVars.InRestrictedSQL || len(userString) == 0) && !sessVars.InExplainExplore
-	if !stmtsummaryv2.Enabled() || (isInternalSQL && !stmtsummaryv2.EnabledInternal()) {
+	var addStatement func(*stmtsummary.StmtExecInfo)
+	var enabled bool
+	if config.GetGlobalConfig().Instance.StmtSummaryEnablePersistent {
+		summary := stmtsummaryv2.GlobalStmtSummary
+		enabled = summary.Enabled() && (!isInternalSQL || summary.EnableInternalQuery())
+		addStatement = summary.Add
+	} else {
+		summary := stmtSummaryMap(a.Ctx)
+		enabled = summary.Enabled() && (!isInternalSQL || summary.EnabledInternal())
+		addStatement = summary.AddStatement
+	}
+	if !enabled {
 		sessVars.SetPrevStmtDigest("")
 		return
 	}
@@ -2474,7 +2485,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	}
 	stmtExecInfo.MemArbitration = stmtCtx.MemTracker.MemArbitration().Seconds()
 
-	stmtsummaryv2.Add(stmtExecInfo)
+	addStatement(stmtExecInfo)
 }
 
 // GetOriginalSQL implements StmtExecLazyInfo interface.

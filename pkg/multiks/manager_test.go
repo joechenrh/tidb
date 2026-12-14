@@ -224,7 +224,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 			mu.Lock()
 			st := stores[ks]
 			mu.Unlock()
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
+			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -238,9 +238,10 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	)
 	defer mgr.Close()
 
-	execSQL := func(st kv.Storage, sql string) [][]string {
-		se, err := session.CreateSession(st)
+	execSQL := func(h *Handle, sql string) [][]string {
+		se, err := session.CreateSessionWithDomain(h.Store(), h.Domain())
 		require.NoError(t, err)
+		require.Same(t, h.Domain(), domain.GetDomain(se))
 		defer se.Close()
 		rss, err := se.Execute(context.Background(), sql)
 		require.NoError(t, err)
@@ -274,16 +275,16 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	require.NoError(t, err)
 
 	// Both create identically named databases and tables with different secrets.
-	execSQL(ha.Store(), "CREATE DATABASE app")
-	execSQL(ha.Store(), "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
-	execSQL(ha.Store(), "INSERT INTO app.memories VALUES (1, 'alpha-only')")
+	execSQL(ha, "CREATE DATABASE app")
+	execSQL(ha, "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
+	execSQL(ha, "INSERT INTO app.memories VALUES (1, 'alpha-only')")
 
-	execSQL(hb.Store(), "CREATE DATABASE app")
-	execSQL(hb.Store(), "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
-	execSQL(hb.Store(), "INSERT INTO app.memories VALUES (1, 'beta-only')")
+	execSQL(hb, "CREATE DATABASE app")
+	execSQL(hb, "CREATE TABLE app.memories (id INT PRIMARY KEY, secret VARCHAR(64))")
+	execSQL(hb, "INSERT INTO app.memories VALUES (1, 'beta-only')")
 
-	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha.Store(), "SELECT secret FROM app.memories"))
-	require.Equal(t, [][]string{{"beta-only"}}, execSQL(hb.Store(), "SELECT secret FROM app.memories"))
+	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha, "SELECT secret FROM app.memories"))
+	require.Equal(t, [][]string{{"beta-only"}}, execSQL(hb, "SELECT secret FROM app.memories"))
 
 	// Evict both runtimes and verify clean re-hydration with data intact.
 	ha.Release()
@@ -294,7 +295,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	ha2, err := mgr.Acquire(context.Background(), "ks_a")
 	require.NoError(t, err)
 	defer ha2.Release()
-	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha2.Store(), "SELECT secret FROM app.memories"))
+	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha2, "SELECT secret FROM app.memories"))
 }
 
 func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
@@ -309,14 +310,14 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
 	// Before any DDL runs, DDL workers must stay dormant.
 	require.Equal(t, "dormant", dom.ThinDDLState(), "lazy DDL must stay dormant before first DDL statement")
 
-	se, err := session.CreateSession(st)
+	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	defer se.Close()
 
@@ -369,7 +370,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 
 	// 1. Per-keyspace concurrency admission control blocks above limit and respects ctx timeout.
@@ -399,7 +400,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	ksTracker.Consume(-(2 << 20))
 
 	// 3. Create table, seed skewed rows, run ANALYZE TABLE, then evict & re-hydrate to test Lazy Stats on cold start.
-	se, err := session.CreateSession(st)
+	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.orders (id INT PRIMARY KEY, cust_id INT, status VARCHAR(16), amount INT, KEY idx_cust(cust_id), KEY idx_status(status))")
 	require.NoError(t, err)
@@ -411,7 +412,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	dom.Close()
 
 	// Re-hydrate cold thin domain: stats cache starts completely empty (0 TiKV reads on cold wake).
-	dom2, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st, true, true)
+	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom2.Close()
 
@@ -423,7 +424,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 
 	// Running EXPLAIN on a selective indexed predicate triggers lazy on-demand single-table stats load
 	// and produces real cardinality (estRows=2.00) instead of pseudo stats (10.00).
-	se2, err := session.CreateSession(st)
+	se2, err := session.CreateSessionWithDomain(st, dom2)
 	require.NoError(t, err)
 	defer se2.Close()
 	rss, err := se2.Execute(context.Background(), "EXPLAIN SELECT id, amount FROM test.orders WHERE status = 'vip'")

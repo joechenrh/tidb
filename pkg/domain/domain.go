@@ -85,6 +85,7 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/syssession"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
@@ -102,6 +103,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/cpu"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/pingcap/tidb/pkg/util/etcd"
@@ -116,6 +118,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/pingcap/tidb/pkg/workloadlearning"
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
@@ -228,6 +231,7 @@ type Domain struct {
 	connIDAllocator      globalconn.Allocator
 
 	onClose            func()
+	closeHooks         []func()
 	sysExecutorFactory func(*Domain) (pools.Resource, error)
 
 	sysProcesses SysProcesses
@@ -253,6 +257,7 @@ type Domain struct {
 	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
 	// per-tenant background loops, non-clobbering infosync).
 	thinMode             bool
+	etcdPool             *kvstore.EtcdPool
 	ksVars               *vardef.KeyspaceVars
 	thinDDLRunEnabled    bool
 	thinDDLMu            sync.Mutex
@@ -270,7 +275,9 @@ type Domain struct {
 	thinStatsAttempted   map[int64]time.Time
 	thinStatsLoading     map[int64]chan struct{}
 	thinStatsItemAttempt map[string]time.Time
-	thinPlanCacheCleanup func()
+	stmtSummary          *stmtsummary.StmtSummaryMap
+	deadlockHistory      *deadlockhistory.DeadlockHistory
+	trxHistoryRecorder   *txninfo.TrxHistoryRecorder
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -514,6 +521,11 @@ func (do *Domain) isClose() bool {
 	return false
 }
 
+// Hooks are installed during initialization and released in reverse order.
+func (do *Domain) addCloseHook(fn func()) {
+	do.closeHooks = append(do.closeHooks, fn)
+}
+
 // Close closes the Domain and release its resource.
 func (do *Domain) Close() {
 	if do == nil {
@@ -573,9 +585,6 @@ func (do *Domain) Close() {
 		do.info.ServerInfoSyncer().RemoveServerInfo()
 		do.info.RemoveMinStartTS()
 		do.info.ServerInfoSyncer().RemoveTopologyInfo()
-		if do.thinMode {
-			infosync.RemoveKeyspaceInfoSyncer(do.store.GetKeyspace(), do.info)
-		}
 	}
 	if do.unprefixedEtcdCli != nil {
 		if err := do.unprefixedEtcdCli.Close(); err != nil && !errors.ErrorEqual(err, context.Canceled) {
@@ -589,16 +598,11 @@ func (do *Domain) Close() {
 	}
 
 	do.sysSessionPool.Close()
-	do.dxfSessionPool.Close()
-	if !do.thinMode {
-		variable.UnregisterStatistics(do.BindingHandle())
-	} else {
-		if do.thinPlanCacheCleanup != nil {
-			do.thinPlanCacheCleanup()
-		}
-		if bh := do.BindingHandle(); bh != nil {
-			bh.Close()
-		}
+	if do.dxfSessionPool != nil {
+		do.dxfSessionPool.Close()
+	}
+	for i := len(do.closeHooks) - 1; i >= 0; i-- {
+		do.closeHooks[i]()
 	}
 	if do.onClose != nil {
 		do.onClose()
@@ -632,13 +636,16 @@ func NewDomain(store kv.Storage, schemaLease time.Duration, statsLease time.Dura
 // per-tenant global singleton clobbering).
 func NewThinDomain(
 	store kv.Storage,
+	etcdPool *kvstore.EtcdPool,
 	schemaLease time.Duration,
 	factory pools.Factory,
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
-	return newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, true, serverInfoSyncerOptions...)
+	d := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, true, serverInfoSyncerOptions...)
+	d.etcdPool = etcdPool
+	return d
 }
 
 // NewDomainWithEtcdClient creates a new domain with etcd client. Should not create multiple domains for the same store.
@@ -670,30 +677,26 @@ func newDomainImpl(
 ) *Domain {
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
 	sysPoolSize := systemSessionPoolSize
-	dxfPoolSize := dxfSessionPoolSize
 	ksVars := vardef.DefaultKeyspaceVars()
 	infoCacheLimit := int(ksVars.SchemaVersionCacheLimit.Load())
 	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
 	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
 	if thinMode {
 		sysPoolSize = thinSystemSessionPoolSize
-		dxfPoolSize = 1
 		ksVars = vardef.NewKeyspaceVars()
 		infoCacheLimit = thinInfoCacheLimit
 		topNSlow = 0
 		recentSlow = 0
 	}
 	do := &Domain{
-		store:             store,
-		exit:              make(chan struct{}),
-		sysSessionPool:    createInternalSessionPool(sysPoolSize, factory),
-		dxfSessionPool:    createInternalSessionPool(dxfPoolSize, factory),
-		statsLease:        statsLease,
-		schemaLease:       schemaLease,
-		slowQuery:         newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
-		dumpFileGcChecker: &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}},
-		thinMode:          thinMode,
-		ksVars:            ksVars,
+		store:          store,
+		exit:           make(chan struct{}),
+		sysSessionPool: createInternalSessionPool(sysPoolSize, factory),
+		statsLease:     statsLease,
+		schemaLease:    schemaLease,
+		slowQuery:      newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
+		thinMode:       thinMode,
+		ksVars:         ksVars,
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
 		serverInfoSyncerOptions:  serverInfoSyncerOptions,
@@ -714,7 +717,11 @@ func newDomainImpl(
 	do.infoCache = infoschema.NewCache(do.store, infoCacheLimit)
 	do.stopAutoAnalyze.Store(false)
 	do.wg = util.NewWaitGroupEnhancedWrapper("domain", do.exit, config.GetGlobalConfig().TiDBEnableExitCheck)
-	if !do.thinMode {
+	if do.thinMode {
+		do.initThinDiagnostics()
+	} else {
+		do.dxfSessionPool = createInternalSessionPool(dxfSessionPoolSize, factory)
+		do.dumpFileGcChecker = &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}}
 		do.expensiveQueryHandle = expensivequery.NewExpensiveQueryHandle(do.exit)
 		do.memoryUsageAlarmHandle = memoryusagealarm.NewMemoryUsageAlarmHandle(do.exit,
 			&memoryusagealarm.TiDBConfigProvider{})
@@ -778,8 +785,8 @@ func (do *Domain) Init(
 		return errors.Trace(err)
 	}
 	if len(addrs) > 0 {
-		if do.thinMode && config.GetGlobalConfig().MultiKeyspace.SharedTransport {
-			cli, unprefixedCli, err2 := kvstore.AcquireSharedEtcdCli(do.store)
+		if do.etcdPool != nil {
+			cli, unprefixedCli, err2 := do.etcdPool.Acquire(do.store)
 			if err2 != nil {
 				return errors.Trace(err2)
 			}
@@ -840,8 +847,7 @@ func (do *Domain) Init(
 
 	d := do.ddl
 	eBak := do.ddlExecutor
-	do.ddl, do.ddlExecutor = ddl.NewDDL(
-		ctx,
+	ddlOpts := []ddl.Option{
 		ddl.WithEtcdClient(do.etcdClient),
 		ddl.WithStore(do.store),
 		ddl.WithAutoIDClient(do.autoidClient),
@@ -850,9 +856,12 @@ func (do *Domain) Init(
 		ddl.WithSchemaLoader(do.isSyncer),
 		ddl.WithEventPublishStore(ddlNotifierStore),
 		ddl.WithExternalWorkloadManager(do.extWorkloadMgr),
-		ddl.WithThinMode(do.thinMode),
 		ddl.WithKeyspaceVars(do.KeyspaceVars()),
-	)
+	}
+	if do.thinMode {
+		ddlOpts = append(ddlOpts, ddl.WithoutHostServices())
+	}
+	do.ddl, do.ddlExecutor = ddl.NewDDL(ctx, ddlOpts...)
 
 	failpoint.Inject("MockReplaceDDL", func(val failpoint.Value) {
 		if val.(bool) {
@@ -872,9 +881,13 @@ func (do *Domain) Init(
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
 	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.thinMode
 	if do.thinMode {
-		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, do.store.GetKeyspace(), do.ddl.GetID(), do.ServerID,
+		ks := do.store.GetKeyspace()
+		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, ks, do.ddl.GetID(), do.ServerID,
 			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
 			do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
+		if err == nil {
+			do.addCloseHook(func() { infosync.RemoveKeyspaceInfoSyncer(ks, do.info) })
+		}
 	} else {
 		do.info, err = infosync.GlobalInfoSyncerInit(ctx, do.ddl.GetID(), do.ServerID,
 			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
@@ -985,32 +998,10 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	do.wg.Run(func() {
 		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
 	}, "infoSyncerKeeper")
-	if !do.thinMode {
-		do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
-		do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
-		if do.runawayManager != nil {
-			do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
-			do.wg.Run(do.runawayManager.RunawayWatchSyncLoop, "runawayWatchSyncLoop")
-		}
-		do.wg.Run(do.requestUnitsWriterLoop, "requestUnitsWriterLoop")
-		skipRegisterToDashboard := gCfg.SkipRegisterToDashboard
-		if !skipRegisterToDashboard {
-			do.wg.Run(func() {
-				do.info.ServerInfoSyncer().TopologySyncLoop(do.exit)
-			}, "topologySyncerKeeper")
-		}
-		pdCli := do.GetPDClient()
-		if pdCli != nil {
-			do.wg.Run(func() {
-				do.closestReplicaReadCheckLoop(do.ctx, pdCli)
-			}, "closestReplicaReadCheckLoop")
-		}
-
-		if startMode != ddl.BR {
-			err = do.initLogBackup(do.ctx, pdCli)
-			if err != nil {
-				return err
-			}
+	do.startHostServices()
+	if startMode != ddl.BR {
+		if err := do.initLogBackup(do.ctx, do.GetPDClient()); err != nil {
+			return err
 		}
 	}
 
@@ -1035,6 +1026,31 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	do.initInferenceProviders()
 
 	return nil
+}
+
+func (do *Domain) startHostServices() {
+	do.wg.Run(do.topNSlowQueryLoop, "topNSlowQueryLoop")
+	do.wg.Run(do.globalConfigSyncerKeeper, "globalConfigSyncerKeeper")
+	if do.runawayManager != nil {
+		do.wg.Run(do.runawayManager.RunawayRecordFlushLoop, "runawayRecordFlushLoop")
+		do.wg.Run(do.runawayManager.RunawayWatchSyncLoop, "runawayWatchSyncLoop")
+	}
+	do.wg.Run(do.requestUnitsWriterLoop, "requestUnitsWriterLoop")
+	if !config.GetGlobalConfig().SkipRegisterToDashboard {
+		do.wg.Run(func() {
+			do.info.ServerInfoSyncer().TopologySyncLoop(do.exit)
+		}, "topologySyncerKeeper")
+	}
+	pdCli := do.GetPDClient()
+	if pdCli != nil {
+		do.wg.Run(func() {
+			do.closestReplicaReadCheckLoop(do.ctx, pdCli)
+		}, "closestReplicaReadCheckLoop")
+	}
+	if do.planReplayerHandle != nil {
+		do.StartPlanReplayerHandle()
+		do.DumpFileGcCheckerLoop()
+	}
 }
 
 func (do *Domain) loadSysKSInfoSchema() error {
@@ -1120,8 +1136,8 @@ func (do *Domain) SetExternalWorkloadManager(manager extworkload.Manager) {
 	do.extWorkloadMgr = manager
 }
 
-// ExternalWorkloadManager returns the external workload manager for this domain.
-func (do *Domain) ExternalWorkloadManager() extworkload.Manager {
+// GetExternalWorkloadManager returns the external workload manager for this domain.
+func (do *Domain) GetExternalWorkloadManager() extworkload.Manager {
 	return do.extWorkloadMgr
 }
 
@@ -1799,8 +1815,14 @@ func (do *Domain) InitBindingHandle() error {
 
 // LoadBindingHandle loads existing bindings without starting binding maintenance.
 func (do *Domain) LoadBindingHandle() error {
-	do.bindHandle.Store(bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.thinMode))
-	return do.BindingHandle().LoadFromStorageToCache(true, false)
+	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.thinMode)
+	do.bindHandle.Store(bh)
+	if do.thinMode {
+		do.addCloseHook(bh.Close)
+	} else {
+		do.addCloseHook(func() { variable.UnregisterStatistics(bh) })
+	}
+	return bh.LoadFromStorageToCache(true, false)
 }
 
 // ThinStatistics returns the tenant-scoped SHOW STATUS providers owned by this

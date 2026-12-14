@@ -55,7 +55,7 @@ func readGaugeValue(t *testing.T, gauge prometheus.Gauge) float64 {
 }
 
 func TestSetUp(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	err := ssMap.SetEnabled(true)
 	require.NoError(t, err)
 	err = ssMap.SetRefreshInterval(1800)
@@ -70,7 +70,7 @@ const (
 
 // Test stmtSummaryByDigest.AddStatement.
 func TestAddStatement(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now + 60
 
@@ -808,7 +808,7 @@ func (a *mockLazyInfo) GetBindingSQLAndDigest() (s string, d string) {
 	return a.bindingSQL, a.bindingDigest
 }
 
-func newStmtSummaryReaderForTest(ssMap *stmtSummaryByDigestMap) *stmtSummaryReader {
+func newStmtSummaryReaderForTest(ssMap *StmtSummaryMap) *stmtSummaryReader {
 	columnNames := []string{
 		SummaryBeginTimeStr,
 		SummaryEndTimeStr,
@@ -920,7 +920,7 @@ func newStmtSummaryReaderForTest(ssMap *stmtSummaryByDigestMap) *stmtSummaryRead
 	return newStmtSummaryReaderWithColumnNamesForTest(ssMap, columnNames...)
 }
 
-func newStmtSummaryReaderWithColumnNamesForTest(ssMap *stmtSummaryByDigestMap, columnNames ...string) *stmtSummaryReader {
+func newStmtSummaryReaderWithColumnNamesForTest(ssMap *StmtSummaryMap, columnNames ...string) *stmtSummaryReader {
 	cols := make([]*model.ColumnInfo, len(columnNames))
 	for i := range columnNames {
 		cols[i] = &model.ColumnInfo{
@@ -1044,7 +1044,7 @@ func TestExecutionAverageColumnsUseExecCount(t *testing.T) {
 }
 
 func TestTableNamesSkipEmptyTables(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	stmtExecInfo := generateAnyExecInfo()
 	stmtExecInfo.StmtCtx.Tables = []stmtctx.TableEntry{
 		{DB: "db0"},
@@ -1067,7 +1067,7 @@ func TestTableNamesSkipEmptyTables(t *testing.T) {
 	}
 	allocs := testing.AllocsPerRun(1000, func() {
 		var summary stmtSummaryByDigest
-		summary.init(stmtExecInfo, 0, 0, 0)
+		summary.init(stmtExecInfo, ssMap.maxSQLLength())
 	})
 	require.LessOrEqual(t, allocs, float64(9))
 }
@@ -1085,13 +1085,13 @@ func BenchmarkStmtSummaryByDigestInitTableNames(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		var summary stmtSummaryByDigest
-		summary.init(stmtExecInfo, 0, 0, 0)
+		summary.init(stmtExecInfo, StmtSummaryByDigestMap.maxSQLLength())
 	}
 }
 
 // Test stmtSummaryByDigest.ToDatum.
 func TestToDatum(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1202,7 +1202,7 @@ func TestToDatum(t *testing.T) {
 }
 
 func TestToDatumIAColumns(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now + 60
 
@@ -1242,7 +1242,7 @@ func TestToDatumIAColumns(t *testing.T) {
 }
 
 func TestToDatumIAColumnsChunkRoundTrip(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now + 60
 
@@ -1296,7 +1296,7 @@ func TestToDatumIAColumnsChunkRoundTrip(t *testing.T) {
 
 // Regression test for issue #69913.
 func TestCurrentRowsExcludePreviousIntervalEvictedOther(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	require.NoError(t, ssMap.SetMaxStmtCount(10))
 
 	interval := ssMap.refreshInterval()
@@ -1330,7 +1330,7 @@ func TestCurrentRowsExcludePreviousIntervalEvictedOther(t *testing.T) {
 
 // Regression test for issue #69913.
 func TestDisablingInternalQueryPreservesLRUOrder(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	const capacity = 20
 	require.NoError(t, ssMap.SetMaxStmtCount(capacity))
 	require.NoError(t, ssMap.SetEnabledInternalQuery(true))
@@ -1421,7 +1421,7 @@ func TestDisablingInternalQueryPreservesLRUOrder(t *testing.T) {
 
 // Test AddStatement and ToDatum parallel.
 func TestAddStatementParallel(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1458,7 +1458,7 @@ func TestAddStatementParallel(t *testing.T) {
 
 // Test max number of statement count.
 func TestMaxStmtCount(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1513,7 +1513,7 @@ func TestMaxStmtCount(t *testing.T) {
 
 // Test max length of normalized and sample SQL.
 func TestMaxSQLLength(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1522,7 +1522,8 @@ func TestMaxSQLLength(t *testing.T) {
 	maxSQLLength := ssMap.maxSQLLength()
 	require.Equal(t, 32768, maxSQLLength)
 
-	// Create a long SQL
+	maxSQLLength = 100
+	require.NoError(t, ssMap.SetMaxSQLLength(maxSQLLength))
 	length := maxSQLLength * 10
 	str := strings.Repeat("a", length)
 
@@ -1542,7 +1543,6 @@ func TestMaxSQLLength(t *testing.T) {
 	ssElement := summary.history.Back().Value.(*stmtSummaryByDigestElement)
 	require.Equal(t, expectedSQL, ssElement.sampleSQL)
 
-	require.Nil(t, ssMap.SetMaxSQLLength(100))
 	require.Equal(t, 100, ssMap.maxSQLLength())
 	require.Nil(t, ssMap.SetMaxSQLLength(10))
 	require.Equal(t, 10, ssMap.maxSQLLength())
@@ -1554,7 +1554,7 @@ func TestFormatSQLClone(t *testing.T) {
 	base := strings.Repeat("x", 1024)
 	sub := base[100:200]
 
-	formatted := formatSQL(sub)
+	formatted := formatSQL(sub, len(sub))
 
 	require.Equal(t, sub, formatted)
 	// Verify that the formatted string is a true clone, not pointing to the same underlying data
@@ -1565,7 +1565,7 @@ func TestFormatSQLClone(t *testing.T) {
 
 // Test AddStatement and SetMaxStmtCount parallel.
 func TestSetMaxStmtCountParallel(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1611,7 +1611,7 @@ func TestSetMaxStmtCountParallel(t *testing.T) {
 }
 
 func TestStmtSummaryMetrics(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	require.NoError(t, ssMap.SetMaxStmtCount(2))
 	metrics.SetStmtSummaryWindowMetrics(metrics.StmtSummaryTypeV1, 0, 0)
 	t.Cleanup(func() {
@@ -1645,7 +1645,7 @@ func TestStmtSummaryMetrics(t *testing.T) {
 }
 
 func TestStmtSummaryMetricsAfterCapacityChange(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	require.NoError(t, ssMap.SetMaxStmtCount(3))
 	metrics.SetStmtSummaryWindowMetrics(metrics.StmtSummaryTypeV1, 0, 0)
 	t.Cleanup(func() {
@@ -1671,7 +1671,7 @@ func TestStmtSummaryMetricsAfterCapacityChange(t *testing.T) {
 
 // Test setting EnableStmtSummary to 0.
 func TestDisableStmtSummary(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 
 	err := ssMap.SetEnabled(false)
@@ -1728,7 +1728,7 @@ func TestDisableStmtSummary(t *testing.T) {
 
 // Test disable and enable statement summary concurrently with adding statements.
 func TestEnableSummaryParallel(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 
 	threads := 8
 	loops := 32
@@ -1778,7 +1778,7 @@ func TestFormatBackoffTypes(t *testing.T) {
 
 // Test refreshing current statement summary periodically.
 func TestRefreshCurrentSummary(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 
 	ssMap.beginTimeForCurInterval = now + 10
@@ -1814,7 +1814,7 @@ func TestRefreshCurrentSummary(t *testing.T) {
 
 // Test expiring statement summary to history.
 func TestSummaryHistory(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	err := ssMap.SetRefreshInterval(10)
 	require.NoError(t, err)
@@ -1889,7 +1889,7 @@ func TestSummaryHistory(t *testing.T) {
 }
 
 func TestHistoryClearAndResizeKeepsLatestIntervals(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	require.NoError(t, ssMap.SetRefreshInterval(10))
 	require.NoError(t, ssMap.SetHistorySize(10))
@@ -1919,7 +1919,7 @@ func TestHistoryClearAndResizeKeepsLatestIntervals(t *testing.T) {
 
 // Test summary when PrevSQL is not empty.
 func TestPrevSQL(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	// to disable expiration
 	ssMap.beginTimeForCurInterval = now + 60
@@ -1950,7 +1950,7 @@ func TestPrevSQL(t *testing.T) {
 }
 
 func TestEndTime(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now - 100
 
@@ -1994,7 +1994,7 @@ func TestEndTime(t *testing.T) {
 }
 
 func TestPointGet(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now - 100
 
@@ -2016,7 +2016,7 @@ func TestPointGet(t *testing.T) {
 }
 
 func TestAccessPrivilege(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 
 	loops := 32
 	stmtExecInfo1 := generateAnyExecInfo()
@@ -2087,7 +2087,7 @@ func TestAccessPrivilege(t *testing.T) {
 // splits the same digest into per-user rows and fills ssbd.user. The default
 // (flag OFF) keeps legacy behavior: one row per digest regardless of user.
 func TestAddStatementGroupByUser(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 
 	info1 := generateAnyExecInfo()
 	info1.User = "alice"
@@ -2186,7 +2186,7 @@ func (*mockLazyInfoPlanError) GetEncodedPlan() (string, string, any) {
 // cause a nil dereference panic. The statement summary should still record the
 // statement with a discarded plan marker.
 func TestAddStatementPlanEncodeError(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	now := time.Now().Unix()
 	ssMap.beginTimeForCurInterval = now + 60
 
@@ -2214,56 +2214,19 @@ func TestAddStatementPlanEncodeError(t *testing.T) {
 }
 
 func TestStmtSummaryKeyspaceIsolation(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
-	now := time.Now().Unix()
-	ssMap.beginTimeForCurInterval = now + 60
+	a, b := NewStmtSummaryMap(), NewStmtSummaryMap()
+	b.beginTimeForCurInterval = time.Now().Unix() + b.refreshInterval()
+	sei := generateAnyExecInfo()
+	a.AddStatement(sei)
+	b.AddStatement(sei)
+	b.AddStatement(sei)
 
-	seiA := generateAnyExecInfo()
-	seiA.Digest = "shared_digest"
-	seiA.KeyspaceName = "ks_a"
-	seiA.User = "ks_a.user"
-	seiA.LazyInfo.(*mockLazyInfo).originalSQL = "select 'alpha'"
-	ssMap.AddStatement(seiA)
-
-	seiB := generateAnyExecInfo()
-	seiB.Digest = "shared_digest"
-	seiB.KeyspaceName = "ks_b"
-	seiB.User = "ks_b.user"
-	seiB.LazyInfo.(*mockLazyInfo).originalSQL = "select 'beta'"
-	ssMap.AddStatement(seiB)
-	ssMap.AddStatement(seiB)
-
-	require.Equal(t, 2, ssMap.summaryMap.Size())
-
-	readerA := newStmtSummaryReaderForTest(ssMap)
-	readerA.hasProcessPriv = true
-	readerA.SetKeyspaceFilter("ks_a")
-
-	readerB := newStmtSummaryReaderForTest(ssMap)
-	readerB.hasProcessPriv = true
-	readerB.SetKeyspaceFilter("ks_b")
-
-	// Current, History, and Cumulative must all isolate by keyspace even with PROCESS privilege.
-	rowsA := readerA.GetStmtSummaryCurrentRows()
-	require.Len(t, rowsA, 1)
-	rowsB := readerB.GetStmtSummaryCurrentRows()
-	require.Len(t, rowsB, 1)
-
-	require.Len(t, readerA.GetStmtSummaryHistoryRows(), 1)
-	require.Len(t, readerB.GetStmtSummaryHistoryRows(), 1)
-
-	cumReaderA := NewStmtSummaryReader(nil, true, []*model.ColumnInfo{{Name: ast.NewCIStr(DigestStr)}}, "", time.UTC)
-	cumReaderA.ssMap = ssMap
-	cumReaderA.SetKeyspaceFilter("ks_a")
-	require.Len(t, cumReaderA.GetStmtSummaryCumulativeRows(), 1)
-
-	cumReaderB := NewStmtSummaryReader(nil, true, []*model.ColumnInfo{{Name: ast.NewCIStr(DigestStr)}}, "", time.UTC)
-	cumReaderB.ssMap = ssMap
-	cumReaderB.SetKeyspaceFilter("ks_b")
-	require.Len(t, cumReaderB.GetStmtSummaryCumulativeRows(), 1)
-
-	// Unfiltered reader sees both.
-	readerAll := newStmtSummaryReaderForTest(ssMap)
-	readerAll.hasProcessPriv = true
-	require.Len(t, readerAll.GetStmtSummaryCurrentRows(), 2)
+	cols := []*model.ColumnInfo{{Name: ast.NewCIStr(ExecCountStr)}}
+	for i, ssMap := range []*StmtSummaryMap{a, b} {
+		reader := NewStmtSummaryReaderForMap(ssMap, nil, true, cols, "", time.UTC)
+		for _, rows := range [][][]types.Datum{reader.GetStmtSummaryCurrentRows(), reader.GetStmtSummaryHistoryRows(), reader.GetStmtSummaryCumulativeRows()} {
+			require.Len(t, rows, 1)
+			require.Equal(t, int64(i+1), rows[0][0].GetInt64())
+		}
+	}
 }

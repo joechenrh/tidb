@@ -521,11 +521,31 @@ func TestMemArbitratorSession(t *testing.T) {
 	require.Equal(t, memory.InvalidDigestID, buildMemArbitratorDigestID("", "db1"))
 }
 
+func TestThinSessionWithoutDomainMap(t *testing.T) {
+	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	defer store.Close()
+	for range 2 {
+		dom, err := BootstrapThinKeyspaceSession(context.Background(), store, ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		require.NoError(t, err)
+		se, err := CreateSessionWithDomain(store, dom)
+		require.NoError(t, err)
+		require.Same(t, dom, domain.GetDomain(se))
+		MustExec(t, se, "select 1")
+		se.Close()
+		domap.mu.Lock()
+		_, registered := domap.domains[store.UUID()]
+		domap.mu.Unlock()
+		dom.Close()
+		require.False(t, registered)
+	}
+}
+
 func TestAttachStatsCollectorForInternalSession(t *testing.T) {
 	store, dom := CreateStoreAndBootstrap(t)
 	defer func() { require.NoError(t, store.Close()) }()
 	defer dom.Close()
-	se, err := CreateSessionWithDomain(store, dom)
+	se, err := createSessionWithDomain(store, dom)
 	require.NoError(t, err)
 	defer se.Close()
 	require.Nil(t, se.statsCollector)

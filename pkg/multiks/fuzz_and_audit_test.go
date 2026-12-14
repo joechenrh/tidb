@@ -162,7 +162,7 @@ func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
 			if err != nil {
 				return nil, nil, err
 			}
-			dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(ctx, st, true, true)
+			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 			if err != nil {
 				_ = st.Close()
 				return nil, nil, err
@@ -212,11 +212,11 @@ func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), store, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
-	sInit, err := session.CreateSession(store)
+	sInit, err := session.CreateSessionWithDomain(store, dom)
 	require.NoError(t, err)
 	_, err = sInit.Execute(context.Background(), "CREATE DATABASE IF NOT EXISTS qtest")
 	require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	for _, sqlStr := range heavySQLs {
 		_, err := p.ParseOneStmt(sqlStr, "", "")
 		require.NoError(t, err)
-		se, err := session.CreateSession(store)
+		se, err := session.CreateSessionWithDomain(store, dom)
 		require.NoError(t, err)
 		ctxTimeout, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 		_, execErr := se.Execute(ctxTimeout, sqlStr)
@@ -254,7 +254,7 @@ func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	}
 
 	// Meanwhile a true fast point lookup MUST still succeed via reserved fast headroom!
-	seFast, err := session.CreateSession(store)
+	seFast, err := session.CreateSessionWithDomain(store, dom)
 	require.NoError(t, err)
 	defer seFast.Close()
 	ctxFast, cancelFast := context.WithTimeout(context.Background(), 2*time.Second)
@@ -278,11 +278,11 @@ func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 
-	dom, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), store, true, true)
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
-	se, err := session.CreateSession(store)
+	se, err := session.CreateSessionWithDomain(store, dom)
 	require.NoError(t, err)
 	defer se.Close()
 	_, err = se.Execute(context.Background(), "CREATE DATABASE IF NOT EXISTS btest")
@@ -347,11 +347,11 @@ func TestAuditScopedInstancePlanCacheLimitsAndKeyspaceIncarnations(t *testing.T)
 	require.NoError(t, err)
 	defer func() { _ = st2.Close() }()
 
-	dom1, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st1, true, true)
+	dom1, err := session.BootstrapThinKeyspaceSession(context.Background(), st1, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom1.Close()
 
-	dom2, err := session.BootstrapThinKeyspaceSessionWithLazyDDL(context.Background(), st2, true, true)
+	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st2, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom2.Close()
 

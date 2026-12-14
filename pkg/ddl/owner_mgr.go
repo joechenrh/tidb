@@ -44,6 +44,11 @@ var (
 
 // StartOwnerManager starts a global DDL owner manager.
 func StartOwnerManager(ctx context.Context, store kv.Storage) error {
+	return StartOwnerManagerWithEtcdPool(ctx, store, nil)
+}
+
+// StartOwnerManagerWithEtcdPool borrows an owner client when a pool is supplied.
+func StartOwnerManagerWithEtcdPool(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
 	keyspace := store.GetKeyspace()
 	globalOwnerManagersMu.Lock()
 	mgr, ok := globalOwnerManagers[keyspace]
@@ -52,7 +57,7 @@ func StartOwnerManager(ctx context.Context, store kv.Storage) error {
 		globalOwnerManagers[keyspace] = mgr
 	}
 	globalOwnerManagersMu.Unlock()
-	return mgr.Start(ctx, store)
+	return mgr.Start(ctx, store, etcdPool)
 }
 
 // CloseOwnerManager closes the global DDL owner manager.
@@ -86,7 +91,7 @@ type ownerManager struct {
 }
 
 // Start starts the TiDBInstance.
-func (om *ownerManager) Start(ctx context.Context, store kv.Storage) error {
+func (om *ownerManager) Start(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
 	om.mu.Lock()
 	defer om.mu.Unlock()
 	// BR might start domain multiple times, we need to avoid it. when BR have refactored
@@ -102,8 +107,12 @@ func (om *ownerManager) Start(ctx context.Context, store kv.Storage) error {
 		cli *clientv3.Client
 		err error
 	)
-	if cfg.MultiKeyspace.Enabled && cfg.MultiKeyspace.SharedTransport {
-		cli, _, err = storepkg.AcquireSharedEtcdCli(store)
+	if etcdPool != nil {
+		var raw *clientv3.Client
+		cli, raw, err = etcdPool.Acquire(store)
+		if raw != nil {
+			_ = raw.Close()
+		}
 	} else {
 		cli, err = storepkg.NewEtcdCli(store)
 	}

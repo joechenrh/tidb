@@ -16,6 +16,10 @@ package driver
 
 import (
 	"context"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+	tikvcfg "github.com/tikv/client-go/v2/config"
+	"google.golang.org/grpc"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,6 +78,71 @@ func (f *fakeSharedRPCClient) SetEventListener(l tikv.ClientEventListener) {
 	f.listener = l
 }
 
+type transportPDServer struct {
+	pdpb.UnimplementedPDServer
+	keyspacepb.UnimplementedKeyspaceServer
+	addr string
+}
+
+func (s *transportPDServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
+	leader := &pdpb.Member{MemberId: 1, ClientUrls: []string{s.addr}}
+	return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 1}, Members: []*pdpb.Member{leader}, Leader: leader}, nil
+}
+
+func (*transportPDServer) LoadKeyspace(_ context.Context, req *keyspacepb.LoadKeyspaceRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
+	id := uint32(101)
+	if req.Name == "ks_beta" {
+		id = 202
+	}
+	return &keyspacepb.LoadKeyspaceResponse{Header: &pdpb.ResponseHeader{ClusterId: 1}, Keyspace: &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: req.Name, State: keyspacepb.KeyspaceState_ENABLED,
+	}}, nil
+}
+
+func (*transportPDServer) GetGCState(_ context.Context, req *pdpb.GetGCStateRequest) (*pdpb.GetGCStateResponse, error) {
+	return &pdpb.GetGCStateResponse{Header: &pdpb.ResponseHeader{ClusterId: 1}, GcState: &pdpb.GCState{KeyspaceScope: req.KeyspaceScope}}, nil
+}
+
+func (*transportPDServer) Tso(stream pdpb.PD_TsoServer) error {
+	var logical int64
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		logical += int64(req.Count)
+		if err := stream.Send(&pdpb.TsoResponse{Header: &pdpb.ResponseHeader{ClusterId: 1}, Count: req.Count, Timestamp: &pdpb.Timestamp{Physical: time.Now().UnixMilli(), Logical: logical}}); err != nil {
+			return err
+		}
+	}
+}
+
+func TestClusterTransport(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	addr := "http://" + listener.Addr().String()
+	pd := &transportPDServer{addr: addr}
+	pdpb.RegisterPDServer(server, pd)
+	keyspacepb.RegisterKeyspaceServer(server, pd)
+	go server.Serve(listener)
+	defer server.Stop()
+	tr, err := NewClusterTransport([]string{addr}, tikvcfg.Security{})
+	require.NoError(t, err)
+	defer tr.Close()
+	_, err = tr.OpenKeyspaceStore("")
+	require.ErrorContains(t, err, "keyspace name")
+	alpha, err := tr.OpenKeyspaceStore("ks_alpha")
+	require.NoError(t, err)
+	beta, err := tr.OpenKeyspaceStore("ks_beta")
+	require.NoError(t, err)
+	require.NotEqual(t, alpha.GetCodec().GetKeyspaceID(), beta.GetCodec().GetKeyspaceID())
+	require.False(t, alpha.(*tikvStore).enableGC)
+	require.NoError(t, alpha.Close())
+	require.NoError(t, beta.Close())
+	tr.Close()
+}
+
 func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	shared := &fakeSharedRPCClient{}
 
@@ -88,12 +157,8 @@ func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	tr := &sharedClusterTransport{
-		rpcClient: shared,
-	}
-
-	cli1 := tr.newKeyspaceRPCClient(codec1)
-	cli2 := tr.newKeyspaceRPCClient(codec2)
+	cli1 := newKeyspaceRPCClient(shared, codec1)
+	cli2 := newKeyspaceRPCClient(shared, codec2)
 
 	// Send request on ks_101 and verify keyspace metadata + API v2 prefix encoding.
 	rawKey := []byte("hello")
@@ -122,6 +187,4 @@ func TestSharedTransportKeyspaceCodecClient(t *testing.T) {
 	require.False(t, shared.closed.Load())
 	require.NoError(t, cli2.Close())
 	require.False(t, shared.closed.Load())
-	tr.close()
-	require.True(t, shared.closed.Load())
 }

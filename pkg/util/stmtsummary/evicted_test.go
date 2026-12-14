@@ -58,9 +58,9 @@ func generateStmtSummaryByDigestKeyValue(schema string, beginTime int64, endTime
 	return key, value
 }
 
-// Test stmtSummaryByDigestMap.ToEvictedCountDatum
+// Test StmtSummaryMap.ToEvictedCountDatum
 func TestMapToEvictedCountDatum(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	ssMap.Clear()
 	now := time.Now().Unix()
 	interval := ssMap.refreshInterval()
@@ -88,7 +88,7 @@ func TestMapToEvictedCountDatum(t *testing.T) {
 		int64(1),
 	}
 
-	// test stmtSummaryByDigestMap.toEvictedCountDatum
+	// test StmtSummaryMap.toEvictedCountDatum
 	match(t, ssMap.ToEvictedCountDatum()[0], expectedEvictedCount...)
 
 	// test multiple intervals
@@ -250,7 +250,7 @@ func TestStmtSummaryByDigestEvictedElement(t *testing.T) {
 // test stmtSummaryByDigestEvicted.addEvicted
 // test stmtSummaryByDigestEvicted.toEvictedCountDatum (single and multiple intervals)
 func TestEvictedCountDetailed(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	ssMap.Clear()
 	err := ssMap.SetRefreshInterval(60)
 	require.NoError(t, err)
@@ -674,7 +674,7 @@ func getEvicted(ssbdee *stmtSummaryByDigestEvictedElement) string {
 // TestToEvictedCountDatumConcurrent verifies that ToEvictedCountDatum is safe
 // to call concurrently with AddEvicted (V1-11 data race fix).
 func TestToEvictedCountDatumConcurrent(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
+	ssMap := NewStmtSummaryMap()
 	ssMap.Clear()
 	now := time.Now().Unix()
 	interval := ssMap.refreshInterval()
@@ -707,53 +707,26 @@ func TestToEvictedCountDatumConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-func TestMapToEvictedCountDatumForKeyspace(t *testing.T) {
-	ssMap := newStmtSummaryByDigestMap()
-	require.NoError(t, ssMap.summaryMap.SetCapacity(1))
-	ssMap.Clear()
-	now := time.Now().Unix()
-	interval := ssMap.refreshInterval()
-	ssMap.beginTimeForCurInterval = now + interval
-
-	seiA1 := generateAnyExecInfo()
-	seiA1.KeyspaceName = "ks_a"
-	seiA1.Digest = "digest_a1"
-	ssMap.AddStatement(seiA1)
-
-	seiA2 := generateAnyExecInfo()
-	seiA2.KeyspaceName = "ks_a"
-	seiA2.Digest = "digest_a2"
-	ssMap.AddStatement(seiA2) // evicts digest_a1 (ks_a)
-
-	seiB1 := generateAnyExecInfo()
-	seiB1.KeyspaceName = "ks_b"
-	seiB1.Digest = "digest_b1"
-	ssMap.AddStatement(seiB1) // evicts digest_a2 (ks_a)
-
-	require.Len(t, ssMap.ToEvictedCountDatumForKeyspace("ks_a"), 1)
-	require.Equal(t, int64(2), ssMap.ToEvictedCountDatumForKeyspace("ks_a")[0][2].GetInt64())
-	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_b"))
-	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_c"))
-
-	readerA := newStmtSummaryReaderForTest(ssMap)
-	readerA.hasProcessPriv = true
-	readerA.SetKeyspaceFilter("ks_a")
-	rowsA := readerA.GetStmtSummaryCurrentRows()
-	require.Len(t, rowsA, 1) // ks_a evicted row only (ks_a has no active entry in LRU)
-	require.Len(t, readerA.GetStmtSummaryHistoryRows(), 1)
-
-	readerB := newStmtSummaryReaderForTest(ssMap)
-	readerB.hasProcessPriv = true
-	readerB.SetKeyspaceFilter("ks_b")
-	rowsB := readerB.GetStmtSummaryCurrentRows()
-	require.Len(t, rowsB, 1) // digest_b1 active, no evicted row for ks_b
-
-	readerC := newStmtSummaryReaderForTest(ssMap)
-	readerC.hasProcessPriv = true
-	readerC.SetKeyspaceFilter("ks_c")
-	require.Empty(t, readerC.GetStmtSummaryCurrentRows())
-	require.Empty(t, readerC.GetStmtSummaryHistoryRows())
-
-	ssMap.Clear()
-	require.Empty(t, ssMap.ToEvictedCountDatumForKeyspace("ks_a"))
+func TestMapEvictionIsolation(t *testing.T) {
+	a, b := NewStmtSummaryMap(), NewStmtSummaryMap()
+	require.NoError(t, a.SetMaxStmtCount(1))
+	a.beginTimeForCurInterval = time.Now().Unix() + a.refreshInterval()
+	b.AddStatement(generateAnyExecInfo())
+	for _, digest := range []string{"a1", "a2", "a3"} {
+		sei := generateAnyExecInfo()
+		sei.Digest = digest
+		a.AddStatement(sei)
+	}
+	rows := a.ToEvictedCountDatum()
+	require.Len(t, rows, 1)
+	require.Equal(t, int64(2), rows[0][2].GetInt64())
+	require.Empty(t, b.ToEvictedCountDatum())
+	readerA := NewStmtSummaryReaderForMap(a, nil, true, nil, "", time.UTC)
+	require.Len(t, readerA.GetStmtSummaryCurrentRows(), 2)
+	require.Len(t, readerA.GetStmtSummaryHistoryRows(), 2)
+	a.Clear()
+	require.Empty(t, a.ToEvictedCountDatum())
+	readerB := NewStmtSummaryReaderForMap(b, nil, true, nil, "", time.UTC)
+	require.Len(t, readerB.GetStmtSummaryCurrentRows(), 1)
+	require.Len(t, readerB.GetStmtSummaryHistoryRows(), 1)
 }

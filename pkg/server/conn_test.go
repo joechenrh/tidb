@@ -218,7 +218,7 @@ func TestReadHandshakeGatewayTLSAttrStarter(t *testing.T) {
 		peerPort:     "4000",
 		serverHost:   "127.0.0.1",
 	}
-	ctx, err := srv.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, "", nil, nil)
+	ctx, err := srv.driver.OpenCtx(context.Background(), cc.connectionID, cc.capability, cc.collation, "", "", nil, nil)
 	require.NoError(t, err)
 	cc.SetCtx(ctx)
 
@@ -2535,7 +2535,7 @@ func TestAuthSessionTokenPlugin(t *testing.T) {
 	tk.MustExec("CREATE USER auth_session_token")
 	tk.MustExec("CREATE USER another_user")
 
-	tc, err := drv.OpenCtx(uint64(0), 0, uint8(mysql.DefaultCollationID), "", nil, nil)
+	tc, err := drv.OpenCtx(context.Background(), uint64(0), 0, uint8(mysql.DefaultCollationID), "", "", nil, nil)
 	require.NoError(t, err)
 	cc := &clientConn{
 		connectionID: 1,
@@ -2689,7 +2689,7 @@ func TestMaxAllowedPacket(t *testing.T) {
 		})
 
 		store := testkit.CreateMockStore(t)
-		tc, err := NewTiDBDriver(store).OpenCtx(1, 0, mysql.DefaultCollationID, "", nil, nil)
+		tc, err := NewTiDBDriver(store).OpenCtx(context.Background(), 1, 0, mysql.DefaultCollationID, "", "", nil, nil)
 		require.NoError(t, err)
 		require.False(t, tc.GetSessionVars().CommonGlobalLoaded)
 		require.Equal(t, uint64(maxAllowedPacket), tc.GetSessionVars().MaxAllowedPacket)

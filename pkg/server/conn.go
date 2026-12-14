@@ -865,10 +865,6 @@ func (cc *clientConn) SessionStatusToString() string {
 }
 
 func (cc *clientConn) openSession() error {
-	var (
-		ctx *TiDBContext
-		err error
-	)
 	if cc.isMultiKeyspace() {
 		ksName, bareUser := ExtractKeyspaceAndUser(cc.user, cc.attrs)
 		if cc.keyspaceName != "" {
@@ -885,10 +881,8 @@ func (cc *clientConn) openSession() error {
 		}
 		cc.keyspaceName = ksName
 		cc.bareUser = bareUser
-		ctx, err = cc.server.multiKSDriver.openCtxForKeyspace(context.Background(), ksName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
-	} else {
-		ctx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	}
+	ctx, err := cc.server.driver.OpenCtx(context.Background(), cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.keyspaceName, cc.getTLSState(), cc.extensions)
 	if err != nil {
 		return err
 	}
@@ -941,16 +935,14 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 			return err
 		}
 	}
-	if cc.keyspaceName != "" {
-		cc.ctx.SetSessionManager(cc.server.newKeyspaceSessionManager(cc.keyspaceName, cc.ctx.Session))
-	} else {
+	if !cc.isMultiKeyspace() {
 		cc.ctx.SetSessionManager(cc.server)
 	}
 	return nil
 }
 
 func (cc *clientConn) isMultiKeyspace() bool {
-	return cc.server.multiKSDriver != nil
+	return cc.server.multiKSMgr != nil
 }
 
 func (cc *clientConn) effectiveKeyspaceName() string {
@@ -2933,12 +2925,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
-	var tidbCtx *TiDBContext
-	if cc.isMultiKeyspace() && cc.keyspaceName != "" {
-		tidbCtx, err = cc.server.multiKSDriver.openCtxForKeyspace(ctx, cc.keyspaceName, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
-	} else {
-		tidbCtx, err = cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
-	}
+	tidbCtx, err := cc.server.driver.OpenCtx(ctx, cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.keyspaceName, cc.getTLSState(), cc.extensions)
 	if err != nil {
 		return err
 	}
@@ -2953,9 +2940,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 			return err
 		}
 	}
-	if cc.keyspaceName != "" {
-		cc.ctx.SetSessionManager(cc.server.newKeyspaceSessionManager(cc.keyspaceName, cc.ctx.Session))
-	} else {
+	if !cc.isMultiKeyspace() {
 		cc.ctx.SetSessionManager(cc.server)
 	}
 

@@ -123,6 +123,7 @@ go_test(
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
         "//pkg/config/kerneltype",
+        "//pkg/domain",
         "//pkg/extworkload",
         "//pkg/parser/mysql",
         "//pkg/session",

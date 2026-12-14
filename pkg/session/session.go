@@ -1321,25 +1321,12 @@ func (s *session) sysSessionPool() util.SessionPool {
 	return domain.GetDomain(s).SysSessionPool()
 }
 
-func getSessionFactory(store kv.Storage) pools.Factory {
-	facWithDom := getSessionFactoryInternal(store, func(store kv.Storage, _ *domain.Domain) (*session, error) {
-		return createSession(store)
+func getCrossKSSessionFactory(currKSStore kv.Storage, dom *domain.Domain, targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
+	facWithDom := getSessionFactoryInternal(currKSStore, func(store kv.Storage, dom *domain.Domain) (*session, error) {
+		return createCrossKSSession(store, dom, targetKS, schemaValidator)
 	})
 	return func() (pools.Resource, error) {
-		return facWithDom(nil)
-	}
-}
-
-func getSessionFactoryWithDom(store kv.Storage) func(*domain.Domain) (pools.Resource, error) {
-	return getSessionFactoryInternal(store, CreateSessionWithDomain)
-}
-
-func getCrossKSSessionFactory(currKSStore kv.Storage, targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
-	facWithDom := getSessionFactoryInternal(currKSStore, func(store kv.Storage, _ *domain.Domain) (*session, error) {
-		return createCrossKSSession(store, targetKS, schemaValidator)
-	})
-	return func() (pools.Resource, error) {
-		return facWithDom(nil)
+		return facWithDom(dom)
 	}
 }
 
@@ -4315,14 +4302,24 @@ func CreateSessionWithOpt(store kv.Storage, opt *Opt) (sessionapi.Session, error
 	if err != nil {
 		return nil, err
 	}
+	return CreateSessionWithDomainAndOpt(store, do, opt)
+}
+
+// CreateSessionWithDomain binds a client session to the supplied domain.
+func CreateSessionWithDomain(store kv.Storage, dom *domain.Domain) (sessionapi.Session, error) {
+	return CreateSessionWithDomainAndOpt(store, dom, nil)
+}
+
+// CreateSessionWithDomainAndOpt applies client options without consulting the domain map.
+func CreateSessionWithDomainAndOpt(store kv.Storage, do *domain.Domain, opt *Opt) (sessionapi.Session, error) {
 	s, err := createSessionWithOpt(store, do, do.GetSchemaValidator(), do.InfoCache(), opt)
 	if err != nil {
 		return nil, err
 	}
 
-	// Add auth here.
 	extensions, err := extension.GetExtensions()
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
 	pm := privileges.NewUserPrivileges(do.PrivilegeHandle(), extensions)
@@ -4777,6 +4774,18 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 
 	// only start the domain after we have initialized some global variables.
 	dom := domain.GetDomain(ses[0])
+	planReplayerWorkerCnt := config.GetGlobalConfig().Performance.PlanReplayerDumpWorkerConcurrency
+	planReplayerWorkersSctx := make([]sessionctx.Context, planReplayerWorkerCnt)
+	pworkerSes, err := createSessions(store, int(planReplayerWorkerCnt))
+	if err != nil {
+		return nil, err
+	}
+	for i := range int(planReplayerWorkerCnt) {
+		planReplayerWorkersSctx[i] = pworkerSes[i]
+	}
+	dom.SetupPlanReplayerHandle(ses[6], planReplayerWorkersSctx)
+	dom.SetupDumpFileGCChecker(ses[7])
+
 	err = dom.Start(ddl.Normal)
 	if err != nil {
 		return nil, err
@@ -4842,21 +4851,6 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}()
 	}
 
-	planReplayerWorkerCnt := config.GetGlobalConfig().Performance.PlanReplayerDumpWorkerConcurrency
-	planReplayerWorkersSctx := make([]sessionctx.Context, planReplayerWorkerCnt)
-	pworkerSes, err := createSessions(store, int(planReplayerWorkerCnt))
-	if err != nil {
-		return nil, err
-	}
-	for i := range int(planReplayerWorkerCnt) {
-		planReplayerWorkersSctx[i] = pworkerSes[i]
-	}
-	// setup plan replayer handle
-	dom.SetupPlanReplayerHandle(ses[6], planReplayerWorkersSctx)
-	dom.StartPlanReplayerHandle()
-	// setup dumpFileGcChecker
-	dom.SetupDumpFileGCChecker(ses[7])
-	dom.DumpFileGcCheckerLoop()
 	failToLoadOrParseSQLFile := false // only used for unit test
 	if runBootstrapSQLFile {
 		pm := &privileges.UserPrivileges{
@@ -5033,7 +5027,11 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 			startMode = ddl.Normal
 		} else {
 			if deploymode.IsStarter() {
-				shouldTerminate, err := extworkload.AbortGCV2ForUpgrade(context.Background(), extworkload.GetManagerFromStore(store))
+				mgr := opts.extWorkloadMgr
+				if mgr == nil && !opts.thinMode {
+					mgr = extworkload.GetManagerFromStore(store)
+				}
+				shouldTerminate, err := extworkload.AbortGCV2ForUpgrade(context.Background(), mgr)
 				if err != nil {
 					return errors.Wrap(err, "abort GCV2 worker failed")
 				}
@@ -5077,7 +5075,6 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 		if intest.InTest {
 			infosync.MockGlobalServerInfoManagerEntry.Close()
 		}
-		domap.Delete(store)
 	}()
 	failpoint.InjectCall("checkBootstrapExternalWorkloadManager", dom)
 	err = dom.Start(startMode)
@@ -5139,22 +5136,27 @@ func createSession(store kv.Storage) (*session, error) {
 }
 
 func createSessionWithDomainOptions(store kv.Storage, opts domainCreateOptions) (*session, error) {
-	dom, err := domap.getWithEtcdClient(store, nil, nil, opts)
+	var dom *domain.Domain
+	var err error
+	if opts.thinMode {
+		dom, err = newDomain(store, nil, nil, opts)
+	} else {
+		dom, err = domap.getWithEtcdClient(store, nil, nil, opts)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
+	s, err := createSessionWithDomain(store, dom)
+	if err != nil && opts.thinMode {
+		dom.Close()
+	}
+	return s, err
 }
 
-func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator validatorapi.Validator) (*session, error) {
+func createCrossKSSession(currKSStore kv.Storage, dom *domain.Domain, targetKS string, validator validatorapi.Validator) (*session, error) {
 	if currKSStore.GetKeyspace() == targetKS {
 		return nil, errors.New("cannot create session for the same keyspace")
 	}
-	dom, err := domap.Get(currKSStore)
-	if err != nil {
-		return nil, err
-	}
-
 	store, err := dom.GetKSStore(targetKS)
 	if err != nil {
 		return nil, err
@@ -5220,7 +5222,7 @@ func createSessionWithOpt(
 
 	// session implements variable.GlobalVarAccessor. Bind it to ctx.
 	s.sessionVars.GlobalVarsAccessor = s
-	s.txn.init(store.GetKeyspace())
+	s.txn.init(dom)
 
 	sessionBindHandle := bindinfo.NewSessionBindingHandle()
 	s.SetValue(bindinfo.SessionBindInfoKeyType, sessionBindHandle)
@@ -5281,11 +5283,7 @@ func detachStatsCollector(s *session) *session {
 	return s
 }
 
-// CreateSessionWithDomain creates a new Session and binds it with a Domain.
-// We need this because when we start DDL in Domain, the DDL need a session
-// to change some system tables. But at that time, we have been already in
-// a lock context, which cause we can't call createSession directly.
-func CreateSessionWithDomain(store kv.Storage, dom *domain.Domain) (*session, error) {
+func createSessionWithDomain(store kv.Storage, dom *domain.Domain) (*session, error) {
 	return createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
 }
 

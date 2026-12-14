@@ -150,7 +150,7 @@ func TestCreateSessionWithDomainOptionsAttachesExternalWorkloadManager(t *testin
 	se, err := createSessionWithDomainOptions(store, domainCreateOptions{extWorkloadMgr: mgr})
 	require.NoError(t, err)
 	newDom := domain.GetDomain(se)
-	require.Same(t, mgr, newDom.ExternalWorkloadManager())
+	require.Same(t, mgr, newDom.GetExternalWorkloadManager())
 
 	se.Close()
 	newDom.Close()
@@ -166,14 +166,14 @@ func TestBootstrapSessionWithExternalWorkloadManagerAttachesBootstrapDomain(t *t
 	mgr := &bootstrapExternalWorkloadManager{role: config.RoleMaster}
 	sawBootstrapDomain := false
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/checkBootstrapExternalWorkloadManager", func(bootstrapDom *domain.Domain) {
-		require.Equal(t, extworkload.Manager(mgr), bootstrapDom.ExternalWorkloadManager())
+		require.Equal(t, extworkload.Manager(mgr), bootstrapDom.GetExternalWorkloadManager())
 		sawBootstrapDomain = true
 	})
 
 	newDom, err := BootstrapSessionWithExternalWorkloadManager(store, mgr)
 	require.NoError(t, err)
 	require.True(t, sawBootstrapDomain)
-	require.Equal(t, extworkload.Manager(mgr), newDom.ExternalWorkloadManager())
+	require.Equal(t, extworkload.Manager(mgr), newDom.GetExternalWorkloadManager())
 
 	newDom.Close()
 	domap.Delete(store)

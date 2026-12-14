@@ -45,7 +45,7 @@ type demuxWatchSub struct {
 // sharedEtcdWatchDemux multiplexes exact-key current-revision watches across
 // co-hosted keyspaces onto a single etcd prefix Watch stream on
 // "/keyspaces/tidb/", reducing O(N_ks * N_watches) etcd gRPC watch substreams
-// and forwarding goroutines to O(1) process-wide.
+// and forwarding goroutines to O(1) per endpoint group.
 type sharedEtcdWatchDemux struct {
 	baseWatcher clientv3.Watcher
 	ctx         context.Context
@@ -277,7 +277,7 @@ type nonClosingEtcdWatcher struct {
 // borrowed view's ctx so that closing the borrowed view on keyspace eviction
 // cancels any watch started with context.Background() without closing the
 // shared underlying etcd connection. Plain exact-key watches under a keyspace
-// namespace are served via the process-wide sharedEtcdWatchDemux.
+// namespace are served via the pool's sharedEtcdWatchDemux.
 func (w nonClosingEtcdWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
 	if w.viewCtx != nil {
 		watchCtx, cancel := context.WithCancel(ctx)
@@ -307,11 +307,15 @@ type sharedEtcdPoolEntry struct {
 	demux *sharedEtcdWatchDemux
 }
 
-var sharedEtcdClients = struct {
-	sync.Mutex
+// EtcdPool owns the underlying clients for a pod's keyspace views.
+type EtcdPool struct {
+	mu    sync.Mutex
 	byKey map[string]*sharedEtcdPoolEntry
-}{
-	byKey: make(map[string]*sharedEtcdPoolEntry),
+}
+
+// NewEtcdPool creates an empty pool.
+func NewEtcdPool() *EtcdPool {
+	return &EtcdPool{byKey: make(map[string]*sharedEtcdPoolEntry)}
 }
 
 func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsPrefix string) *clientv3.Client {
@@ -338,11 +342,8 @@ func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsP
 	return view
 }
 
-// AcquireSharedEtcdCli returns a namespaced view and an unprefixed view backed
-// by a process-wide pooled etcd client for the given store endpoints.
-// Closing the returned views cancels their view context without closing the
-// shared underlying gRPC connection. Call CloseSharedEtcdClients() on shutdown.
-func AcquireSharedEtcdCli(store kv.Storage) (namespacedCli *clientv3.Client, unprefixedCli *clientv3.Client, err error) {
+// Acquire returns independently closable namespaced and unprefixed views.
+func (p *EtcdPool) Acquire(store kv.Storage) (namespacedCli *clientv3.Client, unprefixedCli *clientv3.Client, err error) {
 	etcdStore, addrs, err := GetEtcdAddrs(store)
 	if err != nil || len(addrs) == 0 {
 		return nil, nil, err
@@ -351,21 +352,21 @@ func AcquireSharedEtcdCli(store kv.Storage) (namespacedCli *clientv3.Client, unp
 	slices.Sort(sorted)
 	key := strings.Join(sorted, ",")
 
-	sharedEtcdClients.Lock()
-	entry, ok := sharedEtcdClients.byKey[key]
+	p.mu.Lock()
+	entry, ok := p.byKey[key]
 	if !ok {
 		base, err2 := NewEtcdCliWithAddrs(addrs, etcdStore)
 		if err2 != nil {
-			sharedEtcdClients.Unlock()
+			p.mu.Unlock()
 			return nil, nil, err2
 		}
 		entry = &sharedEtcdPoolEntry{
 			cli:   base,
 			demux: newSharedEtcdWatchDemux(base.Ctx(), base.Watcher),
 		}
-		sharedEtcdClients.byKey[key] = entry
+		p.byKey[key] = entry
 	}
-	sharedEtcdClients.Unlock()
+	p.mu.Unlock()
 
 	var nsPrefix string
 	if len(store.GetCodec().GetKeyspace()) > 0 {
@@ -374,22 +375,15 @@ func AcquireSharedEtcdCli(store kv.Storage) (namespacedCli *clientv3.Client, unp
 	return newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix), newBorrowedEtcdView(entry.cli, entry.demux, ""), nil
 }
 
-// CloseSharedEtcdClients closes all pooled shared etcd clients on shutdown.
-func CloseSharedEtcdClients() {
-	sharedEtcdClients.Lock()
-	entries := make([]*sharedEtcdPoolEntry, 0, len(sharedEtcdClients.byKey))
-	for k, e := range sharedEtcdClients.byKey {
-		entries = append(entries, e)
-		delete(sharedEtcdClients.byKey, k)
-	}
-	sharedEtcdClients.Unlock()
-
-	for _, e := range entries {
-		if e.demux != nil {
-			e.demux.close()
-		}
+// Close releases the underlying connections after all views are closed.
+func (p *EtcdPool) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.byKey {
+		e.demux.close()
 		_ = e.cli.Close()
 	}
+	clear(p.byKey)
 }
 
 // NewEtcdCli creates a new clientv3.Client from store if the store support it.

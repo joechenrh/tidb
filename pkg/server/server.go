@@ -62,6 +62,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -132,7 +133,7 @@ type Server struct {
 	cfg               *config.Config
 	tlsConfig         unsafe.Pointer // *tls.Config
 	driver            IDriver
-	multiKSDriver     *MultiKeyspaceDriver
+	multiKSMgr        *multiks.Manager
 	listener          net.Listener
 	socket            net.Listener
 	concurrentLimiter *util.TokenLimiter
@@ -329,9 +330,9 @@ func NewMultiKeyspaceServer(cfg *config.Config, mkDriver *MultiKeyspaceDriver) (
 	if err != nil {
 		return nil, err
 	}
-	s.multiKSDriver = mkDriver
+	s.multiKSMgr = mkDriver.mgr
 	infosync.SetDefaultSessionManager(s)
-	mkDriver.attachServer(s)
+	s.multiKSMgr.SetSessionManagerFactory(s.newKeyspaceSessionManager)
 	return s, nil
 }
 

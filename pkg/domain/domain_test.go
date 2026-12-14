@@ -281,13 +281,13 @@ func TestUpdateExternalWorkloadTTLJobEnableOnlyFromMaster(t *testing.T) {
 	dom := NewMockDomain()
 	master := &fakeExternalWorkloadManager{role: config.RoleMaster}
 	dom.SetExternalWorkloadManager(master)
-	require.NoError(t, dom.updateExternalWorkloadTTLJobEnable(context.Background(), false))
+	require.NoError(t, dom.UpdateExternalWorkloadTTLJobEnable(context.Background(), false))
 	require.NotNil(t, master.updatedValue)
 	require.False(t, *master.updatedValue)
 
 	ttlWorker := &fakeExternalWorkloadManager{role: config.RoleTTLTaskWorker}
 	dom.SetExternalWorkloadManager(ttlWorker)
-	require.NoError(t, dom.updateExternalWorkloadTTLJobEnable(context.Background(), true))
+	require.NoError(t, dom.UpdateExternalWorkloadTTLJobEnable(context.Background(), true))
 	require.Nil(t, ttlWorker.updatedValue)
 }
 

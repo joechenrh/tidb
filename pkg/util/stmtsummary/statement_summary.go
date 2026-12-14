@@ -47,7 +47,7 @@ var StmtDigestKeyPool = sync.Pool{
 	},
 }
 
-// StmtDigestKey defines key for stmtSummaryByDigestMap.summaryMap.
+// StmtDigestKey defines key for StmtSummaryMap.summaryMap.
 type StmtDigestKey struct {
 	// `hash` is the hash value of this object.
 	hash []byte
@@ -107,8 +107,10 @@ func (key *StmtDigestKey) Hash() []byte {
 	return key.hash
 }
 
-// stmtSummaryByDigestMap is a LRU cache that stores statement summaries.
-type stmtSummaryByDigestMap struct {
+// StmtSummaryMap is an LRU cache that stores statement summaries.
+//
+//revive:disable-next-line:exported
+type StmtSummaryMap struct {
 	// It's rare to read concurrently, so RWMutex is not needed.
 	sync.Mutex
 	summaryMap *kvcache.SimpleLRUCache
@@ -126,14 +128,13 @@ type stmtSummaryByDigestMap struct {
 	optGroupByUser         *atomic2.Bool
 
 	// other stores summary of evicted data.
-	other     *stmtSummaryByDigestEvicted
-	otherByKS map[string]*stmtSummaryByDigestEvicted
+	other *stmtSummaryByDigestEvicted
 	// currentWindowEvictedCount counts LRU evictions observed in the current interval.
 	currentWindowEvictedCount int64
 }
 
 // StmtSummaryByDigestMap is a global map containing all statement summaries.
-var StmtSummaryByDigestMap = newStmtSummaryByDigestMap()
+var StmtSummaryByDigestMap = NewStmtSummaryMap()
 
 // stmtSummaryByDigest is the summary for each type of statements.
 type stmtSummaryByDigest struct {
@@ -152,7 +153,6 @@ type stmtSummaryByDigest struct {
 	stmtType      string
 	normalizedSQL string
 	tableNames    string
-	keyspaceName  string
 	isInternal    bool
 	bindingSQL    string
 	bindingDigest string
@@ -348,18 +348,13 @@ type StmtExecLazyInfo interface {
 	GetBindingSQLAndDigest() (string, string)
 }
 
-// newStmtSummaryByDigestMap creates an empty stmtSummaryByDigestMap.
-func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
+// NewStmtSummaryMap creates an empty statement summary cache.
+func NewStmtSummaryMap() *StmtSummaryMap {
 	ssbde := newStmtSummaryByDigestEvicted()
 
-	// This initializes the stmtSummaryByDigestMap with "compiled defaults"
-	// (which are regrettably duplicated from sessionctx/variable/tidb_vars.go).
-	// Unfortunately we need to do this to avoid circular dependencies, but the correct
-	// values will be applied on startup as soon as domain.LoadSysVarCacheLoop() is called,
-	// which in turn calls func domain.checkEnableServerGlobalVar(name, sVal string) for each sysvar.
-	// Currently this is early enough in the startup sequence.
+	// Importing session variables here would create a dependency cycle.
 	maxStmtCount := uint(3000)
-	newSsMap := &stmtSummaryByDigestMap{
+	newSsMap := &StmtSummaryMap{
 		summaryMap:             kvcache.NewSimpleLRUCache(maxStmtCount, 0, 0),
 		optMaxStmtCount:        atomic2.NewUint32(uint32(maxStmtCount)),
 		optEnabled:             atomic2.NewBool(true),
@@ -370,7 +365,6 @@ func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
 		optMaxSQLLength:        atomic2.NewInt32(32768),
 		optGroupByUser:         atomic2.NewBool(false),
 		other:                  ssbde,
-		otherByKS:              make(map[string]*stmtSummaryByDigestEvicted),
 	}
 	newSsMap.summaryMap.SetOnEvict(func(k kvcache.Key, v kvcache.Value) {
 		newSsMap.currentWindowEvictedCount++
@@ -378,19 +372,12 @@ func newStmtSummaryByDigestMap() *stmtSummaryByDigestMap {
 		evictedKey := k.(*StmtDigestKey)
 		evictedVal := v.(*stmtSummaryByDigest)
 		newSsMap.other.AddEvicted(evictedKey, evictedVal, historySize)
-		ks := evictedVal.keyspaceName
-		ksEvicted, ok := newSsMap.otherByKS[ks]
-		if !ok {
-			ksEvicted = newStmtSummaryByDigestEvicted()
-			newSsMap.otherByKS[ks] = ksEvicted
-		}
-		ksEvicted.AddEvicted(evictedKey, evictedVal, historySize)
 	})
 	return newSsMap
 }
 
-// AddStatement adds a statement to StmtSummaryByDigestMap.
-func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
+// AddStatement aggregates an execution into the current summary interval.
+func (ssMap *StmtSummaryMap) AddStatement(sei *StmtExecInfo) {
 	// All times are counted in seconds.
 	now := time.Now().Unix()
 
@@ -432,7 +419,7 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	if ssMap.optGroupByUser.Load() {
 		userForKey = sei.User
 	}
-	key.InitWithKeyspace(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey, sei.KeyspaceName)
+	key.Init(sei.SchemaName, sei.Digest, sei.PrevSQLDigest, sei.PlanDigest, sei.ResourceGroupName, userForKey)
 
 	// Check again. Statements could be added before disabling the flag and after Clear().
 	if !ssMap.Enabled() {
@@ -454,18 +441,14 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 	value, exist = ssMap.summaryMap.Get(key)
 	var summary *stmtSummaryByDigest
 	if !exist {
-		// Lazy initialize it to release ssMap.mutex ASAP.
 		summary = new(stmtSummaryByDigest)
 		summary.isInternal = sei.IsInternal
-		summary.keyspaceName = sei.KeyspaceName
 		ssMap.summaryMap.Put(key, summary)
 	} else {
 		summary = value.(*stmtSummaryByDigest)
 		summary.isInternal = summary.isInternal && sei.IsInternal
 	}
-	if summary != nil {
-		summary.add(sei, beginTime, intervalSeconds, historySize)
-	}
+	summary.add(sei, beginTime, intervalSeconds, historySize, ssMap.maxSQLLength())
 	if exist {
 		StmtDigestKeyPool.Put(key)
 	}
@@ -473,7 +456,7 @@ func (ssMap *stmtSummaryByDigestMap) AddStatement(sei *StmtExecInfo) {
 }
 
 // Clear removes all statement summaries.
-func (ssMap *stmtSummaryByDigestMap) Clear() {
+func (ssMap *StmtSummaryMap) Clear() {
 	ssMap.Lock()
 	defer ssMap.Unlock()
 
@@ -481,17 +464,16 @@ func (ssMap *stmtSummaryByDigestMap) Clear() {
 }
 
 // clearLocked removes all statement summaries. ssMap.Lock must be held.
-func (ssMap *stmtSummaryByDigestMap) clearLocked() {
+func (ssMap *StmtSummaryMap) clearLocked() {
 	ssMap.summaryMap.DeleteAll()
 	ssMap.other.Clear()
-	clear(ssMap.otherByKS)
 	ssMap.beginTimeForCurInterval = 0
 	ssMap.currentWindowEvictedCount = 0
 	ssMap.updateMetricsLocked()
 }
 
 // clearInternal removes all statement summaries which are internal summaries.
-func (ssMap *stmtSummaryByDigestMap) clearInternal() {
+func (ssMap *StmtSummaryMap) clearInternal() {
 	ssMap.Lock()
 	defer ssMap.Unlock()
 
@@ -508,7 +490,7 @@ func (ssMap *stmtSummaryByDigestMap) clearInternal() {
 }
 
 // clearHistory removes history for all statement summaries, leaving only the current interval.
-func (ssMap *stmtSummaryByDigestMap) clearHistory() {
+func (ssMap *StmtSummaryMap) clearHistory() {
 	ssMap.Lock()
 	values := ssMap.summaryMap.Values()
 	ssMap.Unlock()
@@ -526,7 +508,7 @@ func (ssMap *stmtSummaryByDigestMap) clearHistory() {
 }
 
 // SetEnabled enables or disables statement summary
-func (ssMap *stmtSummaryByDigestMap) SetEnabled(value bool) error {
+func (ssMap *StmtSummaryMap) SetEnabled(value bool) error {
 	// `optEnabled` and `ssMap` don't need to be strictly atomically updated.
 	ssMap.optEnabled.Store(value)
 	if !value {
@@ -536,12 +518,12 @@ func (ssMap *stmtSummaryByDigestMap) SetEnabled(value bool) error {
 }
 
 // Enabled returns whether statement summary is enabled.
-func (ssMap *stmtSummaryByDigestMap) Enabled() bool {
+func (ssMap *StmtSummaryMap) Enabled() bool {
 	return ssMap.optEnabled.Load()
 }
 
 // SetEnabledInternalQuery enables or disables internal statement summary
-func (ssMap *stmtSummaryByDigestMap) SetEnabledInternalQuery(value bool) error {
+func (ssMap *StmtSummaryMap) SetEnabledInternalQuery(value bool) error {
 	// `optEnableInternalQuery` and `ssMap` don't need to be strictly atomically updated.
 	ssMap.optEnableInternalQuery.Store(value)
 	if !value {
@@ -551,13 +533,13 @@ func (ssMap *stmtSummaryByDigestMap) SetEnabledInternalQuery(value bool) error {
 }
 
 // EnabledInternal returns whether internal statement summary is enabled.
-func (ssMap *stmtSummaryByDigestMap) EnabledInternal() bool {
+func (ssMap *StmtSummaryMap) EnabledInternal() bool {
 	return ssMap.optEnableInternalQuery.Load()
 }
 
 // SetHistoryEnabled enables or disables maintaining the history of statement summary intervals.
 // When history is disabled, any existing history is cleared.
-func (ssMap *stmtSummaryByDigestMap) SetHistoryEnabled(value bool) error {
+func (ssMap *StmtSummaryMap) SetHistoryEnabled(value bool) error {
 	ssMap.optHistoryEnabled.Store(value)
 	if !value {
 		ssMap.clearHistory()
@@ -566,36 +548,36 @@ func (ssMap *stmtSummaryByDigestMap) SetHistoryEnabled(value bool) error {
 }
 
 // historyEnabled returns whether the history of statement summary intervals is maintained.
-func (ssMap *stmtSummaryByDigestMap) historyEnabled() bool {
+func (ssMap *StmtSummaryMap) historyEnabled() bool {
 	return ssMap.optHistoryEnabled.Load()
 }
 
 // SetRefreshInterval sets refreshing interval in ssMap.sysVars.
-func (ssMap *stmtSummaryByDigestMap) SetRefreshInterval(value int64) error {
+func (ssMap *StmtSummaryMap) SetRefreshInterval(value int64) error {
 	ssMap.optRefreshInterval.Store(value)
 	return nil
 }
 
 // refreshInterval gets the refresh interval for summaries.
-func (ssMap *stmtSummaryByDigestMap) refreshInterval() int64 {
+func (ssMap *StmtSummaryMap) refreshInterval() int64 {
 	return ssMap.optRefreshInterval.Load()
 }
 
 // SetHistorySize sets the history size for all summaries.
-func (ssMap *stmtSummaryByDigestMap) SetHistorySize(value int) error {
+func (ssMap *StmtSummaryMap) SetHistorySize(value int) error {
 	ssMap.optHistorySize.Store(int32(value))
 	return nil
 }
 
 // historySize gets the history size for summaries.
-func (ssMap *stmtSummaryByDigestMap) historySize() int {
+func (ssMap *StmtSummaryMap) historySize() int {
 	return int(ssMap.optHistorySize.Load())
 }
 
 // SetGroupByUser enables or disables grouping statement summaries by the
 // executing user. Switching the flag clears existing data because existing
 // rows were aggregated under a different grouping key.
-func (ssMap *stmtSummaryByDigestMap) SetGroupByUser(value bool) error {
+func (ssMap *StmtSummaryMap) SetGroupByUser(value bool) error {
 	// Hold ssMap.Lock across the flag flip and clear so AddStatement (which
 	// reads the flag under the same lock) cannot insert a record with the
 	// old grouping mode after Clear() completes.
@@ -610,12 +592,12 @@ func (ssMap *stmtSummaryByDigestMap) SetGroupByUser(value bool) error {
 }
 
 // GroupByUser reports whether statement summaries are grouped by user.
-func (ssMap *stmtSummaryByDigestMap) GroupByUser() bool {
+func (ssMap *StmtSummaryMap) GroupByUser() bool {
 	return ssMap.optGroupByUser.Load()
 }
 
-// SetHistorySize sets the history size for all summaries.
-func (ssMap *stmtSummaryByDigestMap) SetMaxStmtCount(value uint) error {
+// SetMaxStmtCount limits the number of distinct statements in this cache.
+func (ssMap *StmtSummaryMap) SetMaxStmtCount(value uint) error {
 	// `optMaxStmtCount` and `ssMap` don't need to be strictly atomically updated.
 	ssMap.optMaxStmtCount.Store(uint32(value))
 
@@ -628,11 +610,11 @@ func (ssMap *stmtSummaryByDigestMap) SetMaxStmtCount(value uint) error {
 
 // Used by tests
 // nolint: unused
-func (ssMap *stmtSummaryByDigestMap) maxStmtCount() int {
+func (ssMap *StmtSummaryMap) maxStmtCount() int {
 	return int(ssMap.optMaxStmtCount.Load())
 }
 
-func (ssMap *stmtSummaryByDigestMap) updateMetricsLocked() {
+func (ssMap *StmtSummaryMap) updateMetricsLocked() {
 	metrics.SetStmtSummaryWindowMetrics(
 		metrics.StmtSummaryTypeV1,
 		float64(ssMap.summaryMap.Size()),
@@ -640,18 +622,17 @@ func (ssMap *stmtSummaryByDigestMap) updateMetricsLocked() {
 	)
 }
 
-// SetHistorySize sets the history size for all summaries.
-func (ssMap *stmtSummaryByDigestMap) SetMaxSQLLength(value int) error {
+// SetMaxSQLLength limits the SQL text retained for new samples.
+func (ssMap *StmtSummaryMap) SetMaxSQLLength(value int) error {
 	ssMap.optMaxSQLLength.Store(int32(value))
 	return nil
 }
 
-func (ssMap *stmtSummaryByDigestMap) maxSQLLength() int {
+func (ssMap *StmtSummaryMap) maxSQLLength() int {
 	return int(ssMap.optMaxSQLLength.Load())
 }
 
-// newStmtSummaryByDigest creates a stmtSummaryByDigest from StmtExecInfo.
-func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int) {
+func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, maxSQLLength int) {
 	// Use "," to separate table names to support FIND_IN_SET.
 	var tableNames strings.Builder
 	for _, value := range sei.StmtCtx.Tables {
@@ -667,7 +648,7 @@ func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int
 		tableNames.WriteString(strings.ToLower(value.Table))
 	}
 
-	ssbd.cumulative = *newStmtSummaryStats(sei)
+	ssbd.cumulative = *newStmtSummaryStats(sei, maxSQLLength)
 
 	planDigest := sei.PlanDigest
 	if len(planDigest) == 0 {
@@ -678,15 +659,14 @@ func (ssbd *stmtSummaryByDigest) init(sei *StmtExecInfo, _ int64, _ int64, _ int
 	ssbd.digest = sei.Digest
 	ssbd.planDigest = planDigest
 	ssbd.stmtType = sei.StmtCtx.StmtType
-	ssbd.normalizedSQL = formatSQL(sei.NormalizedSQL)
+	ssbd.normalizedSQL = formatSQL(sei.NormalizedSQL, maxSQLLength)
 	ssbd.tableNames = tableNames.String()
-	ssbd.keyspaceName = sei.KeyspaceName
 	ssbd.history = list.New()
 	ssbd.initialized = true
 	ssbd.bindingSQL, ssbd.bindingDigest = sei.LazyInfo.GetBindingSQLAndDigest()
 }
 
-func (ssbd *stmtSummaryByDigest) add(sei *StmtExecInfo, beginTime int64, intervalSeconds int64, historySize int) {
+func (ssbd *stmtSummaryByDigest) add(sei *StmtExecInfo, beginTime int64, intervalSeconds int64, historySize, maxSQLLength int) {
 	// Enclose this block in a function to ensure the lock will always be released.
 	warningCount := int(sei.StmtCtx.WarningCount())
 	affectedRows := sei.StmtCtx.AffectedRows()
@@ -695,7 +675,7 @@ func (ssbd *stmtSummaryByDigest) add(sei *StmtExecInfo, beginTime int64, interva
 		defer ssbd.Unlock()
 
 		if !ssbd.initialized {
-			ssbd.init(sei, beginTime, intervalSeconds, historySize)
+			ssbd.init(sei, maxSQLLength)
 		}
 		ssbd.cumulative.add(sei, warningCount, affectedRows)
 
@@ -713,7 +693,7 @@ func (ssbd *stmtSummaryByDigest) add(sei *StmtExecInfo, beginTime int64, interva
 		}
 		if isElementNew {
 			// If the element is new created, `ssElement.add(sei)` should be done inside the lock of `ssbd`.
-			ssElement = newStmtSummaryByDigestElement(sei, beginTime, intervalSeconds, warningCount, affectedRows)
+			ssElement = newStmtSummaryByDigestElement(sei, beginTime, intervalSeconds, warningCount, affectedRows, maxSQLLength)
 			if ssElement == nil {
 				return nil, isElementNew
 			}
@@ -759,7 +739,7 @@ func (ssbd *stmtSummaryByDigest) collectHistorySummaries(checker *stmtSummaryChe
 // MaxEncodedPlanSizeInBytes is the upper limit of the size of the plan and the binary plan in the stmt summary.
 var MaxEncodedPlanSizeInBytes = 1024 * 1024
 
-func newStmtSummaryStats(sei *StmtExecInfo) *stmtSummaryStats {
+func newStmtSummaryStats(sei *StmtExecInfo, maxSQLLength int) *stmtSummaryStats {
 	// sampleSQL / authUsers(sampleUser) / samplePlan / prevSQL / indexNames store the values shown at the first time,
 	// because it compacts performance to update every time.
 	samplePlan, planHint, e := sei.LazyInfo.GetEncodedPlan()
@@ -775,7 +755,7 @@ func newStmtSummaryStats(sei *StmtExecInfo) *stmtSummaryStats {
 		binPlan = plancodec.BinaryPlanDiscardedEncoded
 	}
 	return &stmtSummaryStats{
-		sampleSQL: formatSQL(sei.LazyInfo.GetOriginalSQL()),
+		sampleSQL: formatSQL(sei.LazyInfo.GetOriginalSQL(), maxSQLLength),
 		charset:   sei.Charset,
 		collation: sei.Collation,
 		// PrevSQL is already truncated to cfg.Log.QueryLogMaxLen.
@@ -799,10 +779,10 @@ func newStmtSummaryStats(sei *StmtExecInfo) *stmtSummaryStats {
 	}
 }
 
-func newStmtSummaryByDigestElement(sei *StmtExecInfo, beginTime int64, intervalSeconds int64, warningCount int, affectedRows uint64) *stmtSummaryByDigestElement {
+func newStmtSummaryByDigestElement(sei *StmtExecInfo, beginTime int64, intervalSeconds int64, warningCount int, affectedRows uint64, maxSQLLength int) *stmtSummaryByDigestElement {
 	ssElement := &stmtSummaryByDigestElement{
 		beginTime:        beginTime,
-		stmtSummaryStats: *newStmtSummaryStats(sei),
+		stmtSummaryStats: *newStmtSummaryStats(sei, maxSQLLength),
 	}
 	ssElement.add(sei, intervalSeconds, warningCount, affectedRows)
 	return ssElement
@@ -1073,8 +1053,7 @@ func (ssElement *stmtSummaryByDigestElement) add(sei *StmtExecInfo, intervalSeco
 }
 
 // Truncate SQL to maxSQLLength.
-func formatSQL(sql string) string {
-	maxSQLLength := StmtSummaryByDigestMap.maxSQLLength()
+func formatSQL(sql string, maxSQLLength int) string {
 	length := len(sql)
 	if length > maxSQLLength {
 		var result strings.Builder

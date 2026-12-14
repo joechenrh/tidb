@@ -3011,12 +3011,11 @@ func (e *memtableRetriever) setDataForTrxSummary(ctx sessionctx.Context) error {
 	if !hasProcessPriv {
 		return nil
 	}
-	var rows [][]types.Datum
-	if ctx.GetSessionVars().InMultiKSThinMode {
-		rows = txninfo.Recorder.DumpTrxSummaryForKeyspace(kv.KeyspaceName(ctx.GetStore()))
-	} else {
-		rows = txninfo.Recorder.DumpTrxSummary()
+	recorder := &txninfo.Recorder
+	if dom := domain.GetDomain(ctx); dom != nil && dom.TrxHistoryRecorder() != nil {
+		recorder = dom.TrxHistoryRecorder()
 	}
+	rows := recorder.DumpTrxSummary()
 	e.rows = rows
 	for _, row := range rows {
 		e.recordMemoryConsume(row)
@@ -3449,11 +3448,7 @@ func (r *deadlocksTableRetriever) retrieve(ctx context.Context, sctx sessionctx.
 		}
 
 		r.initialized = true
-		if sctx.GetSessionVars().InMultiKSThinMode {
-			r.deadlocks = deadlockhistory.GlobalDeadlockHistory.GetAllForKeyspace(kv.KeyspaceName(sctx.GetStore()))
-		} else {
-			r.deadlocks = deadlockhistory.GlobalDeadlockHistory.GetAll()
-		}
+		r.deadlocks = deadlockHistory(sctx).GetAll()
 
 		r.batchRetrieverHelper.totalRows = 0
 		for _, d := range r.deadlocks {

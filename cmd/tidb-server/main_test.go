@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/session"
@@ -252,7 +253,7 @@ func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
 	tk.MustExec("set global tidb_gc_life_time = '24h'")
 
 	mgr := &gcv2InitManager{}
-	session.InitializeExternalWorkloadGCV2(context.Background(), store, nil, mgr)
+	session.InitializeExternalWorkloadGCV2(context.Background(), store, domain.GetDomain(tk.Session()), mgr)
 
 	require.Equal(t, 1, mgr.initCnt)
 	require.Equal(t, 24*time.Hour, mgr.gcLifeTime)
@@ -260,7 +261,7 @@ func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
 	t.Run("diagnostic mode", func(t *testing.T) {
 		t.Cleanup(diagnosticmode.SetForTest(true))
 		diagnosticMgr := &gcv2InitManager{}
-		session.InitializeExternalWorkloadGCV2(context.Background(), store, nil, diagnosticMgr)
+		session.InitializeExternalWorkloadGCV2(context.Background(), store, domain.GetDomain(tk.Session()), diagnosticMgr)
 		require.Zero(t, diagnosticMgr.initCnt)
 	})
 }

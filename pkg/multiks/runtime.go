@@ -17,9 +17,7 @@ package multiks
 import (
 	"sync"
 
-	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/copr"
-	"github.com/pingcap/tidb/pkg/store/driver"
 )
 
 // PodRuntime owns the multi-keyspace Manager and tears down process-wide
@@ -47,7 +45,5 @@ func (p *PodRuntime) Close() {
 	p.closeOnce.Do(func() {
 		p.mgr.Close()
 		copr.CloseSharedCoprCache()
-		kvstore.CloseSharedEtcdClients()
-		driver.CloseSharedTransports()
 	})
 }

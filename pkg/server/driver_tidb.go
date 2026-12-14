@@ -295,7 +295,7 @@ func (ts *TiDBStatement) GetRowContainer() *chunk.RowContainer {
 }
 
 func initDriverSessionCtx(
-	store kv.Storage,
+	se sessionapi.Session,
 	connID uint64,
 	capability uint32,
 	collation uint8,
@@ -303,19 +303,15 @@ func initDriverSessionCtx(
 	extensions *extension.SessionExtensions,
 	onClose func(),
 ) (*TiDBContext, error) {
-	se, err := session.CreateSession(store)
-	if err != nil {
-		return nil, err
-	}
 	se.SetTLSState(tlsState)
-	if err = se.SetCollation(int(collation)); err != nil {
+	if err := se.SetCollation(int(collation)); err != nil {
 		se.Close()
 		return nil, err
 	}
 	se.SetClientCapability(capability)
 	se.SetConnectionID(connID)
 	if deploymode.IsStarter() {
-		if err = se.GetSessionVars().SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
+		if err := se.GetSessionVars().SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
 			se.Close()
 			return nil, err
 		}
@@ -331,9 +327,13 @@ func initDriverSessionCtx(
 }
 
 // OpenCtx implements IDriver.
-func (qd *TiDBDriver) OpenCtx(connID uint64, capability uint32, collation uint8, _ string,
+func (qd *TiDBDriver) OpenCtx(_ context.Context, connID uint64, capability uint32, collation uint8, _, _ string,
 	tlsState *tls.ConnectionState, extensions *extension.SessionExtensions) (*TiDBContext, error) {
-	return initDriverSessionCtx(qd.store, connID, capability, collation, tlsState, extensions, nil)
+	se, err := session.CreateSession(qd.store)
+	if err != nil {
+		return nil, err
+	}
+	return initDriverSessionCtx(se, connID, capability, collation, tlsState, extensions, nil)
 }
 
 // GetWarnings implements QueryCtx GetWarnings method.
