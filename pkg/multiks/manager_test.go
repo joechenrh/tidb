@@ -161,6 +161,41 @@ func TestManagerAcquireRejectsInvalidKeyspaceNames(t *testing.T) {
 	require.Zero(t, hydrateCount.Load())
 }
 
+func TestManagerEvictKeyspace(t *testing.T) {
+	mgr := NewManager(Config{MaxActive: 3},
+		WithHydrateFunc(func(context.Context, string) (kv.Storage, *domain.Domain, error) {
+			return nil, nil, nil
+		}),
+		WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {}),
+	)
+	defer mgr.Close()
+
+	for _, ks := range []string{"ks_a", "ks_b", "ks_c"} {
+		h, err := mgr.Acquire(t.Context(), ks)
+		require.NoError(t, err)
+		require.False(t, mgr.EvictKeyspace(ks))
+		h.Release()
+	}
+	require.True(t, mgr.EvictKeyspace("ks_b"))
+	require.False(t, mgr.EvictKeyspace("ks_b"))
+	require.Equal(t, 2, mgr.SnapshotStatus().WarmIdleKeyspaces)
+
+	for _, want := range []int{1, 0} {
+		rec := httptest.NewRecorder()
+		mgr.EvictHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/multi-keyspace/evict?keyspace=ks_c", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var result struct {
+			Evicted int            `json:"evicted"`
+			Status  StatusSnapshot `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		require.Equal(t, want, result.Evicted)
+		require.Len(t, result.Status.Runtimes, 1)
+		require.Equal(t, "ks_a", result.Status.Runtimes[0].Keyspace)
+		require.Equal(t, int64(2), result.Status.TotalEvictions)
+	}
+}
+
 func TestManagerLRUCapacityEviction(t *testing.T) {
 	mgr := NewManager(
 		Config{IdleTimeout: 0, MaxActive: 2},
@@ -289,6 +324,24 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 
 	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha, "SELECT secret FROM app.memories"))
 	require.Equal(t, [][]string{{"beta-only"}}, execSQL(hb, "SELECT secret FROM app.memories"))
+
+	dom := ha.Domain()
+	total, heavy := dom.ThinQueryTotals()
+	release, err := dom.AcquireThinQuerySlot(t.Context(), true)
+	require.NoError(t, err)
+	if release != nil {
+		release()
+	}
+	st := mgr.SnapshotStatus().Runtimes[0]
+	require.Equal(t, "ks_a", st.Keyspace)
+	require.Equal(t, total+1, st.TotalQueries)
+	require.Equal(t, heavy+1, st.HeavyQueries)
+	bytes, cached, tables := dom.InfoCache().Data.CacheStats()
+	require.Positive(t, bytes)
+	require.Positive(t, tables)
+	require.Equal(t, bytes, st.ISV2Bytes)
+	require.Equal(t, cached, st.ISV2CachedTables)
+	require.Equal(t, tables, st.ISV2Tables)
 
 	// Evict both runtimes and verify clean re-hydration with data intact.
 	ha.Release()

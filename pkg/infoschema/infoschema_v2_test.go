@@ -30,6 +30,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCacheStats(t *testing.T) {
+	data := NewData()
+	data.addTableIndex(&tableItem{tableID: 1}, nil)
+	data.addTableIndex(&tableItem{tableID: 2}, nil)
+	data.tableCache.Set(tableCacheKey{tableID: 1}, nil)
+
+	bytes, cached, total := data.CacheStats()
+	require.Positive(t, bytes)
+	require.Equal(t, data.tableCache.Size(), bytes)
+	require.Equal(t, 1, cached)
+	require.Equal(t, 2, total)
+
+	data.byID.Store(nil)
+	_, _, total = data.CacheStats()
+	require.Zero(t, total)
+}
+
 func TestV2Basic(t *testing.T) {
 	r := internal.CreateAutoIDRequirement(t)
 	defer func() {

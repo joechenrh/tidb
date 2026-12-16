@@ -104,6 +104,11 @@ type RuntimeStatus struct {
 	State            string        `json:"state"`
 	DDLState         string        `json:"ddl_state,omitempty"`
 	ActiveConns      int64         `json:"active_conns"`
+	ISV2Bytes        uint64        `json:"isv2_bytes"`
+	ISV2CachedTables int           `json:"isv2_cached_tables"`
+	ISV2Tables       int           `json:"isv2_tables"`
+	TotalQueries     int64         `json:"total_queries"`
+	HeavyQueries     int64         `json:"heavy_queries"`
 	ActiveQueries    int64         `json:"active_queries"`
 	RejectedQueries  int64         `json:"rejected_queries"`
 	MemConsumedBytes int64         `json:"mem_consumed_bytes"`
@@ -616,6 +621,23 @@ func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) {
 	}
 }
 
+// EvictKeyspace evicts the named runtime only if it is idle.
+func (m *Manager) EvictKeyspace(keyspaceName string) bool {
+	m.mu.Lock()
+	entry, ok := m.entries[keyspaceName]
+	if !ok || entry.activeConns != 0 {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.entries, keyspaceName)
+	done := make(chan struct{})
+	m.evicting[keyspaceName] = done
+	m.mu.Unlock()
+
+	m.closeEvicted(entry, "explicit", done)
+	return true
+}
+
 // EvictIdleNow immediately evicts all keyspaces that currently have zero active
 // connections, returning the number of evicted runtimes.
 func (m *Manager) EvictIdleNow() int {
@@ -691,25 +713,19 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		Runtimes:        make([]RuntimeStatus, 0, len(m.entries)),
 	}
 	for _, e := range m.entries {
-		var (
-			ddlState                 string
-			activeQ, rejectedQ, memB int64
-		)
-		if dom := e.domain(); dom != nil {
-			ddlState = dom.ThinDDLState()
-			activeQ, rejectedQ, memB = dom.ThinMetrics()
-		}
 		st := RuntimeStatus{
-			Keyspace:         e.keyspace,
-			DDLState:         ddlState,
-			ActiveConns:      e.activeConns,
-			ActiveQueries:    activeQ,
-			RejectedQueries:  rejectedQ,
-			MemConsumedBytes: memB,
-			HydratedAt:       e.hydratedAt,
-			HydrateDuration:  e.hydrateDuration,
-			HydrateMs:        float64(e.hydrateDuration.Microseconds()) / 1000.0,
-			LastActiveAt:     e.lastActiveAt,
+			Keyspace:        e.keyspace,
+			ActiveConns:     e.activeConns,
+			HydratedAt:      e.hydratedAt,
+			HydrateDuration: e.hydrateDuration,
+			HydrateMs:       float64(e.hydrateDuration.Microseconds()) / 1000.0,
+			LastActiveAt:    e.lastActiveAt,
+		}
+		if dom := e.domain(); dom != nil {
+			st.DDLState = dom.ThinDDLState()
+			st.ActiveQueries, st.RejectedQueries, st.MemConsumedBytes = dom.ThinMetrics()
+			st.TotalQueries, st.HeavyQueries = dom.ThinQueryTotals()
+			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables = dom.ThinISV2Stats()
 		}
 		if e.activeConns > 0 {
 			st.State = "active"

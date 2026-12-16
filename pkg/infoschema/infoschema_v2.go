@@ -188,6 +188,14 @@ func NewData() *Data {
 	return ret
 }
 
+// CacheStats reports cache usage and the number of indexed table versions.
+func (isd *Data) CacheStats() (bytes uint64, cachedTables, totalTables int) {
+	if byID := isd.byID.Load(); byID != nil {
+		totalTables = byID.Len()
+	}
+	return isd.tableCache.Size(), isd.tableCache.Len(), totalTables
+}
+
 // CacheCapacity is exported for testing.
 func (isd *Data) CacheCapacity() uint64 {
 	return isd.tableCache.Capacity()

@@ -37,15 +37,19 @@ func (m *Manager) StatusHandler() http.HandlerFunc {
 	}
 }
 
-// EvictHandler returns an HTTP handler that triggers immediate eviction of all
-// currently idle keyspace runtimes at POST /multi-keyspace/evict.
+// EvictHandler evicts the requested idle keyspace or all idle keyspaces if omitted.
 func (m *Manager) EvictHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		evicted := m.EvictIdleNow()
+		evicted := 0
+		if ks := r.URL.Query().Get("keyspace"); ks == "" {
+			evicted = m.EvictIdleNow()
+		} else if m.EvictKeyspace(ks) {
+			evicted = 1
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]any{
 			"evicted": evicted,

@@ -167,7 +167,14 @@ func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
 // AcquireThinQuerySlot limits heavy queries per keyspace and across the pool.
 // Fast queries only compete for the keyspace's total query slots.
 func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(), error) {
-	if do == nil || !do.thinMode || (do.ksQuerySem == nil && (!heavy || do.globalHeavyQuerySem == nil)) {
+	if do == nil || !do.thinMode {
+		return nil, nil
+	}
+	do.ksTotalQueries.Add(1)
+	if heavy {
+		do.ksHeavyQueries.Add(1)
+	}
+	if do.ksQuerySem == nil && (!heavy || do.globalHeavyQuerySem == nil) {
 		return nil, nil
 	}
 
@@ -200,6 +207,22 @@ func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(),
 		do.ksActiveQueries.Add(-1)
 		release(len(sems))
 	}), nil
+}
+
+// ThinQueryTotals counts query attempts, including rejected queries.
+func (do *Domain) ThinQueryTotals() (totalQueries, heavyQueries int64) {
+	if do == nil {
+		return 0, 0
+	}
+	return do.ksTotalQueries.Load(), do.ksHeavyQueries.Load()
+}
+
+// ThinISV2Stats reports ISv2 cache usage and indexed table versions.
+func (do *Domain) ThinISV2Stats() (bytes uint64, cachedTables, totalTables int) {
+	if do == nil || do.infoCache == nil || do.infoCache.Data == nil {
+		return 0, 0, 0
+	}
+	return do.infoCache.Data.CacheStats()
 }
 
 // ThinMetrics returns lightweight per-keyspace observability counters for

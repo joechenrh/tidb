@@ -708,6 +708,18 @@ func (s *thinCacheSession) ExecuteInternal(context.Context, string, ...any) (sql
 	return nil, errors.New("stop after first privilege query")
 }
 
+func TestThinQueryTotalsWithoutLimits(t *testing.T) {
+	do := &Domain{thinMode: true}
+	for _, heavy := range []bool{false, true} {
+		release, err := do.AcquireThinQuerySlot(t.Context(), heavy)
+		require.NoError(t, err)
+		require.Nil(t, release)
+	}
+	total, heavy := do.ThinQueryTotals()
+	require.Equal(t, int64(2), total)
+	require.Equal(t, int64(1), heavy)
+}
+
 func TestThinCacheWatchClose(t *testing.T) {
 	w := &thinCacheWatcher{events: make(chan string, 8), watches: make(map[string]chan clientv3.WatchResponse)}
 	do := NewMockDomain()

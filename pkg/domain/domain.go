@@ -270,6 +270,8 @@ type Domain struct {
 	ksQuerySem           chan struct{}
 	ksHeavyQuerySem      chan struct{}
 	globalHeavyQuerySem  chan struct{}
+	ksTotalQueries       atomic.Int64
+	ksHeavyQueries       atomic.Int64
 	ksActiveQueries      atomic.Int64
 	ksRejectedQueries    atomic.Int64
 	thinStatsMu          sync.Mutex
