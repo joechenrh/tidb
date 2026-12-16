@@ -246,6 +246,7 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 type Manager struct {
 	cfg               Config
 	hydrateSem        chan struct{}
+	heavyQuerySem     chan struct{}
 	hydrateFn         HydrateFunc
 	closeRuntimeFn    CloseRuntimeFunc
 	sessionMgrFactory func(string, *domain.Domain) sessmgr.Manager
@@ -281,13 +282,14 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:        cfg,
-		hydrateSem: make(chan struct{}, max(2, runtime.GOMAXPROCS(0)*2)),
-		entries:    make(map[string]*runtimeEntry),
-		hydrating:  make(map[string]*hydrateCall),
-		evicting:   make(map[string]chan struct{}),
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:           cfg,
+		heavyQuerySem: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2)),
+		hydrateSem:    make(chan struct{}, max(2, runtime.GOMAXPROCS(0)*2)),
+		entries:       make(map[string]*runtimeEntry),
+		hydrating:     make(map[string]*hydrateCall),
+		evicting:      make(map[string]chan struct{}),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	if cfg.SharedTransport {
 		m.etcdPool = kvstore.NewEtcdPool()
@@ -351,7 +353,8 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*d
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, session.ThinBootstrapOptions{
 		RunDDL: m.cfg.RunDDL, LazyDDL: m.cfg.LazyDDL,
-		ExtWorkloadMgr: extMgr, EtcdPool: m.etcdPool, SessionMgrFactory: factory,
+		GlobalHeavyQuerySem: m.heavyQuerySem,
+		ExtWorkloadMgr:      extMgr, EtcdPool: m.etcdPool, SessionMgrFactory: factory,
 	})
 	if err != nil {
 		if m.cfg.RunDDL {

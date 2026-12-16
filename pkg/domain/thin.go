@@ -92,7 +92,8 @@ func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder { return do.t
 // Every pod serving the keyspace must acknowledge schema changes and maintain
 // its server registration. Lazy DDL defers only workers and owner election
 // until the first AcquireThinDDL.
-func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
+func (do *Domain) StartThin(runDDL, lazyDDL bool, globalHeavyQuerySem chan struct{}) error {
+	do.globalHeavyQuerySem = globalHeavyQuerySem
 	do.initThinGuardrails()
 
 	do.thinDDLRunEnabled = runDDL
@@ -163,43 +164,42 @@ func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
 	return do.ksMemTracker
 }
 
-// AcquireThinQuerySlot acquires a per-keyspace concurrency slot with
-// intra-tenant fast/heavy separation: heavy analytical queries (joins, group-by,
-// aggregations, scans) are capped at PerKeyspaceMaxConcurrency, while fast OLTP
-// queries (single-table point lookups, SHOW, simple DML) use reserved fast
-// slots so heavy queries cannot starve the same tenant's online point queries.
+// AcquireThinQuerySlot limits heavy queries per keyspace and across the pool.
+// Fast queries only compete for the keyspace's total query slots.
 func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(), error) {
-	if do == nil || !do.thinMode || do.ksQuerySem == nil {
+	if do == nil || !do.thinMode || (do.ksQuerySem == nil && (!heavy || do.globalHeavyQuerySem == nil)) {
 		return nil, nil
 	}
+
+	// Wait for heavy capacity before consuming any fast-query headroom.
+	sems := [3]chan struct{}{do.ksQuerySem}
 	if heavy {
+		sems = [3]chan struct{}{do.ksHeavyQuerySem, do.globalHeavyQuerySem, do.ksQuerySem}
+	}
+	release := func(n int) {
+		for i := n - 1; i >= 0; i-- {
+			if sems[i] != nil {
+				<-sems[i]
+			}
+		}
+	}
+	for i, sem := range sems {
+		if sem == nil {
+			continue
+		}
 		select {
-		case do.ksHeavyQuerySem <- struct{}{}:
+		case sem <- struct{}{}:
 		case <-ctx.Done():
+			release(i)
 			do.ksRejectedQueries.Add(1)
 			return nil, ctx.Err()
 		}
 	}
-	select {
-	case do.ksQuerySem <- struct{}{}:
-		do.ksActiveQueries.Add(1)
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				do.ksActiveQueries.Add(-1)
-				<-do.ksQuerySem
-				if heavy {
-					<-do.ksHeavyQuerySem
-				}
-			})
-		}, nil
-	case <-ctx.Done():
-		if heavy {
-			<-do.ksHeavyQuerySem
-		}
-		do.ksRejectedQueries.Add(1)
-		return nil, ctx.Err()
-	}
+	do.ksActiveQueries.Add(1)
+	return sync.OnceFunc(func() {
+		do.ksActiveQueries.Add(-1)
+		release(len(sems))
+	}), nil
 }
 
 // ThinMetrics returns lightweight per-keyspace observability counters for

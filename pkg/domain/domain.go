@@ -269,6 +269,7 @@ type Domain struct {
 	ksMemTracker         *memory.Tracker
 	ksQuerySem           chan struct{}
 	ksHeavyQuerySem      chan struct{}
+	globalHeavyQuerySem  chan struct{}
 	ksActiveQueries      atomic.Int64
 	ksRejectedQueries    atomic.Int64
 	thinStatsMu          sync.Mutex

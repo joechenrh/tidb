@@ -364,6 +364,51 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.NoError(t, rss[0].Close())
 }
 
+func TestGlobalHeavyQueryLimit(t *testing.T) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MultiKeyspace.PerKeyspaceMaxConcurrency = 1
+	})
+
+	shared := make(chan struct{}, 1)
+	newTenant := func() *domain.Domain {
+		store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		dom, err := session.BootstrapThinKeyspaceSession(t.Context(), store, session.ThinBootstrapOptions{
+			RunDDL: true, LazyDDL: true, GlobalHeavyQuerySem: shared,
+		})
+		require.NoError(t, err)
+		t.Cleanup(dom.Close)
+		return dom
+	}
+	first, second := newTenant(), newTenant()
+	release, err := first.AcquireThinQuerySlot(t.Context(), true)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	fast, err := second.AcquireThinQuerySlot(ctx, false)
+	require.NoError(t, err)
+	fast()
+
+	wait, stop := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer stop()
+	_, err = second.AcquireThinQuerySlot(wait, true)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	active, rejected, _ := second.ThinMetrics()
+	require.Zero(t, active)
+	require.Equal(t, int64(1), rejected)
+
+	release()
+	retry, err := second.AcquireThinQuerySlot(ctx, true)
+	require.NoError(t, err)
+	release()
+	require.Len(t, shared, 1)
+	retry()
+	require.Empty(t, shared)
+}
+
 func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()

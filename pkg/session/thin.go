@@ -48,12 +48,13 @@ var (
 
 // ThinBootstrapOptions supplies the services owned by a tenant runtime.
 type ThinBootstrapOptions struct {
-	RunDDL            bool
-	LazyDDL           bool
-	ExtWorkloadMgr    extworkload.Manager
-	EtcdPool          *kvstore.EtcdPool
-	SessionMgr        sessmgr.Manager
-	SessionMgrFactory func(*domain.Domain) sessmgr.Manager
+	GlobalHeavyQuerySem chan struct{}
+	RunDDL              bool
+	LazyDDL             bool
+	ExtWorkloadMgr      extworkload.Manager
+	EtcdPool            *kvstore.EtcdPool
+	SessionMgr          sessmgr.Manager
+	SessionMgrFactory   func(*domain.Domain) sessmgr.Manager
 }
 
 // BootstrapThinKeyspaceSession starts a tenant domain outside the global domain map.
@@ -117,7 +118,7 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		return nil, err
 	}
 
-	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL); err != nil {
+	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL, opts.GlobalHeavyQuerySem); err != nil {
 		return nil, err
 	}
 

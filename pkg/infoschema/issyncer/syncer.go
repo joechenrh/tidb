@@ -222,7 +222,7 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 	ticker := time.Tick(mdlCheckLookDuration)
 	var lastCheckedVersion int64
 	haveJobToCheck := false
-	jobCache := make(map[int64]int64, 1000)
+	jobCache := make(map[int64]int64)
 
 	for {
 		// Wait for channels
@@ -275,7 +275,7 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 
 		// Try to gc jobCache.
 		if len(jobCache) > 1000 {
-			jobCache = make(map[int64]int64, 1000)
+			jobCache = make(map[int64]int64)
 		}
 
 		for jobID, jMDL := range jobs {
