@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -123,6 +124,9 @@ type StatusSnapshot struct {
 	SharedTransport   bool            `json:"shared_transport"`
 	TotalHydrations   int64           `json:"total_hydrations"`
 	TotalEvictions    int64           `json:"total_evictions"`
+	HeapAllocBytes    uint64          `json:"heap_alloc_bytes"`
+	HeapInuseBytes    uint64          `json:"heap_inuse_bytes"`
+	Goroutines        int             `json:"goroutines"`
 	Runtimes          []RuntimeStatus `json:"runtimes"`
 }
 
@@ -655,6 +659,10 @@ func (m *Manager) closeEvicted(entry *runtimeEntry, reason string, done chan str
 
 // SnapshotStatus returns a point-in-time status summary of all hydrated keyspaces.
 func (m *Manager) SnapshotStatus() StatusSnapshot {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	goroutines := runtime.NumGoroutine()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -665,6 +673,9 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		SharedTransport: m.cfg.SharedTransport,
 		TotalHydrations: m.totalHydrations.Load(),
 		TotalEvictions:  m.totalEvictions.Load(),
+		HeapAllocBytes:  ms.HeapAlloc,
+		HeapInuseBytes:  ms.HeapInuse,
+		Goroutines:      goroutines,
 		Runtimes:        make([]RuntimeStatus, 0, len(m.entries)),
 	}
 	for _, e := range m.entries {
