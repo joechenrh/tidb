@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
@@ -34,6 +35,7 @@ import (
 )
 
 type ddlHandlerImpl struct {
+	eventOnce    sync.Once
 	ddlEventCh   chan *notifier.SchemaChangeEvent
 	statsWriter  types.StatsReadWriter
 	statsHandler types.StatsHandle
@@ -46,7 +48,6 @@ func NewDDLHandler(
 	statsHandler types.StatsHandle,
 ) types.DDL {
 	return &ddlHandlerImpl{
-		ddlEventCh:   make(chan *notifier.SchemaChangeEvent, 1000),
 		statsWriter:  statsWriter,
 		statsHandler: statsHandler,
 		sub:          newSubscriber(),
@@ -79,6 +80,9 @@ func (h *ddlHandlerImpl) HandleDDLEvent(ctx context.Context, sctx sessionctx.Con
 
 // DDLEventCh returns ddl events channel in handle.
 func (h *ddlHandlerImpl) DDLEventCh() chan *notifier.SchemaChangeEvent {
+	h.eventOnce.Do(func() {
+		h.ddlEventCh = make(chan *notifier.SchemaChangeEvent, 1000)
+	})
 	return h.ddlEventCh
 }
 

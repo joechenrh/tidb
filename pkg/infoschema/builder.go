@@ -57,6 +57,7 @@ type Builder struct {
 	factory func() (pools.Resource, error)
 	bundleInfoBuilder
 	infoData *Data
+	batch    *indexBatch
 	store    kv.Storage
 	crossKS  bool
 }
@@ -1293,6 +1294,8 @@ func (b *Builder) InitWithDBInfos(dbInfos []*model.DBInfo, policies []*model.Pol
 		//         113: t1
 		// See https://github.com/pingcap/tidb/issues/54796
 		b.infoData.resetBeforeFullLoad(schemaVersion)
+		b.batch = &indexBatch{}
+		defer func() { b.batch = nil }()
 	}
 
 	b.initBundleInfoBuilder()
@@ -1312,6 +1315,9 @@ func (b *Builder) InitWithDBInfos(dbInfos []*model.DBInfo, policies []*model.Pol
 		return err
 	}
 
+	if b.batch != nil {
+		b.batch.publish(b.infoData)
+	}
 	b.sortAllTablesByID()
 
 	return nil
@@ -1372,8 +1378,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 				tableID:       id,
 				schemaVersion: schemaVersion,
 			}
-			btreeSet(&b.infoData.byID, &item)
-			btreeSet(&b.infoData.byName, &item)
+			b.infoData.addTableIndex(&item, b.batch)
 		}
 	}
 	b.addDB(schemaVersion, di, schTbls)
@@ -1386,7 +1391,7 @@ func (b *Builder) addDB(schemaVersion int64, di *model.DBInfo, schTbls *schemaTa
 		if IsSpecialDB(di.Name.L) {
 			b.infoData.addSpecialDB(di, schTbls)
 		} else {
-			b.infoData.addDB(schemaVersion, di)
+			b.infoData.addDBWithBatch(schemaVersion, di, b.batch)
 		}
 	} else {
 		b.infoSchema.addSchema(schTbls)
@@ -1396,13 +1401,13 @@ func (b *Builder) addDB(schemaVersion int64, di *model.DBInfo, schTbls *schemaTa
 func (b *Builder) addTable(schemaVersion int64, di *model.DBInfo, tblInfo *model.TableInfo, tbl table.Table) {
 	if b.enableV2 {
 		b.infoData.addReferredForeignKeys(di.Name, tblInfo, schemaVersion)
-		b.infoData.add(tableItem{
+		b.infoData.addWithBatch(tableItem{
 			dbName:        di.Name,
 			dbID:          di.ID,
 			tableName:     tblInfo.Name,
 			tableID:       tblInfo.ID,
 			schemaVersion: schemaVersion,
-		}, tbl)
+		}, tbl, b.batch)
 	} else {
 		sortedTbls := b.infoSchema.sortedTablesBuckets[tableBucketIdx(tblInfo.ID)]
 		b.infoSchema.sortedTablesBuckets[tableBucketIdx(tblInfo.ID)] = append(sortedTbls, tbl)

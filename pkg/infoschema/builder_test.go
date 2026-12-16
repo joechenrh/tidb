@@ -224,3 +224,33 @@ func TestTableName2IDWithUnloadedTables(t *testing.T) {
 	require.True(t, exists, "UnloadedTable should remain in TableName2ID")
 	require.Equal(t, unloadedTableID, id)
 }
+
+func TestBulkVirtualTables(t *testing.T) {
+	var bulk, incremental *Data
+	build := func(full bool) *Data {
+		data := NewData()
+		b := NewBuilder(nil, 1<<20, nil, data, true)
+		if full {
+			require.NoError(t, b.InitWithDBInfos(nil, nil, nil, nil, 1))
+		} else {
+			require.NoError(t, b.initVirtualTables(1))
+		}
+		return data
+	}
+	single := testing.AllocsPerRun(3, func() { incremental = build(false) })
+	batch := testing.AllocsPerRun(3, func() { bulk = build(true) })
+	t.Logf("allocations per load: bulk %.0f, incremental %.0f", batch, single)
+	require.Less(t, batch, single/2)
+	require.Positive(t, incremental.byID.Load().Len())
+	require.Equal(t, incremental.byID.Load().Len(), bulk.byID.Load().Len())
+	require.Equal(t, incremental.byName.Load().Len(), bulk.byName.Load().Len())
+	incremental.byID.Load().Ascend(func(item *tableItem) bool {
+		byID, ok := bulk.byID.Load().Get(item)
+		require.True(t, ok)
+		require.Equal(t, item, byID)
+		byName, ok := bulk.byName.Load().Get(item)
+		require.True(t, ok)
+		require.Same(t, byID, byName)
+		return true
+	})
+}

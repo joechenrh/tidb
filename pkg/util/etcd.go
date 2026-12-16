@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -71,7 +72,7 @@ func NewSession(ctx context.Context, logPrefix string, etcdCli *clientv3.Client,
 		startTime := time.Now()
 		etcdSession, err = concurrency.NewSession(etcdCli,
 			concurrency.WithTTL(ttl), concurrency.WithContext(ctx))
-		metrics.NewSessionHistogram.WithLabelValues(logPrefix, metrics.RetLabel(err)).Observe(time.Since(startTime).Seconds())
+		metrics.NewSessionHistogram.WithLabelValues(sessionMetricLabel(logPrefix), metrics.RetLabel(err)).Observe(time.Since(startTime).Seconds())
 		if err == nil {
 			break
 		}
@@ -107,4 +108,15 @@ func contextDone(ctx context.Context, err error) error {
 // see https://github.com/etcd-io/etcd/blob/995027f5c1363404e86f7a858ea2833df01f0954/etcdctl/ctlv3/command/printer_simple.go#L118
 func FormatLeaseID(id clientv3.LeaseID) string {
 	return fmt.Sprintf("%016x", id)
+}
+
+func sessionMetricLabel(prefix string) string {
+	tag, _, _ := strings.Cut(prefix, " ")
+	switch tag {
+	case "[ddl]", "[schema]", "[ddl-syncer]", "[Info-syncer]", "[topology-syncer]", "[server-info]", "[server-state]",
+		"[autoid]", "[stats]", "[bindinfo]", "[ttl_job_manager]":
+		return tag
+	default:
+		return "other"
+	}
 }

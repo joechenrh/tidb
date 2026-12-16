@@ -33,7 +33,7 @@ go_test(
     timeout = "short",
     srcs = ["ddl_test.go"],
     flaky = True,
-    shard_count = 26,
+    shard_count = 27,
     deps = [
         ":ddl",
         "//pkg/ddl/notifier",

@@ -17,17 +17,14 @@ package serverstate
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/metrics"
-	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/client/v3/concurrency"
 	atomicutil "go.uber.org/atomic"
 	"go.uber.org/zap"
 )
@@ -36,7 +33,6 @@ const (
 	keyOpDefaultRetryCnt = 3
 	// keyOpDefaultTimeout is the default time out for etcd store.
 	keyOpDefaultTimeout = 1 * time.Second
-	statePrompt         = "global-state-syncer"
 	// StateUpgrading represents the cluster global state is upgrading. It is exports for testing.
 	StateUpgrading = "upgrading"
 	// StateNormalRunning represents the cluster global state is normal running. It is exports for testing.
@@ -88,9 +84,7 @@ func (info *StateInfo) Unmarshal(v []byte) error {
 // etcdSyncer is a Syncer implementation based on etcd.
 type etcdSyncer struct {
 	etcdPath           string
-	prompt             string
 	etcdCli            *clientv3.Client
-	session            *concurrency.Session
 	clusterState       *atomicutil.Pointer[StateInfo]
 	globalStateWatcher util.Watcher
 }
@@ -101,7 +95,6 @@ func NewEtcdSyncer(etcdCli *clientv3.Client, etcdPath string) Syncer {
 		etcdCli:            etcdCli,
 		etcdPath:           etcdPath,
 		clusterState:       atomicutil.NewPointer(NewStateInfo(StateNormalRunning)),
-		prompt:             statePrompt,
 		globalStateWatcher: util.NewWatcher(),
 	}
 }
@@ -113,12 +106,6 @@ func (s *etcdSyncer) Init(ctx context.Context) error {
 	defer func() {
 		metrics.DeploySyncerHistogram.WithLabelValues(metrics.StateSyncerInit, metrics.RetLabel(err)).Observe(time.Since(startTime).Seconds())
 	}()
-
-	logPrefix := fmt.Sprintf("[%s] %s", s.prompt, s.etcdPath)
-	s.session, err = tidbutil.NewSession(ctx, logPrefix, s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
-	if err != nil {
-		return errors.Trace(err)
-	}
 
 	clusterState, err := s.GetGlobalState(ctx)
 	if err != nil {

@@ -190,7 +190,7 @@ type DDL interface {
 	GetScope(status string) vardef.ScopeFlag
 	// Stop stops DDL worker.
 	Stop() error
-	// RegisterStatsHandle registers statistics handle and its corresponding event channel for ddl.
+	// RegisterStatsHandle registers the statistics handle for DDL.
 	RegisterStatsHandle(*handle.Handle)
 	// SchemaSyncer gets the schema syncer.
 	SchemaSyncer() schemaver.Syncer
@@ -348,7 +348,6 @@ type ddlCtx struct {
 	schemaVerSyncer   schemaver.Syncer
 	serverStateSyncer serverstate.Syncer
 
-	ddlEventCh   chan<- *notifier.SchemaChangeEvent
 	lease        time.Duration // lease is schema lease, default 45s, see config.Lease.
 	infoCache    *infoschema.InfoCache
 	statsHandle  *handle.Handle
@@ -671,13 +670,12 @@ func (d *ddl) IsTiFlashPollEnabled() bool {
 	return d.enableTiFlashPoll.Load()
 }
 
-// RegisterStatsHandle registers statistics handle and its corresponding even channel for ddl.
+// RegisterStatsHandle registers the statistics handle for DDL.
 // TODO this is called after ddl started, will cause panic if related DDL are executed
 // in between.
 func (d *ddl) RegisterStatsHandle(h *handle.Handle) {
 	d.ddlCtx.statsHandle = h
 	d.executor.statsHandle = h
-	d.ddlEventCh = h.DDLEventCh()
 }
 
 const noSubJob int64 = -1 // noSubJob indicates the event is not a merged ddl.
@@ -697,8 +695,8 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 	// This maintains compatibility with existing test cases that expect events to be delivered through channels.
 	// In production, DDL events are handled by the notifier system instead.
 	if intest.InTest {
-		ch := jobCtx.oldDDLCtx.ddlEventCh
-		if ch != nil {
+		if h := jobCtx.oldDDLCtx.statsHandle; h != nil {
+			ch := h.DDLEventCh()
 		forLoop:
 			// Try sending the event to the channel with a backoff strategy to avoid blocking indefinitely.
 			// Since most unit tests don't consume events, we make a few attempts and then give up rather

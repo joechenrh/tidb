@@ -132,26 +132,11 @@ func (do *Domain) rebuildSysVarCache(ctx sessionctx.Context) error {
 		return err
 	}
 
-	newSessionCache, newGlobalCache := variable.SysVarCacheValues(tableContents)
-	// In thin multi-keyspace pool mode, multiple tenants share one TiDB process;
-	// execute only tenant-scoped SetGlobal hooks (KeyspaceScopedHook == true) so
-	// persisted tenant settings populate this Domain's KeyspaceVars without
-	// overwriting process-wide singletons for co-hosted keyspaces.
-	for _, sv := range variable.GetSysVars() {
-		if do.thinMode && !sv.KeyspaceScopedHook {
-			continue
-		}
-		sVal, ok := newGlobalCache[sv.Name]
-		// Call the SetGlobal func for this sysvar if it exists.
-		// SET GLOBAL only calls the SetGlobal func on the calling instances.
-		// This ensures it is run on all tidb servers.
-		// This does not apply to INSTANCE scoped vars (HasGlobalScope() is false)
-		if ok && sv.SetGlobal != nil && !sv.SkipSysvarCache() {
-			sVal = sv.ValidateWithRelaxedValidation(ctx.GetSessionVars(), sVal, vardef.ScopeGlobal)
-			err = sv.SetGlobal(context.Background(), ctx.GetSessionVars(), sVal)
-			if err != nil {
-				logutil.BgLogger().Error(fmt.Sprintf("load global variable %s error", sv.Name), zap.Error(err))
-			}
+	newSessionCache, newGlobalCache, hooks := variable.SysVarCacheValuesAndHooks(tableContents, do.thinMode)
+	for _, sv := range hooks {
+		sVal := sv.ValidateWithRelaxedValidation(ctx.GetSessionVars(), newGlobalCache[sv.Name], vardef.ScopeGlobal)
+		if err := sv.SetGlobal(context.Background(), ctx.GetSessionVars(), sVal); err != nil {
+			logutil.BgLogger().Error(fmt.Sprintf("load global variable %s error", sv.Name), zap.Error(err))
 		}
 	}
 

@@ -81,7 +81,10 @@ func (f *fakeSharedRPCClient) SetEventListener(l tikv.ClientEventListener) {
 type transportPDServer struct {
 	pdpb.UnimplementedPDServer
 	keyspacepb.UnimplementedKeyspaceServer
-	addr string
+	addr         string
+	alphaStarted chan struct{}
+	releaseAlpha chan struct{}
+	alphaLoads   atomic.Int32
 }
 
 func (s *transportPDServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
@@ -89,7 +92,11 @@ func (s *transportPDServer) GetMembers(context.Context, *pdpb.GetMembersRequest)
 	return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 1}, Members: []*pdpb.Member{leader}, Leader: leader}, nil
 }
 
-func (*transportPDServer) LoadKeyspace(_ context.Context, req *keyspacepb.LoadKeyspaceRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
+func (s *transportPDServer) LoadKeyspace(_ context.Context, req *keyspacepb.LoadKeyspaceRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
+	if req.Name == "ks_alpha" && s.alphaLoads.Add(1) == 1 {
+		close(s.alphaStarted)
+		<-s.releaseAlpha
+	}
 	id := uint32(101)
 	if req.Name == "ks_beta" {
 		id = 202
@@ -122,7 +129,7 @@ func TestClusterTransport(t *testing.T) {
 	require.NoError(t, err)
 	server := grpc.NewServer()
 	addr := "http://" + listener.Addr().String()
-	pd := &transportPDServer{addr: addr}
+	pd := &transportPDServer{addr: addr, alphaStarted: make(chan struct{}), releaseAlpha: make(chan struct{})}
 	pdpb.RegisterPDServer(server, pd)
 	keyspacepb.RegisterKeyspaceServer(server, pd)
 	go server.Serve(listener)
@@ -132,13 +139,51 @@ func TestClusterTransport(t *testing.T) {
 	defer tr.Close()
 	_, err = tr.OpenKeyspaceStore("")
 	require.ErrorContains(t, err, "keyspace name")
-	alpha, err := tr.OpenKeyspaceStore("ks_alpha")
-	require.NoError(t, err)
-	beta, err := tr.OpenKeyspaceStore("ks_beta")
-	require.NoError(t, err)
+	type result struct {
+		store *tikvStore
+		err   error
+	}
+	open := func(name string) <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			store, err := tr.OpenKeyspaceStore(name)
+			st, _ := store.(*tikvStore)
+			ch <- result{st, err}
+		}()
+		return ch
+	}
+	first := open("ks_alpha")
+	select {
+	case <-pd.alphaStarted:
+	case <-time.After(5 * time.Second):
+		close(pd.releaseAlpha)
+		t.Fatal("alpha did not reach PD")
+	}
+	second := open("ks_alpha")
+	other := open("ks_beta")
+	var b result
+	select {
+	case b = <-other:
+		close(pd.releaseAlpha)
+	case <-time.After(2 * time.Second):
+		close(pd.releaseAlpha)
+		t.Error("beta blocked behind alpha")
+		b = <-other
+	}
+	a, again := <-first, <-second
+	require.NoError(t, a.err)
+	require.NoError(t, again.err)
+	require.NoError(t, b.err)
+	require.Same(t, a.store, again.store)
+	require.EqualValues(t, 1, pd.alphaLoads.Load())
+	alpha, beta := a.store, b.store
 	require.NotEqual(t, alpha.GetCodec().GetKeyspaceID(), beta.GetCodec().GetKeyspaceID())
-	require.False(t, alpha.(*tikvStore).enableGC)
+	require.False(t, alpha.enableGC)
 	require.NoError(t, alpha.Close())
+	reopened, err := tr.OpenKeyspaceStore("ks_alpha")
+	require.NoError(t, err)
+	require.NotSame(t, alpha, reopened)
+	require.NoError(t, reopened.Close())
 	require.NoError(t, beta.Close())
 	tr.Close()
 }

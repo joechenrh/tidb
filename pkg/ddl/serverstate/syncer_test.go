@@ -64,6 +64,9 @@ func TestStateSyncerSimple(t *testing.T) {
 	serverStateSyncer := serverstate.NewEtcdSyncer(cli, util2.ServerGlobalState)
 	// TODO: We can remove it when we call it in newDDL.
 	require.NoError(t, serverStateSyncer.Init(ctx))
+	leases, err := cli.Leases(ctx)
+	require.NoError(t, err)
+	require.Empty(t, leases.Leases)
 
 	// for GetGlobalState
 	// for the initial state

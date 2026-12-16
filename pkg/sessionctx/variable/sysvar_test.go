@@ -2479,7 +2479,27 @@ func TestSkipInitIsUsed(t *testing.T) {
 	}
 }
 
+func TestSysVarCacheHooks(t *testing.T) {
+	sv := &SysVar{Name: "test_cache_hook", Scope: vardef.ScopeGlobal, Value: "a", SetGlobal: func(context.Context, *SessionVars, string) error { return nil }}
+	RegisterSysVar(sv)
+	defer UnregisterSysVar(sv.Name)
+	_, _, hooks := SysVarCacheValuesAndHooks(nil, false)
+	require.Contains(t, hooks, sv)
+	_, _, hooks = SysVarCacheValuesAndHooks(nil, true)
+	require.NotContains(t, hooks, sv)
+	scoped := *sv
+	scoped.KeyspaceScopedHook = true
+	RegisterSysVar(&scoped)
+	_, _, hooks = SysVarCacheValuesAndHooks(nil, true)
+	require.Contains(t, hooks, &scoped)
+	UnregisterSysVar(sv.Name)
+	_, global, hooks := SysVarCacheValuesAndHooks(nil, true)
+	require.NotContains(t, hooks, &scoped)
+	require.NotContains(t, global, sv.Name)
+}
+
 func TestSysVarCacheValues(t *testing.T) {
+	require.Less(t, testing.AllocsPerRun(3, func() { SysVarCacheValues(map[string]string{}) }), float64(len(GetSysVars())))
 	RegisterSysVar(&SysVar{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: "test_cache_session_var", Value: "a"})
 	RegisterSysVar(&SysVar{Scope: vardef.ScopeGlobal, Name: "test_cache_global_var", Value: "b"})
 	RegisterSysVar(&SysVar{Scope: vardef.ScopeGlobal, Name: "test_cache_config_var", Value: "c", IsInitedFromConfig: true})

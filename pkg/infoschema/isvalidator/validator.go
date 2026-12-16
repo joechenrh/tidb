@@ -51,9 +51,8 @@ type validator struct {
 func New(lease time.Duration) validatorapi.Validator {
 	intest.Assert(lease > 0, "lease should be greater than 0")
 	return &validator{
-		isStarted:        true,
-		lease:            lease,
-		deltaSchemaInfos: make([]deltaSchemaInfo, 0, vardef.DefTiDBMaxDeltaSchemaCount),
+		isStarted: true,
+		lease:     lease,
 	}
 }
 

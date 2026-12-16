@@ -33,6 +33,14 @@ func reduceIntervals(t testing.TB) {
 	})
 }
 
+func TestOwnerTransitionManager(t *testing.T) {
+	d := &ddl{enableHostServices: true}
+	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
+	require.Same(t, d.storageClassTransitionManager, d.ownerTransitionManager())
+	d.enableHostServices = false
+	require.Nil(t, d.ownerTransitionManager())
+}
+
 func TestMustReloadSchemas(t *testing.T) {
 	reduceIntervals(t)
 	assertReady := func(t *testing.T, ch <-chan struct{}, expected bool) {

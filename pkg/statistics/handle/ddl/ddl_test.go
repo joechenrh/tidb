@@ -32,6 +32,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDDLEventChannel(t *testing.T) {
+	h := ddl.NewDDLHandler(nil, nil)
+	initOnly := testing.AllocsPerRun(5, func() { h = ddl.NewDDLHandler(nil, nil) })
+	withChannel := testing.AllocsPerRun(5, func() {
+		h = ddl.NewDDLHandler(nil, nil)
+		h.DDLEventCh()
+	})
+	require.Less(t, initOnly, withChannel)
+	ch := h.DDLEventCh()
+	require.Equal(t, 1000, cap(ch))
+	require.True(t, ch == h.DDLEventCh())
+}
+
 func TestSubscriberHandlesMaterializedViewMetadataEvents(t *testing.T) {
 	mvInfo := &model.TableInfo{ID: 1, Name: ast.NewCIStr("mv")}
 	mlogInfo := &model.TableInfo{ID: 2, Name: ast.NewCIStr("$mlog$t")}

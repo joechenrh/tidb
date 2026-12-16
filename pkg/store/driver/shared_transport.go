@@ -59,6 +59,7 @@ type ClusterTransport struct {
 	oracle       oracle.Oracle
 	safeTS       *tikv.SharedSafeTSCache
 	metaInfoByKS map[string]*metaservice.Info // protected by mc
+	opening      map[string]chan struct{}     // protected by mc
 	closed       atomic.Bool
 }
 
@@ -131,6 +132,7 @@ func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.C
 		oracle:       sharedOracle,
 		safeTS:       safeTS,
 		metaInfoByKS: make(map[string]*metaservice.Info),
+		opening:      make(map[string]chan struct{}),
 	}
 	logutil.BgLogger().Info("created shared TiKV/PD cluster transport and region cache", zap.Uint64("clusterID", clusterID))
 	return tr, nil
@@ -138,7 +140,9 @@ func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.C
 
 func (tr *ClusterTransport) getMetaServiceInfo(codec tikv.Codec) (*metaservice.Info, error) {
 	ks := string(codec.GetKeyspace())
+	mc.Lock()
 	cached, ok := tr.metaInfoByKS[ks]
+	mc.Unlock()
 	if ok {
 		return cached, nil
 	}
@@ -149,7 +153,9 @@ func (tr *ClusterTransport) getMetaServiceInfo(codec tikv.Codec) (*metaservice.I
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	mc.Lock()
 	tr.metaInfoByKS[ks] = info
+	mc.Unlock()
 	return info, nil
 }
 
@@ -264,11 +270,37 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 	d.setDefaultAndOptions(opts...)
 	uuid := "tikv-" + strconv.FormatUint(tr.clusterID, 10) + "/" + keyspaceName
 	key := storeKey{uuid: uuid, transport: tr}
-	mc.Lock()
-	defer mc.Unlock()
-	if store, ok := mc.cache[key]; ok {
+	for {
+		mc.Lock()
+		if store := mc.cache[key]; store != nil {
+			mc.Unlock()
+			return store, nil
+		}
+		if done := tr.opening[keyspaceName]; done != nil {
+			mc.Unlock()
+			<-done
+			continue
+		}
+		done := make(chan struct{})
+		tr.opening[keyspaceName] = done
+		mc.Unlock()
+
+		store, err := tr.openKeyspaceStore(key, keyspaceName, &d)
+		mc.Lock()
+		if err == nil {
+			mc.cache[key] = store
+		}
+		delete(tr.opening, keyspaceName)
+		close(done)
+		mc.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		return store, nil
 	}
+}
+
+func (tr *ClusterTransport) openKeyspaceStore(key storeKey, keyspaceName string, d *TiKVDriver) (*tikvStore, error) {
 	pdClient, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, nonClosingPDClient{Client: tr.pdCli}, keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -290,7 +322,7 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 		tikv.WithLazyTxnSafePoint(),
 	}
 	s, err := tikv.NewKVStore(
-		uuid,
+		key.uuid,
 		pdClient,
 		spkv,
 		&injectTraceClient{Client: ksRPCClient},

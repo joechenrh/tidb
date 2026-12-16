@@ -4600,12 +4600,25 @@ func setPipelinedDmlResourcePolicy(s *SessionVars, val string) error {
 // A sysvar initialized from config keeps the value of this instance. On Starter,
 // it also replaces max_allowed_packet in tableContents with the config value.
 func SysVarCacheValues(tableContents map[string]string) (session, global map[string]string) {
+	session, global, _ = sysVarCacheValues(tableContents, false, false)
+	return
+}
+
+// SysVarCacheValuesAndHooks snapshots cache values and applicable immutable hooks
+// together. Callers run the hooks after releasing the registry lock.
+func SysVarCacheValuesAndHooks(tableContents map[string]string, thin bool) (session, global map[string]string, hooks []*SysVar) {
+	return sysVarCacheValues(tableContents, true, thin)
+}
+
+func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool) (session, global map[string]string, hooks []*SysVar) {
 	if deploymode.IsStarter() {
 		overrideSysVarWithConfig(tableContents)
 	}
 	session = make(map[string]string)
 	global = make(map[string]string)
-	for _, sv := range GetSysVars() {
+	sysVarsLock.RLock()
+	defer sysVarsLock.RUnlock()
+	for _, sv := range sysVars {
 		value := sv.Value
 		if tableValue, ok := tableContents[sv.Name]; ok && !sv.IsInitedFromConfig {
 			value = tableValue
@@ -4617,9 +4630,12 @@ func SysVarCacheValues(tableContents map[string]string) (session, global map[str
 		}
 		if sv.HasGlobalScope() {
 			global[sv.Name] = value
+			if collectHooks && sv.SetGlobal != nil && (!thin || sv.KeyspaceScopedHook) && !sv.SkipSysvarCache() {
+				hooks = append(hooks, sv)
+			}
 		}
 	}
-	return session, global
+	return session, global, hooks
 }
 
 // overrideSysVarWithConfig replaces the sysvars in tableContents that the config

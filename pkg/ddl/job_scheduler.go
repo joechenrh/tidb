@@ -96,6 +96,13 @@ type ownerListener struct {
 
 var _ owner.Listener = (*ownerListener)(nil)
 
+func (d *ddl) ownerTransitionManager() *storageClassTransitionManager {
+	if !d.enableHostServices {
+		return nil
+	}
+	return d.storageClassTransitionManager
+}
+
 func (l *ownerListener) OnBecomeOwner() {
 	ctx, cancelFunc := context.WithCancelCause(l.ddl.ddlCtx.ctx)
 	sysTblMgr := systable.NewManager(l.ddl.sessPool)
@@ -110,7 +117,7 @@ func (l *ownerListener) OnBecomeOwner() {
 		schemaVerMgr:                  newSchemaVersionManager(l.ddl.store),
 		schemaVerSyncer:               l.ddl.schemaVerSyncer,
 		eventPublishStore:             l.ddl.eventPublishStore,
-		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
+		storageClassTransitionManager: l.ddl.ownerTransitionManager(),
 		storageClassTransitionReadyCh: make(chan struct{}),
 
 		ddlCtx:         l.ddl.ddlCtx,

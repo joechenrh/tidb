@@ -41,6 +41,7 @@ func subTestSchemaValidatorGeneral(t *testing.T) {
 	wg.Run(func() { serverFunc(leaseGrantCh, exit) })
 
 	validator := New(lease).(*validator)
+	require.Zero(t, cap(validator.deltaSchemaInfos))
 	require.True(t, validator.IsStarted())
 
 	for range 3 {

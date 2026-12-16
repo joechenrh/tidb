@@ -148,3 +148,11 @@ func TestDupProto(t *testing.T) {
 	p2.Backend.(*pb.StorageBackend_S3).S3.Endpoint = "127.0.0.2"
 	require.Equal(t, p.Backend.(*pb.StorageBackend_S3).S3.Endpoint, "127.0.0.1")
 }
+
+func TestSessionMetricLabel(t *testing.T) {
+	for _, tag := range []string{"[ddl]", "[schema]", "[ddl-syncer]", "[Info-syncer]", "[topology-syncer]"} {
+		require.Equal(t, tag, sessionMetricLabel(tag+" /tidb/ddl/owner ownerID=44d34d8b-320e-46ac-a037-48ae9649a83e"))
+		require.Equal(t, tag, sessionMetricLabel(tag+" /tidb/ddl/all_schema_versions/fee1eb20-cc52-4168-8f55-25a18d1fb2dc"))
+	}
+	require.Equal(t, "other", sessionMetricLabel("[unknown-123] /key"))
+}

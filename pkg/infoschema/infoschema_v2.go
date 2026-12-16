@@ -83,12 +83,17 @@ func (si *schemaItem) Name() string {
 
 // btreeSet updates the btree.
 // Concurrent write is supported, but should be avoided as much as possible.
-func btreeSet[T any](ptr *atomic.Pointer[btree.BTreeG[T]], item T) {
+func btreeSet[T any](ptr *atomic.Pointer[btree.BTreeG[T]], items ...T) {
+	if len(items) == 0 {
+		return
+	}
 	succ := false
 	for !succ {
 		var t = ptr.Load()
 		t2 := t.Clone()
-		t2.ReplaceOrInsert(item)
+		for _, item := range items {
+			t2.ReplaceOrInsert(item)
+		}
 		succ = ptr.CompareAndSwap(t, t2)
 		if !succ {
 			logutil.BgLogger().Info("infoschema v2 btree concurrently multiple writes detected, this should be rare")
@@ -193,9 +198,40 @@ func (isd *Data) SetCacheCapacity(capacity uint64) {
 	isd.tableCache.SetCapacityAndWaitEvict(capacity)
 }
 
+// A full load can share Data with older schema versions. Stage the new
+// entries privately so each index needs only one copy-on-write update.
+type indexBatch struct {
+	tables      []*tableItem
+	partitions  []partitionItem
+	resident    []tableInfoItem
+	schemas     []schemaItem
+	schemaNames []schemaIDName
+}
+
+func (batch *indexBatch) publish(isd *Data) {
+	btreeSet(&isd.byID, batch.tables...)
+	btreeSet(&isd.byName, batch.tables...)
+	btreeSet(&isd.pid2tid, batch.partitions...)
+	btreeSet(&isd.tableInfoResident, batch.resident...)
+	btreeSet(&isd.schemaID2Name, batch.schemaNames...)
+	btreeSet(&isd.schemaMap, batch.schemas...)
+}
+
+func (isd *Data) addTableIndex(item *tableItem, batch *indexBatch) {
+	if batch != nil {
+		batch.tables = append(batch.tables, item)
+		return
+	}
+	btreeSet(&isd.byID, item)
+	btreeSet(&isd.byName, item)
+}
+
 func (isd *Data) add(item tableItem, tbl table.Table) {
-	btreeSet(&isd.byID, &item)
-	btreeSet(&isd.byName, &item)
+	isd.addWithBatch(item, tbl, nil)
+}
+
+func (isd *Data) addWithBatch(item tableItem, tbl table.Table, batch *indexBatch) {
+	isd.addTableIndex(&item, batch)
 	// Virtual/special system tables (INFORMATION_SCHEMA, PERFORMANCE_SCHEMA,
 	// METRICS_SCHEMA) are always served from isd.specials and never read from
 	// tableCache; skipping Sieve insertion saves ~350 entries per keyspace.
@@ -205,16 +241,26 @@ func (isd *Data) add(item tableItem, tbl table.Table) {
 	ti := tbl.Meta()
 	if pi := ti.GetPartitionInfo(); pi != nil {
 		for _, def := range pi.Definitions {
-			btreeSet(&isd.pid2tid, partitionItem{def.ID, item.schemaVersion, tbl.Meta().ID, false})
+			part := partitionItem{def.ID, item.schemaVersion, ti.ID, false}
+			if batch != nil {
+				batch.partitions = append(batch.partitions, part)
+			} else {
+				btreeSet(&isd.pid2tid, part)
+			}
 		}
 	}
 	if infoschemacontext.HasSpecialAttributes(ti) {
-		btreeSet(&isd.tableInfoResident, tableInfoItem{
+		resident := tableInfoItem{
 			dbName:        item.dbName,
 			tableID:       item.tableID,
 			schemaVersion: item.schemaVersion,
 			tableInfo:     ti,
-			tomb:          false})
+			tomb:          false}
+		if batch != nil {
+			batch.resident = append(batch.resident, resident)
+		} else {
+			btreeSet(&isd.tableInfoResident, resident)
+		}
 	}
 }
 
@@ -223,9 +269,20 @@ func (isd *Data) addSpecialDB(di *model.DBInfo, tables *schemaTables) {
 }
 
 func (isd *Data) addDB(schemaVersion int64, dbInfo *model.DBInfo) {
+	isd.addDBWithBatch(schemaVersion, dbInfo, nil)
+}
+
+func (isd *Data) addDBWithBatch(schemaVersion int64, dbInfo *model.DBInfo, batch *indexBatch) {
 	dbInfo.Deprecated.Tables = nil
-	btreeSet(&isd.schemaID2Name, schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name})
-	btreeSet(&isd.schemaMap, schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo})
+	name := schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name}
+	schema := schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo}
+	if batch != nil {
+		batch.schemaNames = append(batch.schemaNames, name)
+		batch.schemas = append(batch.schemas, schema)
+		return
+	}
+	btreeSet(&isd.schemaID2Name, name)
+	btreeSet(&isd.schemaMap, schema)
 }
 
 func (isd *Data) remove(item tableItem) {

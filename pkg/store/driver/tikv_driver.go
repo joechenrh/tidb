@@ -257,7 +257,13 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if d.txnLocalLatches.Enabled {
 		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
 	}
-	return buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, storeKey{uuid: uuid})
+	key := storeKey{uuid: uuid}
+	store, err := buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, key)
+	if err != nil {
+		return nil, err
+	}
+	mc.cache[key] = store
+	return store, nil
 }
 
 func buildTiKVStore(
@@ -269,7 +275,7 @@ func buildTiKVStore(
 	keyspaceName string,
 	metaServiceInfo *metaservice.Info,
 	key storeKey,
-) (kv.Storage, error) {
+) (*tikvStore, error) {
 	var (
 		coprStore *copr.Store
 		err       error
@@ -314,7 +320,6 @@ func buildTiKVStore(
 		metaServiceInfo: metaServiceInfo,
 	}
 
-	mc.cache[key] = store
 	return store, nil
 }
 
