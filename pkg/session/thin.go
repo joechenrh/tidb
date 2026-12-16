@@ -196,7 +196,21 @@ func detachExternalWorkloadManager(dom *domain.Domain, mgr extworkload.Manager) 
 //     the same tenant cannot starve its own online point queries.
 //   - guard=true, heavy=true: joins, aggregations, sorting, unions, subqueries,
 //     and batch operations compete for the bounded heavy-query semaphore.
-func classifyThinQuery(stmtNode ast.StmtNode) (guard bool, heavy bool) {
+func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard bool, heavy bool) {
+	if exec, ok := stmtNode.(*ast.ExecuteStmt); ok {
+		// Binary execution carries the prepared statement directly. SQL EXECUTE may only have its name.
+		prepared := exec.PrepStmt
+		if prepared == nil && exec.Name != "" && vars != nil {
+			var err error
+			prepared, err = vars.GetPreparedStmtByName(exec.Name)
+			if err != nil {
+				return true, true
+			}
+		}
+		if plan, ok := prepared.(*plannercore.PlanCacheStmt); ok && plan != nil && plan.PreparedAst != nil && plan.PreparedAst.Stmt != nil {
+			stmtNode = plan.PreparedAst.Stmt
+		}
+	}
 	switch st := stmtNode.(type) {
 	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt, *ast.PrepareStmt:
 		return false, false

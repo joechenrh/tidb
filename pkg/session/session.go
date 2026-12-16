@@ -2526,7 +2526,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		releaseQuerySlot                        func()
 	)
 	if !s.sessionVars.InRestrictedSQL {
-		if guard, heavy := classifyThinQuery(stmtNode); guard {
+		if guard, heavy := classifyThinQuery(stmtNode, s.sessionVars); guard {
 			if dom := domain.GetDomain(s); dom != nil {
 				var acquireErr error
 				releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlot(ctx, heavy)
