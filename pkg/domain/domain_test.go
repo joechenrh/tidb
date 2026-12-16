@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
+	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -43,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
@@ -51,6 +53,7 @@ import (
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
 )
 
@@ -671,4 +674,73 @@ func TestIsAnalyzeTableSQL(t *testing.T) {
 	for _, tt := range tests {
 		require.True(t, isAnalyzeTableSQL(tt.sql))
 	}
+}
+
+type thinCacheWatcher struct {
+	clientv3.Watcher
+	events  chan string
+	watches map[string]chan clientv3.WatchResponse
+}
+
+func (w *thinCacheWatcher) Watch(_ context.Context, key string, _ ...clientv3.OpOption) clientv3.WatchChan {
+	ch := make(chan clientv3.WatchResponse)
+	w.watches[key] = ch
+	w.events <- key
+	return ch
+}
+
+type thinCacheSession struct {
+	*mock.Context
+	events chan string
+}
+
+func (s *thinCacheSession) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
+	return s
+}
+
+func (s *thinCacheSession) ExecRestrictedSQL(context.Context, []sqlexec.OptionFuncAlias, string, ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+	s.events <- "sysvars"
+	return nil, nil, nil
+}
+
+func (s *thinCacheSession) ExecuteInternal(context.Context, string, ...any) (sqlexec.RecordSet, error) {
+	s.events <- "privileges"
+	return nil, errors.New("stop after first privilege query")
+}
+
+func TestThinCacheWatchClose(t *testing.T) {
+	w := &thinCacheWatcher{events: make(chan string, 8), watches: make(map[string]chan clientv3.WatchResponse)}
+	do := NewMockDomain()
+	do.ctx = t.Context()
+	do.exit = make(chan struct{})
+	do.wg = util.NewWaitGroupEnhancedWrapper("thin", do.exit, false)
+	do.thinMode = true
+	do.ksVars = vardef.NewKeyspaceVars()
+	do.ksVars.AccelerateUserCreationUpdate.Store(false)
+	do.etcdClient = &clientv3.Client{Watcher: w}
+	do.sysSessionPool = util.NewSessionPool(1, func() (pools.Resource, error) {
+		return &thinCacheSession{Context: mock.NewContext(), events: w.events}, nil
+	}, nil, nil, nil)
+	defer do.sysSessionPool.Close()
+	defer do.wg.Wait()
+	defer close(do.exit)
+	require.NoError(t, do.LoadPrivilegeAndSysVarThin(true))
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-w.events:
+			require.Equal(t, want, got)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("waiting for %s", want)
+		}
+	}
+	expect("sysvars")
+	expect(privilegeKey)
+	expect(ddlutil.SysVarCacheKey)
+	close(w.watches[ddlutil.SysVarCacheKey])
+	expect(ddlutil.SysVarCacheKey)
+	expect("sysvars")
+	close(w.watches[privilegeKey])
+	expect(privilegeKey)
+	expect("privileges")
 }

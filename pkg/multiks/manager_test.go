@@ -23,8 +23,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -33,6 +35,8 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestManagerSingleflightAndRefcount(t *testing.T) {
@@ -310,10 +314,17 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
+	core, logs := observer.New(zap.InfoLevel)
+	defer log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})()
 	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
+	for _, loop := range []string{"loadSchemaInLoop", "mdlCheckLoop", "infoSyncerKeeper"} {
+		events := logs.FilterField(zap.String("process", loop)).All()
+		require.NotEmpty(t, events, loop)
+		require.Equal(t, "background process started", events[len(events)-1].Message, loop)
+	}
 	// Before any DDL runs, DDL workers must stay dormant.
 	require.Equal(t, "dormant", dom.ThinDDLState(), "lazy DDL must stay dormant before first DDL statement")
 
@@ -453,4 +464,58 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	require.False(t, loadedStats.Pseudo, "lazy stats loader must populate real stats on first CBO compile")
 	require.Equal(t, int64(8), loadedStats.RealtimeCount)
 	require.Equal(t, "2.00", explainEstRows, "cold-wake EXPLAIN must use real TopN/histogram selectivity instead of pseudo 10.00")
+}
+
+func TestManagerHydrationAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan string, 3)
+		release := make(chan struct{})
+		m := NewManager(Config{}, WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+			started <- ks
+			select {
+			case <-release:
+				return nil, nil, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}), WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) {}))
+		defer m.Close()
+		m.hydrateSem = make(chan struct{}, 1)
+		acquire := func(ctx context.Context, ks string) <-chan error {
+			result := make(chan error, 1)
+			go func() {
+				h, err := m.Acquire(ctx, ks)
+				if err == nil {
+					h.Release()
+				}
+				result <- err
+			}()
+			synctest.Wait()
+			return result
+		}
+
+		first := acquire(t.Context(), "first")
+		require.Equal(t, "first", <-started)
+		ctx, cancel := context.WithCancel(t.Context())
+		caller := acquire(ctx, "second")
+		peer := acquire(t.Context(), "second")
+		cancel()
+		require.ErrorIs(t, <-caller, context.Canceled)
+		require.Empty(t, started)
+		release <- struct{}{}
+		require.NoError(t, <-first)
+		require.Equal(t, "second", <-started)
+
+		release <- struct{}{}
+		require.NoError(t, <-peer)
+
+		running := acquire(t.Context(), "third")
+		require.Equal(t, "third", <-started)
+		queued := acquire(t.Context(), "fourth")
+		m.Close()
+		require.ErrorIs(t, <-running, context.Canceled)
+		require.ErrorIs(t, <-queued, errManagerClosed)
+		require.Empty(t, started)
+		require.Empty(t, m.hydrating)
+	})
 }

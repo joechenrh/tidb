@@ -89,9 +89,9 @@ func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder { return do.t
 // slow query, topology sync, log backup, replica check, RU writer, serverID
 // keeper) are intentionally omitted.
 //
-// When runDDL and lazyDDL are both true, DDL workers, DDL owner election,
-// MDLCheckLoop, and ServerInfoSyncLoop are deferred until AcquireThinDDL is
-// triggered by the keyspace's first DDL statement.
+// Every pod serving the keyspace must acknowledge schema changes and maintain
+// its server registration. Lazy DDL defers only workers and owner election
+// until the first AcquireThinDDL.
 func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	do.initThinGuardrails()
 
@@ -111,6 +111,12 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool) error {
 	do.wg.Run(func() {
 		do.isSyncer.SyncLoop(do.ctx)
 	}, "loadSchemaInLoop")
+	do.wg.Run(func() {
+		do.isSyncer.MDLCheckLoop(do.ctx)
+	}, "mdlCheckLoop")
+	do.wg.Run(func() {
+		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
+	}, "infoSyncerKeeper")
 
 	return nil
 }
@@ -268,13 +274,6 @@ func (do *Domain) startThinDDLLocked() error {
 	do.minJobIDRefresher = do.ddl.GetMinJobIDRefresher()
 	do.isSyncer.SetMinJobIDRefresher(do.minJobIDRefresher)
 
-	do.wg.Run(func() {
-		do.isSyncer.MDLCheckLoop(do.ctx)
-	}, "mdlCheckLoop")
-	do.wg.Run(func() {
-		do.info.ServerInfoSyncer().ServerInfoSyncLoop(do.store, do.exit)
-	}, "infoSyncerKeeper")
-
 	do.thinDDLStarted.Store(true)
 	do.thinDDLSleeping.Store(false)
 	do.thinDDLLastUsed.Store(time.Now().UnixNano())
@@ -283,10 +282,8 @@ func (do *Domain) startThinDDLLocked() error {
 	return nil
 }
 
-// SleepThinDDLIfIdle retires the DDL owner and shuts down the heavy DDL worker
-// pool (~60+ goroutines and etcd owner lease) when a keyspace has executed no
-// DDL for at least idleTimeout. Subsequent DDL statements seamlessly re-campaign
-// and restart the worker pool via AcquireThinDDL.
+// SleepThinDDLIfIdle cancels the idle owner's campaign but leaves DDL workers
+// running. AcquireThinDDL resumes campaigning on the next DDL statement.
 func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 	if do == nil || !do.thinMode || !do.thinDDLRunEnabled || idleTimeout <= 0 {
 		return false
@@ -545,6 +542,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 			case <-do.exit:
 				return
 			case resp, ok := <-privWatchCh:
+				var event PrivilegeEvent
 				if !ok {
 					if do.ctx.Err() != nil {
 						return
@@ -552,21 +550,21 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					logutil.BgLogger().Warn("thin privilege watch channel closed")
 					privWatchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
 					privErrCnt++
-					if privErrCnt > 10 {
-						time.Sleep(time.Duration(privErrCnt) * time.Second)
+					event.All = true
+				} else {
+					privErrCnt = 0
+					event = do.batchReadMoreData(privWatchCh, do.decodePrivilegeEvent(resp))
+					if !event.All && len(event.UserList) == 0 {
+						continue
 					}
-					continue
-				}
-				privErrCnt = 0
-				event := do.decodePrivilegeEvent(resp)
-				event = do.batchReadMoreData(privWatchCh, event)
-				if !event.All && len(event.UserList) == 0 {
-					continue
 				}
 				err := privReloadEvent(do.privHandle, &event, do.KeyspaceVars())
 				metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 				if err != nil {
 					logutil.BgLogger().Error("load privilege failed", zap.Error(err))
+				}
+				if privErrCnt > 10 {
+					time.Sleep(time.Duration(privErrCnt) * time.Second)
 				}
 			case _, ok := <-sysVarWatchCh:
 				if !ok {
@@ -576,16 +574,16 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					logutil.BgLogger().Warn("thin sysvar watch channel closed")
 					sysVarWatchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
 					sysVarErrCnt++
-					if sysVarErrCnt > 10 {
-						time.Sleep(time.Duration(sysVarErrCnt) * time.Second)
-					}
-					continue
+				} else {
+					sysVarErrCnt = 0
 				}
-				sysVarErrCnt = 0
 				err := do.rebuildSysVarCache(nil)
 				metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 				if err != nil {
 					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
+				}
+				if sysVarErrCnt > 10 {
+					time.Sleep(time.Duration(sysVarErrCnt) * time.Second)
 				}
 			case <-ticker.C:
 				if loadPriv {

@@ -245,6 +245,7 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // co-hosted keyspace runtimes.
 type Manager struct {
 	cfg               Config
+	hydrateSem        chan struct{}
 	hydrateFn         HydrateFunc
 	closeRuntimeFn    CloseRuntimeFunc
 	sessionMgrFactory func(string, *domain.Domain) sessmgr.Manager
@@ -280,12 +281,13 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:       cfg,
-		entries:   make(map[string]*runtimeEntry),
-		hydrating: make(map[string]*hydrateCall),
-		evicting:  make(map[string]chan struct{}),
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:        cfg,
+		hydrateSem: make(chan struct{}, max(2, runtime.GOMAXPROCS(0)*2)),
+		entries:    make(map[string]*runtimeEntry),
+		hydrating:  make(map[string]*hydrateCall),
+		evicting:   make(map[string]chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 	if cfg.SharedTransport {
 		m.etcdPool = kvstore.NewEtcdPool()
@@ -489,12 +491,19 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			if evict != nil {
 				m.closeEvicted(evict, "lru", evictDone)
 			}
+			select {
+			case m.hydrateSem <- struct{}{}:
+				defer func() { <-m.hydrateSem }()
+			case <-m.ctx.Done():
+			}
 			hydrateCtx, cancelHydrate := context.WithTimeout(m.ctx, defaultHydrationTimeout)
 			start := time.Now()
 			var store kv.Storage
 			var dom *domain.Domain
 			var err error
-			if m.hydrateFn != nil {
+			if m.ctx.Err() != nil {
+				err = errManagerClosed
+			} else if m.hydrateFn != nil {
 				store, dom, err = m.hydrateFn(hydrateCtx, keyspaceName)
 			} else {
 				var factory func(*domain.Domain) sessmgr.Manager

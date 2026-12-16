@@ -49,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -2159,6 +2160,7 @@ type Handle struct {
 	// Only load the active user's data to save memory
 	// username => struct{}
 	activeUsers sync.Map
+	userLoads   singleflight.Group
 	fullData    atomic.Bool
 	globalVars  variable.GlobalVarAccessor
 }
@@ -2179,16 +2181,23 @@ func (h *Handle) ensureActiveUser(ctx context.Context, user string) error {
 		visited := p.(*bool)
 		*visited = true
 	}
-	if h.fullData.Load() {
-		// All users data are in-memory, nothing to do
+	loaded := func() bool {
+		if h.fullData.Load() {
+			return true
+		}
+		_, ok := h.activeUsers.Load(user)
+		return ok
+	}
+	if loaded() {
 		return nil
 	}
-
-	_, exist := h.activeUsers.Load(user)
-	if exist {
-		return nil
-	}
-	return h.updateUsers([]string{user})
+	_, err, _ := h.userLoads.Do(user, func() (any, error) {
+		if loaded() {
+			return nil, nil
+		}
+		return nil, h.updateUsers([]string{user})
+	})
+	return err
 }
 
 func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
