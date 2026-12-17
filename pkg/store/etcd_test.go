@@ -126,6 +126,47 @@ func TestNewEtcdCliUsesMetaServiceGroupAndNamespace(t *testing.T) {
 	require.Equal(t, "value", string(resp.Kvs[0].Value))
 }
 
+func TestEtcdPoolReclaimsIdleGroup(t *testing.T) {
+	pool := NewEtcdPool()
+	defer pool.Close()
+	const addr = "localhost:2379"
+	backend := &mockEtcdBackend{metaAddrs: []string{addr}}
+	acquire := func(id uint32) (*clientv3.Client, *clientv3.Client) {
+		t.Helper()
+		codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}})
+		require.NoError(t, err)
+		backend.codec = codec
+		ns, raw, err := pool.Acquire(backend)
+		require.NoError(t, err)
+		return ns, raw
+	}
+	a, rawA := acquire(1)
+	b, rawB := acquire(2)
+	require.Len(t, pool.byKey, 1)
+	entry := pool.byKey[addr]
+	require.NotNil(t, entry)
+	require.Equal(t, 4, entry.refs)
+	_ = a.Close()
+	_ = rawA.Close()
+	require.Eventually(t, func() bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return entry.refs == 2 && pool.byKey[addr] == entry
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, entry.cli.Ctx().Err())
+	require.NoError(t, b.Ctx().Err())
+	_ = b.Close()
+	_ = rawB.Close()
+	require.Eventually(t, func() bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return entry.refs == 0 && len(pool.byKey) == 0 && entry.cli.Ctx().Err() != nil && entry.demux.ctx.Err() != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	pool.Close()
+	_, _, err := pool.Acquire(backend)
+	require.Error(t, err)
+}
+
 type spyEtcdWatcher struct {
 	clientv3.Watcher
 	closed     int

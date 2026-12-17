@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -303,14 +304,21 @@ type nonClosingEtcdLease struct {
 func (nonClosingEtcdLease) Close() error { return nil }
 
 type sharedEtcdPoolEntry struct {
+	refs  int // borrowed views, protected by EtcdPool.mu
 	cli   *clientv3.Client
 	demux *sharedEtcdWatchDemux
 }
 
+func (e *sharedEtcdPoolEntry) close() {
+	e.demux.close()
+	_ = e.cli.Close()
+}
+
 // EtcdPool owns the underlying clients for a pod's keyspace views.
 type EtcdPool struct {
-	mu    sync.Mutex
-	byKey map[string]*sharedEtcdPoolEntry
+	mu     sync.Mutex
+	closed bool
+	byKey  map[string]*sharedEtcdPoolEntry
 }
 
 // NewEtcdPool creates an empty pool.
@@ -345,7 +353,7 @@ func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsP
 // Acquire returns independently closable namespaced and unprefixed views.
 func (p *EtcdPool) Acquire(store kv.Storage) (namespacedCli *clientv3.Client, unprefixedCli *clientv3.Client, err error) {
 	etcdStore, addrs, err := GetEtcdAddrs(store)
-	if err != nil || len(addrs) == 0 {
+	if err != nil {
 		return nil, nil, err
 	}
 	sorted := slices.Clone(addrs)
@@ -353,11 +361,17 @@ func (p *EtcdPool) Acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 	key := strings.Join(sorted, ",")
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil, errors.New("etcd pool is closed")
+	}
+	if len(addrs) == 0 {
+		return nil, nil, nil
+	}
 	entry, ok := p.byKey[key]
 	if !ok {
 		base, err2 := NewEtcdCliWithAddrs(addrs, etcdStore)
 		if err2 != nil {
-			p.mu.Unlock()
 			return nil, nil, err2
 		}
 		entry = &sharedEtcdPoolEntry{
@@ -366,24 +380,42 @@ func (p *EtcdPool) Acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 		}
 		p.byKey[key] = entry
 	}
-	p.mu.Unlock()
+	entry.refs += 2
 
 	var nsPrefix string
 	if len(store.GetCodec().GetKeyspace()) > 0 {
 		nsPrefix = keyspace.MakeKeyspaceEtcdNamespace(store.GetCodec())
 	}
-	return newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix), newBorrowedEtcdView(entry.cli, entry.demux, ""), nil
+	namespacedCli = newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix)
+	unprefixedCli = newBorrowedEtcdView(entry.cli, entry.demux, "")
+	release := func() { p.releaseEntry(key, entry) }
+	context.AfterFunc(namespacedCli.Ctx(), release)
+	context.AfterFunc(unprefixedCli.Ctx(), release)
+	return namespacedCli, unprefixedCli, nil
 }
 
-// Close releases the underlying connections after all views are closed.
+func (p *EtcdPool) releaseEntry(key string, entry *sharedEtcdPoolEntry) {
+	p.mu.Lock()
+	entry.refs--
+	if entry.refs != 0 || p.byKey[key] != entry {
+		p.mu.Unlock()
+		return
+	}
+	delete(p.byKey, key)
+	p.mu.Unlock()
+	entry.close()
+}
+
+// Close rejects new acquisitions and closes remaining endpoint groups.
 func (p *EtcdPool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, e := range p.byKey {
-		e.demux.close()
-		_ = e.cli.Close()
+	p.closed = true
+	entries := p.byKey
+	p.byKey = nil
+	p.mu.Unlock()
+	for _, entry := range entries {
+		entry.close()
 	}
-	clear(p.byKey)
 }
 
 // NewEtcdCli creates a new clientv3.Client from store if the store support it.

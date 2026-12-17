@@ -50,14 +50,33 @@ func StartOwnerManager(ctx context.Context, store kv.Storage) error {
 // StartOwnerManagerWithEtcdPool borrows an owner client when a pool is supplied.
 func StartOwnerManagerWithEtcdPool(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
 	keyspace := store.GetKeyspace()
-	globalOwnerManagersMu.Lock()
-	mgr, ok := globalOwnerManagers[keyspace]
-	if !ok {
-		mgr = &ownerManager{}
-		globalOwnerManagers[keyspace] = mgr
+	for {
+		globalOwnerManagersMu.Lock()
+		mgr := globalOwnerManagers[keyspace]
+		if mgr == nil {
+			mgr = &ownerManager{}
+			globalOwnerManagers[keyspace] = mgr
+		}
+		globalOwnerManagersMu.Unlock()
+
+		mgr.mu.Lock()
+		// A previous start may have failed while we waited for this keyspace.
+		if getOwnerManager(store) != mgr {
+			mgr.mu.Unlock()
+			continue
+		}
+		err := mgr.startLocked(ctx, store, etcdPool)
+		if err != nil {
+			globalOwnerManagersMu.Lock()
+			if keyspace != "" && globalOwnerManagers[keyspace] == mgr {
+				delete(globalOwnerManagers, keyspace)
+			}
+			globalOwnerManagersMu.Unlock()
+			mgr.closeLocked()
+		}
+		mgr.mu.Unlock()
+		return err
 	}
-	globalOwnerManagersMu.Unlock()
-	return mgr.Start(ctx, store, etcdPool)
 }
 
 // CloseOwnerManager closes the global DDL owner manager.
@@ -90,10 +109,7 @@ type ownerManager struct {
 	started  bool
 }
 
-// Start starts the TiDBInstance.
-func (om *ownerManager) Start(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
-	om.mu.Lock()
-	defer om.mu.Unlock()
+func (om *ownerManager) startLocked(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
 	// BR might start domain multiple times, we need to avoid it. when BR have refactored
 	// this part, we can remove this.
 	if om.started {
@@ -133,6 +149,10 @@ func (om *ownerManager) Start(ctx context.Context, store kv.Storage, etcdPool *s
 func (om *ownerManager) Close() {
 	om.mu.Lock()
 	defer om.mu.Unlock()
+	om.closeLocked()
+}
+
+func (om *ownerManager) closeLocked() {
 	if om.ownerMgr != nil {
 		om.ownerMgr.Close()
 		om.ownerMgr = nil

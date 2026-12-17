@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/tls"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -29,8 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/diagclient"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	tikvcfg "github.com/tikv/client-go/v2/config"
-	"github.com/tikv/client-go/v2/oracle"
-	"github.com/tikv/client-go/v2/oracle/oracles"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util"
@@ -38,29 +35,22 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
-	"github.com/tikv/pd/client/pkg/caller"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/metadata"
 )
 
 const (
-	keyspaceIDMetadataKey      = "tikv-keyspace-id"
-	sharedOracleUpdateInterval = 2 * time.Second
+	defaultSharedMaxCachedRegions = 100_000
+	keyspaceIDMetadataKey         = "tikv-keyspace-id"
+	sharedOracleUpdateInterval    = 2 * time.Second
 )
 
 // ClusterTransport shares physical caches and connections across the pod's keyspaces.
 type ClusterTransport struct {
-	tlsConfig    *tls.Config
-	pdCli        pd.Client
-	pdHTTPCli    pdhttp.Client
-	clusterID    uint64
-	rpcClient    tikv.Client
-	regionCache  *tikv.RegionCache
-	oracle       oracle.Oracle
-	safeTS       *tikv.SharedSafeTSCache
-	metaInfoByKS map[string]*metaservice.Info // protected by mc
-	opening      map[string]chan struct{}     // protected by mc
-	closed       atomic.Bool
+	tlsConfig *tls.Config
+	cluster   *tikv.SharedCluster
+	clusterID uint64
+	opening   map[string]chan struct{} // protected by mc, nil after Close
 }
 
 // NewClusterTransport connects to one PD cluster.
@@ -109,54 +99,19 @@ func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.C
 		tikv.WithSecurity(sec),
 	))
 
-	regionCache := tikv.NewSharedRegionCache(pdCli, rpcClient)
-	sharedOracle, err := oracles.NewPdOracle(pdCli, &oracles.PDOracleOptions{
-		UpdateInterval: sharedOracleUpdateInterval,
-	})
+	cluster, err := tikv.NewSharedCluster(pdCli, pdHTTPCli, rpcClient, sharedOracleUpdateInterval,
+		tikv.WithMaxCachedRegions(defaultSharedMaxCachedRegions))
 	if err != nil {
-		regionCache.Close()
-		pdHTTPCli.Close()
-		_ = rpcClient.Close()
-		pdCli.Close()
 		return nil, errors.Trace(err)
 	}
-	safeTS := tikv.NewSharedSafeTSCache(pdCli, pdHTTPCli, rpcClient, regionCache)
-
 	tr := &ClusterTransport{
-		tlsConfig:    tlsConfig,
-		pdCli:        pdCli,
-		pdHTTPCli:    pdHTTPCli,
-		clusterID:    clusterID,
-		rpcClient:    rpcClient,
-		regionCache:  regionCache,
-		oracle:       sharedOracle,
-		safeTS:       safeTS,
-		metaInfoByKS: make(map[string]*metaservice.Info),
-		opening:      make(map[string]chan struct{}),
+		tlsConfig: tlsConfig,
+		cluster:   cluster,
+		clusterID: clusterID,
+		opening:   make(map[string]chan struct{}),
 	}
 	logutil.BgLogger().Info("created shared TiKV/PD cluster transport and region cache", zap.Uint64("clusterID", clusterID))
 	return tr, nil
-}
-
-func (tr *ClusterTransport) getMetaServiceInfo(codec tikv.Codec) (*metaservice.Info, error) {
-	ks := string(codec.GetKeyspace())
-	mc.Lock()
-	cached, ok := tr.metaInfoByKS[ks]
-	mc.Unlock()
-	if ok {
-		return cached, nil
-	}
-
-	info, err := metaservice.FetchInfo(
-		context.Background(), tr.pdCli, codec.GetKeyspaceMeta(),
-	)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	mc.Lock()
-	tr.metaInfoByKS[ks] = info
-	mc.Unlock()
-	return info, nil
 }
 
 func newKeyspaceRPCClient(shared tikv.Client, codec tikv.Codec) *keyspaceCodecClient {
@@ -169,29 +124,12 @@ func newKeyspaceRPCClient(shared tikv.Client, codec tikv.Codec) *keyspaceCodecCl
 
 // Close releases the transport after its keyspace stores have closed.
 func (tr *ClusterTransport) Close() {
-	if !tr.closed.CompareAndSwap(false, true) {
-		return
+	mc.Lock()
+	tr.opening = nil
+	mc.Unlock()
+	if err := tr.cluster.Close(); err != nil {
+		logutil.BgLogger().Warn("failed to close shared TiKV cluster", zap.Error(err))
 	}
-	tr.safeTS.Close()
-	tr.oracle.Close()
-	tr.regionCache.Close()
-	tr.pdHTTPCli.Close()
-	if err := tr.rpcClient.Close(); err != nil {
-		logutil.BgLogger().Warn("failed to close shared TiKV RPC client", zap.Error(err))
-	}
-	tr.pdCli.Close()
-}
-
-// nonClosingPDClient prevents closing a shared pd.Client when an individual
-// keyspace KVStore is evicted or closed.
-type nonClosingPDClient struct {
-	pd.Client
-}
-
-func (nonClosingPDClient) Close() {}
-
-func (c nonClosingPDClient) WithCallerComponent(comp caller.Component) pd.Client {
-	return nonClosingPDClient{Client: c.Client.WithCallerComponent(comp)}
 }
 
 // keyspaceCodecClient wraps a shared codec-free tikv.Client with per-keyspace
@@ -272,6 +210,10 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 	key := storeKey{uuid: uuid, transport: tr}
 	for {
 		mc.Lock()
+		if tr.opening == nil {
+			mc.Unlock()
+			return nil, errors.New("cluster transport is closed")
+		}
 		if store := mc.cache[key]; store != nil {
 			mc.Unlock()
 			return store, nil
@@ -301,35 +243,19 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 }
 
 func (tr *ClusterTransport) openKeyspaceStore(key storeKey, keyspaceName string, d *TiKVDriver) (*tikvStore, error) {
-	pdClient, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, nonClosingPDClient{Client: tr.pdCli}, keyspaceName)
+	pdClient, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, tr.cluster.PDClient(), keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	codec := pdClient.GetCodec()
-	metaServiceInfo, err := tr.getMetaServiceInfo(codec)
+	metaServiceInfo, err := metaservice.FetchInfo(context.Background(), tr.cluster.PDClient(), codec.GetKeyspaceMeta())
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
-	// PD serves transaction safe points without a per-keyspace etcd connection.
-	spkv := tikv.NewMockSafePointKV()
-	ksRPCClient := newKeyspaceRPCClient(tr.rpcClient, codec)
-	kvOpts := []tikv.Option{
-		tikv.WithSharedRegionCache(tr.regionCache),
-		tikv.WithSharedOracle(tr.oracle),
-		tikv.WithSharedSafeTS(tr.safeTS),
-		tikv.WithSharedPDHTTPClient(tr.pdHTTPCli),
-		tikv.WithLazyTxnSafePoint(),
-	}
-	s, err := tikv.NewKVStore(
-		key.uuid,
-		pdClient,
-		spkv,
-		&injectTraceClient{Client: ksRPCClient},
-		kvOpts...,
-	)
+	ksRPCClient := newKeyspaceRPCClient(tr.cluster.RPCClient(), codec)
+	s, err := tr.cluster.OpenKeyspaceStore(key.uuid, pdClient, &injectTraceClient{Client: ksRPCClient})
 	if err != nil {
-		_ = spkv.Close()
 		return nil, errors.Trace(err)
 	}
 

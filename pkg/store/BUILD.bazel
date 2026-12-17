@@ -41,7 +41,7 @@ go_test(
     ],
     embed = [":store"],
     flaky = True,
-    shard_count = 26,
+    shard_count = 27,
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",

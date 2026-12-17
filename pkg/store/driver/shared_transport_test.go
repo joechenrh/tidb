@@ -180,12 +180,16 @@ func TestClusterTransport(t *testing.T) {
 	require.NotEqual(t, alpha.GetCodec().GetKeyspaceID(), beta.GetCodec().GetKeyspaceID())
 	require.False(t, alpha.enableGC)
 	require.NoError(t, alpha.Close())
+	_, err = beta.CurrentVersion("global")
+	require.NoError(t, err)
 	reopened, err := tr.OpenKeyspaceStore("ks_alpha")
 	require.NoError(t, err)
 	require.NotSame(t, alpha, reopened)
 	require.NoError(t, reopened.Close())
 	require.NoError(t, beta.Close())
 	tr.Close()
+	_, err = tr.OpenKeyspaceStore("ks_alpha")
+	require.ErrorContains(t, err, "closed")
 }
 
 func TestSharedTransportKeyspaceCodecClient(t *testing.T) {

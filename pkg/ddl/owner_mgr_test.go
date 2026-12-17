@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/store"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 )
@@ -55,14 +56,26 @@ func TestOwnerManager(t *testing.T) {
 	CloseOwnerManager(store)
 }
 
+func TestStartOwnerManagerWithEtcdPoolFailure(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Store = config.StoreTypeTiKV })
+	pool := store.NewEtcdPool()
+	defer pool.Close()
+	backend := &mockEtcdBackend{ks: t.Name(), err: context.Canceled}
+	defer CloseOwnerManager(backend)
+	require.ErrorIs(t, StartOwnerManagerWithEtcdPool(context.Background(), backend, pool), context.Canceled)
+	require.Nil(t, getOwnerManager(backend))
+}
+
 type mockEtcdBackend struct {
+	err error
 	kv.Storage
 	kv.EtcdBackend
 	ks string
 }
 
 func (mebd *mockEtcdBackend) EtcdAddrs() ([]string, error) {
-	return []string{"localhost:2379"}, nil
+	return []string{"localhost:2379"}, mebd.err
 }
 
 func (mebd *mockEtcdBackend) GetPDAddrs() ([]string, error) {
