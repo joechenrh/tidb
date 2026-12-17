@@ -921,10 +921,6 @@ func (e *tikvRegionPeersRetriever) retrieve(ctx context.Context, sctx sessionctx
 		Store:       tikvStore,
 		RegionCache: tikvStore.GetRegionCache(),
 	}
-	pdCli, err := tikvHelper.TryGetPDHTTPClient()
-	if err != nil {
-		return nil, err
-	}
 
 	var regionsInfo, regionsInfoByStoreID []pd.RegionInfo
 	regionMap := make(map[int64]*pd.RegionInfo)
@@ -942,7 +938,7 @@ func (e *tikvRegionPeersRetriever) retrieve(ctx context.Context, sctx sessionctx
 		// if a region_id located in 1, 4, 7 store we will get all of them when request any store_id,
 		// storeMap is used to filter peers on unexpected stores.
 		storeMap[int64(storeID)] = struct{}{}
-		storeRegionsInfo, err := pdCli.GetRegionsByStoreID(ctx, storeID)
+		storeRegionsInfo, err := tikvHelper.GetRegionsByStoreID(ctx, storeID)
 		if err != nil {
 			return nil, err
 		}
@@ -965,9 +961,12 @@ func (e *tikvRegionPeersRetriever) retrieve(ctx context.Context, sctx sessionctx
 			// if there is storeIDs, target region_id is fetched by storeIDs,
 			// otherwise we need to fetch it from PD.
 			if len(e.extractor.StoreIDs) == 0 {
-				regionInfo, err := pdCli.GetRegionByID(ctx, regionID)
+				regionInfo, err := tikvHelper.GetRegionByID(ctx, regionID)
 				if err != nil {
 					return nil, err
+				}
+				if regionInfo == nil {
+					continue
 				}
 				regionsInfo = append(regionsInfo, *regionInfo)
 			}

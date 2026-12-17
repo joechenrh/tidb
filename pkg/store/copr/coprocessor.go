@@ -39,6 +39,7 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
@@ -541,7 +542,8 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
 	if req.StoreType == kv.TiDB {
-		return buildTiDBMemCopTasks(ranges, req)
+		keyspaceName := cache.Codec().GetKeyspaceMeta().GetName()
+		return buildTiDBMemCopTasks(ranges, req, keyspaceName)
 	}
 	rangesLen := ranges.Len()
 	// something went wrong, disable hints to avoid out of range index.
@@ -890,8 +892,14 @@ func (b *batchStoreTaskBuilder) build() []*copTask {
 	return b.tasks
 }
 
-func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error) {
-	servers, err := infosync.GetAllServerInfo(context.Background())
+func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request, keyspaceName string) ([]*copTask, error) {
+	var servers map[string]*serverinfo.ServerInfo
+	var err error
+	if keyspaceName != "" {
+		servers, err = infosync.GetAllServerInfoForKeyspace(context.Background(), keyspaceName)
+	} else {
+		servers, err = infosync.GetAllServerInfo(context.Background())
+	}
 	if err != nil {
 		return nil, err
 	}

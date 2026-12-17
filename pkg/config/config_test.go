@@ -2232,6 +2232,24 @@ func TestMultiKeyspaceRequiresRunDDL(t *testing.T) {
 	require.ErrorContains(t, m.Valid(), "multi-keyspace.run-ddl must be true")
 	m.RunDDL = true
 	require.NoError(t, m.Valid())
+
+	if kerneltype.IsClassic() {
+		return
+	}
+	conf := NewConfig()
+	conf.DeployMode = deploymode.Starter
+	conf.Store = StoreTypeTiKV
+	conf.MultiKeyspace.Enabled = true
+	require.NoError(t, conf.Valid())
+
+	conf.MultiKeyspace.RunDDL = false
+	require.ErrorContains(t, conf.Valid(), "multi-keyspace.run-ddl")
+	conf.MultiKeyspace.RunDDL = true
+	conf.Instance.TiDBEnableDDL.Store(false)
+	require.ErrorContains(t, conf.Valid(), "instance.tidb_enable_ddl")
+	conf.Instance.TiDBEnableDDL.Store(true)
+	conf.RunDDL = false
+	require.ErrorContains(t, conf.Valid(), "run-ddl")
 }
 
 func TestMultiKeyspaceValid(t *testing.T) {

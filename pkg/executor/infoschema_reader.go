@@ -2213,15 +2213,11 @@ func (e *memtableRetriever) getRegionsInfoForTable(ctx context.Context, h *helpe
 }
 
 func (*memtableRetriever) getRegionsInfoForSingleTable(ctx context.Context, helper *helper.Helper, tableID int64) (*pd.RegionsInfo, error) {
-	pdCli, err := helper.TryGetPDHTTPClient()
-	if err != nil {
-		return nil, err
-	}
 	// Query the whole table prefix so both record and index regions are covered.
 	sk := tablecodec.EncodeTablePrefix(tableID)
 	ek := sk.PrefixNext()
 	start, end := helper.Store.GetCodec().EncodeRegionRange(sk, ek)
-	return pdCli.GetRegionsByKeyRange(ctx, pd.NewKeyRange(start, end), -1)
+	return helper.GetRegionsByKeyRange(ctx, start, end, -1)
 }
 
 func (e *memtableRetriever) setNewTiKVRegionStatusCol(region *pd.RegionInfo, table *helper.TableInfo) {

@@ -1919,6 +1919,12 @@ func (c *Config) Valid() error {
 	if err := c.KeyspaceObservability.Valid(); err != nil {
 		return err
 	}
+	if err := c.MultiKeyspace.Valid(); err != nil {
+		return err
+	}
+	if c.MultiKeyspace.Enabled && (!c.Instance.TiDBEnableDDL.Load() || !c.RunDDL) {
+		return fmt.Errorf("multi-keyspace mode requires instance.tidb_enable_ddl and run-ddl to be true")
+	}
 	if c.Store == StoreTypeMockTiKV && !c.Instance.TiDBEnableDDL.Load() {
 		return fmt.Errorf("can't disable DDL on mocktikv")
 	}
@@ -1977,9 +1983,6 @@ func (c *Config) Valid() error {
 		}
 	} else {
 		if err := c.ExternalWorkload.Valid(); err != nil {
-			return err
-		}
-		if err := c.MultiKeyspace.Valid(); err != nil {
 			return err
 		}
 	}

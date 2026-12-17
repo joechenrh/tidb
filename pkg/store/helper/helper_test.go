@@ -182,6 +182,83 @@ func TestGetRegionsTableInfoWithKeyspace(t *testing.T) {
 	require.Equal(t, tableInfos, tableInfosViaAPI)
 }
 
+func TestGetRegionsScopedToKeyspace(t *testing.T) {
+	newCodec := func(id uint32) tikv.Codec {
+		c, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+			Name:     fmt.Sprintf("ks_%d", id),
+		})
+		require.NoError(t, err)
+		return c
+	}
+	a, b := newCodec(1), newCodec(2)
+	start, end := a.EncodeRegionRange(nil, nil)
+	lower, upper := fmt.Sprintf("%X", start), fmt.Sprintf("%X", end)
+	schemas := getMockRegionsTableInfoSchema()
+	db := schemas[0]
+	first := helper.NewTableWithKeyRange(db, db.Deprecated.Tables[0], a)
+	last := helper.NewTableWithKeyRange(db, db.Deprecated.Tables[2], a)
+	foreign := helper.NewTableWithKeyRange(db, db.Deprecated.Tables[0], b)
+	regions := []pd.RegionInfo{
+		{ID: 1, EndKey: first.StartKey},
+		{ID: 2, StartKey: first.StartKey, EndKey: first.EndKey},
+		{ID: 3, StartKey: last.StartKey, EndKey: foreign.StartKey},
+		{ID: 4, StartKey: foreign.StartKey, EndKey: foreign.EndKey},
+		{ID: 5, EndKey: lower},
+		{ID: 6, StartKey: upper},
+		{ID: 7, StartKey: "invalid"},
+		{ID: 8, EndKey: "F"},
+		{ID: 9, StartKey: last.EndKey},
+	}
+	all := &pd.RegionsInfo{Count: int64(len(regions)), Regions: regions}
+	expected := &pd.RegionsInfo{Count: 4, Regions: []pd.RegionInfo{
+		{ID: 1, StartKey: lower, EndKey: first.StartKey},
+		regions[1],
+		{ID: 3, StartKey: last.StartKey, EndKey: upper},
+		{ID: 9, StartKey: last.EndKey, EndKey: upper},
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pd.RegionByID(3):
+			_ = json.NewEncoder(w).Encode(regions[2])
+		case pd.RegionByID(4):
+			_ = json.NewEncoder(w).Encode(regions[3])
+		default:
+			_ = json.NewEncoder(w).Encode(all)
+		}
+	}))
+	defer server.Close()
+	addrs := []string{strings.TrimPrefix(server.URL, "http://")}
+	store, err := mockstore.NewMockStore(
+		mockstore.WithTiKVOptions(tikv.WithPDHTTPClient("region-test", addrs)),
+		mockstore.WithPDAddr(addrs),
+	)
+	require.NoError(t, err)
+	defer store.Close()
+	h := &helper.Helper{Store: &codecOnlyStorage{Storage: store.(helper.Storage), codec: a}}
+	got, err := h.GetRegions(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+	tables := h.GetRegionsTableInfo(got, infoschema.DBInfoAsInfoSchema(schemas), nil)
+	require.Len(t, tables[3], 1)
+	require.Equal(t, int64(66), tables[3][0].Table.ID)
+
+	got, err = h.GetRegionsByStoreID(t.Context(), 1)
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+	spanning, err := h.GetRegionByID(t.Context(), 3)
+	require.NoError(t, err)
+	require.Equal(t, &expected.Regions[2], spanning)
+	other, err := h.GetRegionByID(t.Context(), 4)
+	require.NoError(t, err)
+	require.Nil(t, other)
+
+	v1 := &helper.Helper{Store: &codecOnlyStorage{Storage: store.(helper.Storage), codec: tikv.NewCodecV1(tikv.ModeTxn)}}
+	got, err = v1.GetRegions(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, all, got)
+}
+
 // TestGetPDRegionStatsKeyspaceEncoding verifies that GetPDRegionStats encodes the table
 // key range with the store's codec before querying PD. Without this the request would
 // carry a V1 key range and return stats for the wrong set of regions in keyspace-aware
@@ -374,9 +451,7 @@ func TestTiKVStoresStat(t *testing.T) {
 	require.Equal(t, expected, string(data))
 }
 
-// codecOnlyStorage is a minimal helper.Storage stub whose only working method is
-// GetCodec. All other methods panic if called. It is only safe to use with code
-// paths that exclusively call GetCodec, such as GetTablesInfoWithKeyRange.
+// codecOnlyStorage overrides only the codec of the embedded storage.
 type codecOnlyStorage struct {
 	helper.Storage
 	codec tikv.Codec

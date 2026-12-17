@@ -119,15 +119,101 @@ func (h *Helper) TryGetPDHTTPClient() (pd.Client, error) {
 	return h.pdHTTPCli, nil
 }
 
-// GetRegions fetches regions for the current store. In keyspace-aware mode, it
-// restricts the scan to the current keyspace to avoid mixing regions from other keyspaces.
+// GetRegions scans the current store's keyspace.
 func (h *Helper) GetRegions(ctx context.Context) (*pd.RegionsInfo, error) {
-	pdCli, err := h.TryGetPDHTTPClient()
+	startKey, endKey := h.Store.GetCodec().EncodeRegionRange(nil, nil)
+	return h.GetRegionsByKeyRange(ctx, startKey, endKey, -1)
+}
+
+// GetRegionsByKeyRange scans an encoded range and clips the results to the current keyspace.
+func (h *Helper) GetRegionsByKeyRange(ctx context.Context, startKey, endKey []byte, limit int) (*pd.RegionsInfo, error) {
+	cli, err := h.TryGetPDHTTPClient()
 	if err != nil {
 		return nil, err
 	}
-	startKey, endKey := h.Store.GetCodec().EncodeRegionRange(nil, nil)
-	return pdCli.GetRegionsByKeyRange(ctx, pd.NewKeyRange(startKey, endKey), -1)
+	regions, err := cli.GetRegionsByKeyRange(ctx, pd.NewKeyRange(startKey, endKey), limit)
+	if err != nil {
+		return nil, err
+	}
+	h.scopeRegionsToKeyspace(regions)
+	return regions, nil
+}
+
+// GetRegionsByStoreID returns regions on the store that intersect the current keyspace.
+func (h *Helper) GetRegionsByStoreID(ctx context.Context, storeID uint64) (*pd.RegionsInfo, error) {
+	cli, err := h.TryGetPDHTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	regions, err := cli.GetRegionsByStoreID(ctx, storeID)
+	if err != nil {
+		return nil, err
+	}
+	h.scopeRegionsToKeyspace(regions)
+	return regions, nil
+}
+
+// GetRegionByID returns nil if the region is absent or outside the current keyspace.
+func (h *Helper) GetRegionByID(ctx context.Context, regionID uint64) (*pd.RegionInfo, error) {
+	cli, err := h.TryGetPDHTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	region, err := cli.GetRegionByID(ctx, regionID)
+	if err != nil {
+		return nil, err
+	}
+	if region == nil || !h.scopeRegionToKeyspace(region) {
+		return nil, nil
+	}
+	return region, nil
+}
+
+func (h *Helper) keyspaceRegionRange() (start, end []byte) {
+	if h.Store == nil || h.Store.GetCodec().GetAPIVersion() != kvrpcpb.APIVersion_V2 {
+		return nil, nil
+	}
+	return h.Store.GetCodec().EncodeRegionRange(nil, nil)
+}
+
+func (h *Helper) scopeRegionToKeyspace(region *pd.RegionInfo) bool {
+	start, end := h.keyspaceRegionRange()
+	return start == nil || clipRegionToRange(region, start, end)
+}
+
+func (h *Helper) scopeRegionsToKeyspace(regions *pd.RegionsInfo) {
+	start, end := h.keyspaceRegionRange()
+	if start == nil {
+		return
+	}
+	kept := regions.Regions[:0]
+	for i := range regions.Regions {
+		region := &regions.Regions[i]
+		if clipRegionToRange(region, start, end) {
+			kept = append(kept, *region)
+		}
+	}
+	regions.Regions = kept
+	regions.Count = int64(len(kept))
+}
+
+// PD returns whole physical regions even when a scan starts or ends inside one.
+func clipRegionToRange(region *pd.RegionInfo, ksStart, ksEnd []byte) bool {
+	start, err := hex.DecodeString(region.StartKey)
+	if err != nil || (len(start) > 0 && bytes.Compare(start, ksEnd) >= 0) {
+		return false
+	}
+	end, err := hex.DecodeString(region.EndKey)
+	if err != nil || (len(end) > 0 && bytes.Compare(end, ksStart) <= 0) {
+		return false
+	}
+	if len(start) == 0 || bytes.Compare(start, ksStart) < 0 {
+		region.StartKey = bytesKeyToHex(ksStart)
+	}
+	if len(end) == 0 || bytes.Compare(end, ksEnd) > 0 {
+		region.EndKey = bytesKeyToHex(ksEnd)
+	}
+	return true
 }
 
 // MaxBackoffTimeoutForMvccGet is a derived value from previous implementation possible experiencing value 5000ms.

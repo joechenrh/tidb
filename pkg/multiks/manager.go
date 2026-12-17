@@ -756,12 +756,8 @@ func (m *Manager) SetSessionManagerFactory(fn func(string, *domain.Domain) sessm
 	}
 }
 
-// AcquireHydratedForRPC pins an already-hydrated keyspace runtime matching
-// keyspaceName or keyspaceID (falling back to any currently hydrated runtime
-// ONLY when both keyspaceName and keyspaceID are unspecified) so TiDB's
-// internal gRPC Coprocessor service can serve requests safely without racing
-// against idle eviction or leaking cross-tenant Domains. Callers must call
-// Release() on the returned Handle when done.
+// AcquireHydratedForRPC pins a hydrated runtime until the caller releases the handle.
+// At least one keyspace identifier is required and all supplied identifiers must match.
 func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) (*Handle, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -772,19 +768,14 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	var chosen *runtimeEntry
 	switch {
 	case keyspaceName != "":
-		if e, ok := m.entries[keyspaceName]; ok && e.domain() != nil {
-			chosen = e
+		e := m.entries[keyspaceName]
+		if e == nil || e.domain() == nil || (keyspaceID != 0 && e.keyspaceID != keyspaceID) {
+			return nil, false
 		}
+		chosen = e
 	case keyspaceID != 0:
 		for _, e := range m.entries {
 			if e.domain() != nil && e.keyspaceID == keyspaceID {
-				chosen = e
-				break
-			}
-		}
-	default:
-		for _, e := range m.entries {
-			if e.domain() != nil {
 				chosen = e
 				break
 			}

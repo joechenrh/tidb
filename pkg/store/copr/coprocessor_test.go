@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
@@ -60,6 +61,45 @@ func buildTestCopTasks(bo *Backoffer, cache *RegionCache, ranges *KeyRanges, req
 		eventCb:  eventCb,
 		respChan: true,
 	})
+}
+
+func TestBuildTiDBMemCopTasksForKeyspace(t *testing.T) {
+	ctx := t.Context()
+	global, err := infosync.GlobalInfoSyncerInit(ctx, "global", func() uint64 { return 1 }, nil, nil, nil, nil, tikv.NewCodecV1(tikv.ModeTxn), true, nil)
+	require.NoError(t, err)
+	defer infosync.RemoveKeyspaceInfoSyncer("", global)
+
+	client, _, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer client.Close()
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
+		Name:     "ks_42",
+		State:    keyspacepb.KeyspaceState_ENABLED,
+	}
+	pdCli, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, &apiV2KeyspacePDClient{Client: pdClient, meta: meta}, meta.Name)
+	require.NoError(t, err)
+	defer pdCli.Close()
+	cache := NewRegionCache(tikv.NewRegionCache(pdCli))
+	defer cache.Close()
+	scoped, err := infosync.NewKeyspaceInfoSyncer(ctx, meta.Name, "scoped", func() uint64 { return 2 }, nil, nil, nil, nil, cache.Codec(), true, nil)
+	require.NoError(t, err)
+	defer infosync.RemoveKeyspaceInfoSyncer(meta.Name, scoped)
+
+	bo := backoff.NewBackofferWithVars(ctx, 3000, nil)
+	req := &kv.Request{StoreType: kv.TiDB, TiDBServerID: 2}
+	tasks, err := buildTestCopTasks(bo, cache, buildCopRanges("a", "c"), req, nil)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+
+	req.TiDBServerID = 1
+	tasks, err = buildTestCopTasks(bo, cache, buildCopRanges("a", "c"), req, nil)
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+
+	tasks, err = buildTiDBMemCopTasks(buildCopRanges("a", "c"), req, "")
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
 }
 
 func TestEnsureMonotonicKeyRanges(t *testing.T) {

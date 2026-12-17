@@ -193,11 +193,22 @@ func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
 	require.False(t, ok, "must not fall back to ks_101 when keyspaceID=202 is requested")
 	require.Nil(t, rpcByID)
 
-	// Unscoped cluster-level RPC (name="", id=0) still resolves to an active runtime.
-	rpcAny, ok := mgr.AcquireHydratedForRPC("", 0)
+	h2, err := mgr.Acquire(context.Background(), "ks_202")
+	require.NoError(t, err)
+	defer h2.Release()
+
+	unscoped, ok := mgr.AcquireHydratedForRPC("", 0)
+	require.False(t, ok)
+	require.Nil(t, unscoped)
+
+	mismatched, ok := mgr.AcquireHydratedForRPC("ks_202", 999)
+	require.False(t, ok)
+	require.Nil(t, mismatched)
+
+	matched, ok := mgr.AcquireHydratedForRPC("ks_202", 202)
 	require.True(t, ok)
-	require.Equal(t, "ks_101", rpcAny.Keyspace())
-	rpcAny.Release()
+	require.Equal(t, "ks_202", matched.Keyspace())
+	matched.Release()
 }
 
 func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
