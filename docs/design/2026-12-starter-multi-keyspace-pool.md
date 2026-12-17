@@ -289,3 +289,18 @@ Measured against live local API v2 PD + TiKV clusters:
 2. **Process-Wide CPU / RU Fair Scheduling**: Beyond `PerKeyspaceMaxConcurrency` semaphores, should TiDB integrate per-keyspace RU/goroutine CPU-time accounting inside the shared pool before triggering automatic Tier-2 promotion?
 3. **Auto-Promotion Thresholds in TiProxy**: What exact telemetry signals (`MemConsumedBytes`, `ActiveQueries`, `RejectedQueries`, CPU time, or restricted `SET GLOBAL` errors) should drive automated Tier-1 to Tier-2 promotion policies?
 4. **TODO — `LazyDDL` per-tenant goroutines**. Thin DDL skips the storage class transition polling loop and the server-state watcher no longer creates a lease. Reprofile active tenants and evaluate sharing the remaining owner and server-info leases.
+
+## Production Readiness Roadmap (Prototype -> Cloud Starter)
+
+Items identified during independent cross-review that must be completed before serving production Starter workloads:
+
+1. **Starter Native Bootstrap & Privilege Reset (`P0-3`)**: Run `upgradeStarterBootstrap(store)` (versioned Starter bootstrap SQL + pending privilege reset verification for cloned/restored keyspaces) in `BootstrapThinKeyspaceSession` before entering Serving.
+2. **Persistent, Recoverable Migration State Machine (`P0-4`)**: Replace in-memory routing with persisted `Reserve -> Warm -> Pin -> Publish -> ACK -> Drain -> Evict -> Release` (`placementEpoch`, `routeRevision`, `drainDeadline`), add `DrainKeyspace(epoch)` on source TiDB pods to reject stale-route re-hydration while allowing active txns to finish, pre-warm target on demotion as well, and verify all holding pods before keyspace deletion.
+3. **Decouple Structural Cost from Runtime Cost & Dedicated Tier Capabilities (`P1-1 / P1-2 / P1-4 / P1-10`)**:
+   * Track persistent logical schema size (user tables/columns/indexes/partitions) separately from transient per-pod `tableCache` bytes and versioned `byID` counts, avoiding premature demotion after idle TTL or TiDB version upgrades.
+   * Drive promotion by real resource consumption & SLO signals (RU, CPU-seconds, admission queue wait, scan bytes) rather than raw query attempts, with hysteresis and fair scheduling across waiting tenants.
+   * Give Dedicated nodes distinct execution budgets (higher per-keyspace memory/concurrency/cache caps or native single-keyspace profile) instead of sharing Thin Shared Pool caps; reconcile stats/binding cross-pod freshness and AutoID Service / `extworkload` lifecycle.
+4. **Remaining Process-Global Coupling & Watch/Privilege Ordering (`P1-8 / P1-12`)**:
+   * Eliminate remaining cross-tenant global state: `InitTiDBSchemaCacheSize` writing global `vardef.SchemaCacheSize`, global `internalSessions` / `GetMinInnerTxnStartTS` coupling GC across tenants, and empty-keyspace internal RPC fallback selecting an arbitrary domain.
+   * Coordinate etcd watch readiness & revision/generation with privilege/sysvar reloads to close reconnect staleness windows and prevent stale `merge()` overwrites.
+   * Ensure `SleepThinDDLIfIdle` accounts for persisted unfinished DDL jobs when migrating/shutting down pods.
