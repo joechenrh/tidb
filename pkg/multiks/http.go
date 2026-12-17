@@ -15,8 +15,13 @@
 package multiks
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
@@ -30,10 +35,14 @@ func (m *Manager) StatusHandler() http.HandlerFunc {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(m.SnapshotStatus()); err != nil {
-			logutil.BgLogger().Warn("failed to encode multi-keyspace status", zap.Error(err))
-		}
+		m.writeStatus(w)
+	}
+}
+
+func (m *Manager) writeStatus(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(m.SnapshotStatus()); err != nil {
+		logutil.BgLogger().Warn("failed to encode multi-keyspace status", zap.Error(err))
 	}
 }
 
@@ -56,6 +65,80 @@ func (m *Manager) EvictHandler() http.HandlerFunc {
 			"status":  m.SnapshotStatus(),
 		}); err != nil {
 			logutil.BgLogger().Warn("failed to encode multi-keyspace evict response", zap.Error(err))
+		}
+	}
+}
+
+// PlacementHandler handles placement changes for a single keyspace.
+func (m *Manager) PlacementHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		path, ok := strings.CutPrefix(r.URL.Path, "/multi-keyspace/placements/")
+		ks, action, found := strings.Cut(path, "/")
+		if !ok || !found || validateKeyspace(ks) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		valid := func(body any) bool { return dec.Decode(body) == nil && dec.Decode(new(any)) == io.EOF }
+		ctx := r.Context()
+		var err error
+		switch action {
+		case "reserve":
+			var body struct {
+				CloudTenantContext
+				Epoch *uint64 `json:"placement_epoch"`
+				Pin   bool    `json:"pin"`
+				Warm  bool    `json:"warm"`
+			}
+			if !valid(&body) || body.Epoch == nil || body.KeyspaceName != "" && body.KeyspaceName != ks || body.MaxIdleTimeout < 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			body.KeyspaceName = ks
+			body.PlacementEpoch = *body.Epoch
+			err = m.Reserve(ctx, body.CloudTenantContext, body.Pin, body.Warm)
+		case "drain", "revoke":
+			var body struct {
+				Epoch   *uint64 `json:"epoch"`
+				Timeout string  `json:"timeout"`
+			}
+			if !valid(&body) || body.Epoch == nil || action == "revoke" && body.Timeout != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if action == "revoke" {
+				err = m.Revoke(ks, *body.Epoch)
+				break
+			}
+			if body.Timeout != "" {
+				d, parseErr := time.ParseDuration(body.Timeout)
+				if parseErr != nil || d <= 0 {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, d)
+				defer cancel()
+			}
+			err = m.Drain(ctx, ks, *body.Epoch)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch {
+		case err == nil:
+			m.writeStatus(w)
+		case errors.Is(err, ErrStalePlacementEpoch):
+			w.WriteHeader(http.StatusConflict)
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			w.WriteHeader(http.StatusGatewayTimeout)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
 		}
 	}
 }

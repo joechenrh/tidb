@@ -1378,6 +1378,8 @@ Availability: These endpoints are registered only when `tidb-server` is started 
 - **Method & Path**: `GET /multi-keyspace/status`
 - **Purpose**: Returns a JSON snapshot of all currently hydrated keyspace runtimes, active connection reference counts, warm-idle counts, hydration latencies, and cumulative hydration/eviction counters.
 
+Each runtime reports `placement_epoch`, `pinned`, and `in_trans_conns`. The four state counts are mutually exclusive. A draining runtime takes precedence over the other states. A runtime with no handles is `warm_idle`. A connected runtime is `connected_idle` when the process list is nonempty, every session is sleeping outside a transaction, and no query is active. Other connected runtimes are `active`.
+
 Example request:
 
 ```bash
@@ -1390,6 +1392,8 @@ Example response:
 {
   "active_keyspaces": 1,
   "warm_idle_keyspaces": 1,
+  "connected_idle_keyspaces": 0,
+  "draining_keyspaces": 0,
   "total_hydrated": 2,
   "max_active": 1000,
   "idle_timeout": "5m0s",
@@ -1410,10 +1414,27 @@ Example response:
 }
 ```
 
+### Manage Keyspace Placements
+
+In multi-keyspace pool mode, send JSON with `POST /multi-keyspace/placements/{keyspace}/{action}`. Use a non-SYSTEM keyspace name and an unsigned integer epoch. Placement records are local to the running manager.
+
+- `reserve` authorizes connections at `placement_epoch`. Set `pin` to protect against automatic and bulk idle eviction and `warm` to hydrate immediately. Both default to false. Optional tenant fields are `keyspace` (must match the path), `keyspace_id`, `tenant_id`, `project_id`, `cluster_id`, `export_id`, `resource_group`, and `max_idle_timeout_ns` (a positive value overrides the pool idle timeout).
+- `drain` blocks new connections at `epoch`, waits for hydration and open handles, then evicts and revokes the runtime. An optional positive Go duration in `timeout` limits the wait. A timed-out drain keeps admission closed and can be retried.
+- `revoke` blocks new connections and RPC handles at `epoch` immediately. The runtime closes when its last handle is released.
+
+A successful request returns HTTP 200 and the pool status snapshot. Stale epochs return 409. Reserving after drain or revoke requires a strictly newer epoch. Invalid paths or bodies return 400, unsupported methods return 405, and drain timeouts return 504.
+
+```bash
+base=http://{TiDBIP}:10080/multi-keyspace/placements/ks_001
+curl -X POST "$base/reserve" -d '{"placement_epoch":1,"pin":true,"warm":true}'
+curl -X POST "$base/drain" -d '{"epoch":1,"timeout":"30s"}'
+curl -X POST "$base/revoke" -d '{"epoch":1}'
+```
+
 ### Evict Idle Keyspace Runtimes
 
 - **Method & Path**: `POST /multi-keyspace/evict`
-- **Purpose**: Immediately evicts all warm-idle keyspace runtimes that have zero active client connections, freeing their in-memory caches without waiting for `idle-timeout`.
+- **Purpose**: Immediately evicts all unpinned warm-idle keyspace runtimes that have zero active client connections, freeing their in-memory caches without waiting for `idle-timeout`.
 
 Example request:
 

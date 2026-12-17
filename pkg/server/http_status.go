@@ -292,6 +292,7 @@ func (s *Server) startHTTPServer() {
 	if s.multiKSMgr != nil {
 		router.HandleFunc("/multi-keyspace/status", s.multiKSMgr.StatusHandler()).Name("MultiKeyspaceStatus")
 		router.HandleFunc("/multi-keyspace/evict", s.multiKSMgr.EvictHandler()).Name("MultiKeyspaceEvict")
+		router.PathPrefix("/multi-keyspace/placements/").HandlerFunc(s.multiKSMgr.PlacementHandler()).Name("MultiKeyspacePlacement")
 	}
 
 	var tikvHandlerTool *handler.TikvHandlerTool
