@@ -85,7 +85,6 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/syssession"
-	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
@@ -103,7 +102,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/cpu"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
-	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/pingcap/tidb/pkg/util/etcd"
@@ -118,7 +116,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
-	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/pingcap/tidb/pkg/workloadlearning"
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
@@ -253,33 +250,9 @@ type Domain struct {
 	crossKSSessMgr           *crossks.Manager
 	crossKSSessFactoryGetter func(string, validatorapi.Validator) pools.Factory
 
-	// thinMode runs this Domain as a lightweight tenant runtime inside a
-	// multi-keyspace TiDB pool (slim pools, shared etcd transport, no heavy
-	// per-tenant background loops, non-clobbering infosync).
-	thinMode             bool
-	etcdPool             *kvstore.EtcdPool
-	ksVars               *vardef.KeyspaceVars
-	thinDDLRunEnabled    bool
-	thinDDLMu            sync.Mutex
-	thinDDLState         atomic.Int32
-	thinDDLStateAtClose  string // Published by thinDDLClosed to preserve the last reported state.
-	thinDDLActiveOps     atomic.Int64
-	thinDDLLastUsed      atomic.Int64
-	ksMemTracker         *memory.Tracker
-	ksQuerySem           chan struct{}
-	ksHeavyQuerySem      chan struct{}
-	globalHeavyQuerySem  chan struct{}
-	ksTotalQueries       atomic.Int64
-	ksHeavyQueries       atomic.Int64
-	ksActiveQueries      atomic.Int64
-	ksRejectedQueries    atomic.Int64
-	thinStatsMu          sync.Mutex
-	thinStatsAttempted   map[int64]time.Time
-	thinStatsLoading     map[int64]chan struct{}
-	thinStatsItemAttempt map[string]time.Time
-	stmtSummary          *stmtsummary.StmtSummaryMap
-	deadlockHistory      *deadlockhistory.DeadlockHistory
-	trxHistoryRecorder   *txninfo.TrxHistoryRecorder
+	ksVars *vardef.KeyspaceVars
+	// thin is set at construction only for a tenant in a multi-keyspace pool.
+	thin *thinRuntime
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -534,15 +507,15 @@ func (do *Domain) Close() {
 		return
 	}
 	startTime := time.Now()
-	if do.thinMode {
+	if do.IsThinMode() {
 		// Prevent concurrent AcquireThinDDL / SleepThinDDLIfIdle from racing
 		// against do.ddl.Stop() on OwnerManager state.
-		do.thinDDLMu.Lock()
-		if do.thinDDLState.Load() != thinDDLClosed {
-			do.thinDDLStateAtClose = do.ThinDDLState()
-			do.thinDDLState.Store(thinDDLClosed)
+		do.thin.ddlMu.Lock()
+		if do.thin.ddlState.Load() != thinDDLClosed {
+			do.thin.ddlStateAtClose = do.ThinDDLState()
+			do.thin.ddlState.Store(thinDDLClosed)
 		}
-		do.thinDDLMu.Unlock()
+		do.thin.ddlMu.Unlock()
 	}
 	if do.ddl != nil {
 		terror.Log(do.ddl.Stop())
@@ -648,9 +621,7 @@ func NewThinDomain(
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
-	d := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, true, serverInfoSyncerOptions...)
-	d.etcdPool = etcdPool
-	return d
+	return newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, &thinRuntime{etcdPool: etcdPool}, serverInfoSyncerOptions...)
 }
 
 // NewDomainWithEtcdClient creates a new domain with etcd client. Should not create multiple domains for the same store.
@@ -665,7 +636,7 @@ func NewDomainWithEtcdClient(
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
-	return newDomainImpl(store, schemaLease, statsLease, dumpFileGcLease, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, false, serverInfoSyncerOptions...)
+	return newDomainImpl(store, schemaLease, statsLease, dumpFileGcLease, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, nil, serverInfoSyncerOptions...)
 }
 
 func newDomainImpl(
@@ -677,7 +648,7 @@ func newDomainImpl(
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
 	etcdClient *clientv3.Client,
 	schemaFilter issyncer.Filter,
-	thinMode bool,
+	thin *thinRuntime,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
@@ -686,7 +657,7 @@ func newDomainImpl(
 	infoCacheLimit := int(ksVars.SchemaVersionCacheLimit.Load())
 	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
 	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
-	if thinMode {
+	if thin != nil {
 		sysPoolSize = thinSystemSessionPoolSize
 		ksVars = vardef.NewKeyspaceVars()
 		infoCacheLimit = thinInfoCacheLimit
@@ -700,7 +671,7 @@ func newDomainImpl(
 		statsLease:     statsLease,
 		schemaLease:    schemaLease,
 		slowQuery:      newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
-		thinMode:       thinMode,
+		thin:           thin,
 		ksVars:         ksVars,
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
@@ -722,7 +693,7 @@ func newDomainImpl(
 	do.infoCache = infoschema.NewCache(do.store, infoCacheLimit)
 	do.stopAutoAnalyze.Store(false)
 	do.wg = util.NewWaitGroupEnhancedWrapper("domain", do.exit, config.GetGlobalConfig().TiDBEnableExitCheck)
-	if do.thinMode {
+	if do.IsThinMode() {
 		do.initThinDiagnostics()
 	} else {
 		do.dxfSessionPool = createInternalSessionPool(dxfSessionPoolSize, factory)
@@ -743,7 +714,7 @@ func newDomainImpl(
 		isvalidator.New(do.schemaLease),
 		schemaFilter,
 	)
-	if !thinMode {
+	if thin == nil {
 		do.initDomainSysVars()
 	}
 
@@ -790,8 +761,8 @@ func (do *Domain) Init(
 		return errors.Trace(err)
 	}
 	if len(addrs) > 0 {
-		if do.etcdPool != nil {
-			cli, unprefixedCli, err2 := do.etcdPool.Acquire(do.store)
+		if do.IsThinMode() && do.thin.etcdPool != nil {
+			cli, unprefixedCli, err2 := do.thin.etcdPool.Acquire(do.store)
 			if err2 != nil {
 				return errors.Trace(err2)
 			}
@@ -863,7 +834,7 @@ func (do *Domain) Init(
 		ddl.WithExternalWorkloadManager(do.extWorkloadMgr),
 		ddl.WithKeyspaceVars(do.KeyspaceVars()),
 	}
-	if do.thinMode {
+	if do.IsThinMode() {
 		ddlOpts = append(ddlOpts, ddl.WithoutHostServices())
 	}
 	do.ddl, do.ddlExecutor = ddl.NewDDL(ctx, ddlOpts...)
@@ -884,8 +855,8 @@ func (do *Domain) Init(
 
 	// step 1: prepare the info/schema syncer which domain reload needed.
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
-	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.thinMode
-	if do.thinMode {
+	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.IsThinMode()
+	if do.IsThinMode() {
 		ks := do.store.GetKeyspace()
 		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, ks, do.ddl.GetID(), do.ServerID,
 			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
@@ -910,7 +881,7 @@ func (do *Domain) Init(
 	schemaVerSyncer.SetServerInfoSyncer(do.info.ServerInfoSyncer())
 
 	// step 2: initialize the global kill, which depends on `globalInfoSyncer`.`
-	if !do.thinMode && config.GetGlobalConfig().EnableGlobalKill {
+	if !do.IsThinMode() && config.GetGlobalConfig().EnableGlobalKill {
 		do.connIDAllocator = globalconn.NewGlobalAllocator(do.ServerID, config.GetGlobalConfig().Enable32BitsConnectionID)
 
 		if do.etcdClient != nil {
@@ -935,7 +906,7 @@ func (do *Domain) Init(
 	// should put `initResourceGroupsController` after fetching server ID.
 	// Thin multi-keyspace domains skip per-tenant resource group controllers to
 	// avoid O(N) PD watcher goroutines and global client-go interceptor clobbering.
-	if !do.thinMode {
+	if !do.IsThinMode() {
 		err = do.initResourceGroupsController(ctx, pdCli, do.ServerID())
 		if err != nil {
 			return err
@@ -1820,9 +1791,9 @@ func (do *Domain) InitBindingHandle() error {
 
 // LoadBindingHandle loads existing bindings without starting binding maintenance.
 func (do *Domain) LoadBindingHandle() error {
-	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.thinMode)
+	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.IsThinMode())
 	do.bindHandle.Store(bh)
-	if do.thinMode {
+	if do.IsThinMode() {
 		do.addCloseHook(bh.Close)
 	} else {
 		do.addCloseHook(func() { variable.UnregisterStatistics(bh) })
@@ -1834,7 +1805,7 @@ func (do *Domain) LoadBindingHandle() error {
 // thin Domain so status queries read per-keyspace values without touching the
 // process-wide variable.statisticsList slice.
 func (do *Domain) ThinStatistics() []variable.Statistics {
-	if do == nil || !do.thinMode {
+	if !do.IsThinMode() {
 		return nil
 	}
 	var out []variable.Statistics

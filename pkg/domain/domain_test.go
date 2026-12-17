@@ -708,8 +708,25 @@ func (s *thinCacheSession) ExecuteInternal(context.Context, string, ...any) (sql
 	return nil, errors.New("stop after first privilege query")
 }
 
+func TestThinDefaultsOnRegularDomain(t *testing.T) {
+	do := &Domain{}
+	require.False(t, do.IsThinMode())
+	require.Nil(t, do.StmtSummary())
+	require.Nil(t, do.DeadlockHistory())
+	require.Nil(t, do.TrxHistoryRecorder())
+	require.Nil(t, do.KeyspaceMemTracker())
+	require.Equal(t, "disabled", do.ThinDDLState())
+	total, heavy := do.ThinQueryTotals()
+	require.Zero(t, total)
+	require.Zero(t, heavy)
+	active, rejected, consumed := do.ThinMetrics()
+	require.Zero(t, active)
+	require.Zero(t, rejected)
+	require.Zero(t, consumed)
+}
+
 func TestThinQueryTotalsWithoutLimits(t *testing.T) {
-	do := &Domain{thinMode: true}
+	do := &Domain{thin: &thinRuntime{}}
 	for _, heavy := range []bool{false, true} {
 		release, err := do.AcquireThinQuerySlot(t.Context(), heavy)
 		require.NoError(t, err)
@@ -726,7 +743,7 @@ func TestThinCacheWatchClose(t *testing.T) {
 	do.ctx = t.Context()
 	do.exit = make(chan struct{})
 	do.wg = util.NewWaitGroupEnhancedWrapper("thin", do.exit, false)
-	do.thinMode = true
+	do.thin = &thinRuntime{}
 	do.ksVars = vardef.NewKeyspaceVars()
 	do.ksVars.AccelerateUserCreationUpdate.Store(false)
 	do.etcdClient = &clientv3.Client{Watcher: w}

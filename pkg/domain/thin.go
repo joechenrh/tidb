@@ -18,6 +18,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ngaut/pools"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
+	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
@@ -68,27 +70,71 @@ const (
 	thinStatsRetryInterval = 5 * time.Minute
 )
 
+type thinRuntime struct {
+	etcdPool *kvstore.EtcdPool
+
+	ddlRunEnabled   bool
+	ddlMu           sync.Mutex
+	ddlState        atomic.Int32
+	ddlStateAtClose string // Published by thinDDLClosed to preserve the last reported state.
+	ddlActiveOps    atomic.Int64
+	ddlLastUsed     atomic.Int64
+
+	ksMemTracker        *memory.Tracker
+	ksQuerySem          chan struct{}
+	ksHeavyQuerySem     chan struct{}
+	globalHeavyQuerySem chan struct{}
+	ksTotalQueries      atomic.Int64
+	ksHeavyQueries      atomic.Int64
+	ksActiveQueries     atomic.Int64
+	ksRejectedQueries   atomic.Int64
+
+	statsMu          sync.Mutex
+	statsAttempted   map[int64]time.Time
+	statsLoading     map[int64]chan struct{}
+	statsItemAttempt map[string]time.Time
+
+	stmtSummary        *stmtsummary.StmtSummaryMap
+	deadlockHistory    *deadlockhistory.DeadlockHistory
+	trxHistoryRecorder *txninfo.TrxHistoryRecorder
+}
+
 func (do *Domain) initThinDiagnostics() {
 	cfg := config.GetGlobalConfig()
 	limit := uint64(256)
 	if n := cfg.Instance.StmtSummaryMaxStmtCount; n > 0 {
 		limit = min(n, limit)
 	}
-	do.stmtSummary = stmtsummary.NewStmtSummaryMap()
-	terror.Log(do.stmtSummary.SetMaxStmtCount(uint(limit)))
-	do.deadlockHistory = deadlockhistory.NewDeadlockHistory(cfg.PessimisticTxn.DeadlockHistoryCapacity)
-	do.trxHistoryRecorder = txninfo.NewTrxHistoryRecorder(cfg.TrxSummary.TransactionSummaryCapacity,
+	do.thin.stmtSummary = stmtsummary.NewStmtSummaryMap()
+	terror.Log(do.thin.stmtSummary.SetMaxStmtCount(uint(limit)))
+	do.thin.deadlockHistory = deadlockhistory.NewDeadlockHistory(cfg.PessimisticTxn.DeadlockHistoryCapacity)
+	do.thin.trxHistoryRecorder = txninfo.NewTrxHistoryRecorder(cfg.TrxSummary.TransactionSummaryCapacity,
 		time.Duration(cfg.TrxSummary.TransactionIDDigestMinDuration)*time.Millisecond)
 }
 
 // StmtSummary returns the tenant's in-memory summary, or nil for a regular domain.
-func (do *Domain) StmtSummary() *stmtsummary.StmtSummaryMap { return do.stmtSummary }
+func (do *Domain) StmtSummary() *stmtsummary.StmtSummaryMap {
+	if !do.IsThinMode() {
+		return nil
+	}
+	return do.thin.stmtSummary
+}
 
 // DeadlockHistory returns the tenant's deadlocks, or nil for a regular domain.
-func (do *Domain) DeadlockHistory() *deadlockhistory.DeadlockHistory { return do.deadlockHistory }
+func (do *Domain) DeadlockHistory() *deadlockhistory.DeadlockHistory {
+	if !do.IsThinMode() {
+		return nil
+	}
+	return do.thin.deadlockHistory
+}
 
 // TrxHistoryRecorder returns the tenant's transaction recorder, or nil for a regular domain.
-func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder { return do.trxHistoryRecorder }
+func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder {
+	if !do.IsThinMode() {
+		return nil
+	}
+	return do.thin.trxHistoryRecorder
+}
 
 // StartThin starts only the minimal services needed to serve full client SQL
 // (and optional lightweight DDL) for a co-hosted keyspace inside a
@@ -100,10 +146,10 @@ func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder { return do.t
 // its server registration. Lazy DDL defers only workers and owner election
 // until the first AcquireThinDDL.
 func (do *Domain) StartThin(runDDL, lazyDDL bool, globalHeavyQuerySem chan struct{}) error {
-	do.globalHeavyQuerySem = globalHeavyQuerySem
+	do.thin.globalHeavyQuerySem = globalHeavyQuerySem
 	do.initThinGuardrails()
 
-	do.thinDDLRunEnabled = runDDL
+	do.thin.ddlRunEnabled = runDDL
 	if runDDL && !lazyDDL {
 		release, err := do.AcquireThinDDL()
 		if err != nil {
@@ -133,22 +179,22 @@ func (do *Domain) initThinGuardrails() {
 		quotaBytes := mk.PerKeyspaceMemQuotaMB << 20
 		tracker := memory.NewTracker(memory.LabelForSession, quotaBytes)
 		tracker.SetActionOnExceed(&keyspaceMemExceedAction{keyspace: do.store.GetKeyspace()})
-		do.ksMemTracker = tracker
+		do.thin.ksMemTracker = tracker
 	}
 	if mk.PerKeyspaceMaxConcurrency > 0 {
 		// Reserve dedicated fast-query headroom above the heavy-query cap so
 		// analytical JOINs/aggregations within a tenant cannot starve that same
 		// tenant's fast primary-key point lookups or SHOW statements.
 		fastReserve := max(2, mk.PerKeyspaceMaxConcurrency)
-		do.ksHeavyQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
-		do.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency+fastReserve)
+		do.thin.ksHeavyQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
+		do.thin.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency+fastReserve)
 	}
 }
 
 // IsThinMode reports whether this Domain is running as a lightweight co-hosted
 // keyspace runtime inside a multi-keyspace TiDB pool.
 func (do *Domain) IsThinMode() bool {
-	return do != nil && do.thinMode
+	return do != nil && do.thin != nil
 }
 
 // KeyspaceVars returns the tenant-scoped KeyspaceVars owned by this Domain, or
@@ -163,30 +209,30 @@ func (do *Domain) KeyspaceVars() *vardef.KeyspaceVars {
 // KeyspaceMemTracker returns the aggregate per-keyspace root memory tracker in
 // thin multi-keyspace mode, or nil when per-keyspace memory limiting is disabled.
 func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
-	if do == nil || !do.thinMode {
+	if !do.IsThinMode() {
 		return nil
 	}
-	return do.ksMemTracker
+	return do.thin.ksMemTracker
 }
 
 // AcquireThinQuerySlot limits heavy queries per keyspace and across the pool.
 // Fast queries only compete for the keyspace's total query slots.
 func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(), error) {
-	if do == nil || !do.thinMode {
+	if !do.IsThinMode() {
 		return nil, nil
 	}
-	do.ksTotalQueries.Add(1)
+	do.thin.ksTotalQueries.Add(1)
 	if heavy {
-		do.ksHeavyQueries.Add(1)
+		do.thin.ksHeavyQueries.Add(1)
 	}
-	if do.ksQuerySem == nil && (!heavy || do.globalHeavyQuerySem == nil) {
+	if do.thin.ksQuerySem == nil && (!heavy || do.thin.globalHeavyQuerySem == nil) {
 		return nil, nil
 	}
 
 	// Wait for heavy capacity before consuming any fast-query headroom.
-	sems := [3]chan struct{}{do.ksQuerySem}
+	sems := [3]chan struct{}{do.thin.ksQuerySem}
 	if heavy {
-		sems = [3]chan struct{}{do.ksHeavyQuerySem, do.globalHeavyQuerySem, do.ksQuerySem}
+		sems = [3]chan struct{}{do.thin.ksHeavyQuerySem, do.thin.globalHeavyQuerySem, do.thin.ksQuerySem}
 	}
 	release := func(n int) {
 		for i := n - 1; i >= 0; i-- {
@@ -203,23 +249,23 @@ func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(),
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			release(i)
-			do.ksRejectedQueries.Add(1)
+			do.thin.ksRejectedQueries.Add(1)
 			return nil, ctx.Err()
 		}
 	}
-	do.ksActiveQueries.Add(1)
+	do.thin.ksActiveQueries.Add(1)
 	return sync.OnceFunc(func() {
-		do.ksActiveQueries.Add(-1)
+		do.thin.ksActiveQueries.Add(-1)
 		release(len(sems))
 	}), nil
 }
 
 // ThinQueryTotals counts query attempts, including rejected queries.
 func (do *Domain) ThinQueryTotals() (totalQueries, heavyQueries int64) {
-	if do == nil {
+	if !do.IsThinMode() {
 		return 0, 0
 	}
-	return do.ksTotalQueries.Load(), do.ksHeavyQueries.Load()
+	return do.thin.ksTotalQueries.Load(), do.thin.ksHeavyQueries.Load()
 }
 
 // ThinISV2Stats reports ISv2 cache usage and indexed table versions.
@@ -233,13 +279,13 @@ func (do *Domain) ThinISV2Stats() (bytes uint64, cachedTables, totalTables int) 
 // ThinMetrics returns lightweight per-keyspace observability counters for
 // /multi-keyspace/status.
 func (do *Domain) ThinMetrics() (activeQueries, rejectedQueries, memConsumed int64) {
-	if do == nil {
+	if !do.IsThinMode() {
 		return 0, 0, 0
 	}
-	activeQueries = do.ksActiveQueries.Load()
-	rejectedQueries = do.ksRejectedQueries.Load()
-	if do.ksMemTracker != nil {
-		memConsumed = do.ksMemTracker.BytesConsumed()
+	activeQueries = do.thin.ksActiveQueries.Load()
+	rejectedQueries = do.thin.ksRejectedQueries.Load()
+	if do.thin.ksMemTracker != nil {
+		memConsumed = do.thin.ksMemTracker.BytesConsumed()
 	}
 	return activeQueries, rejectedQueries, memConsumed
 }
@@ -248,46 +294,46 @@ func (do *Domain) ThinMetrics() (activeQueries, rejectedQueries, memConsumed int
 // runtime and pins an in-flight DDL reference so SleepThinDDLIfIdle will not
 // retire the DDL owner while a DDL statement is executing.
 func (do *Domain) AcquireThinDDL() (func(), error) {
-	if do == nil || !do.thinMode || !do.thinDDLRunEnabled {
+	if !do.IsThinMode() || !do.thin.ddlRunEnabled {
 		return nil, nil
 	}
 
-	do.thinDDLMu.Lock()
-	state := do.thinDDLState.Load()
+	do.thin.ddlMu.Lock()
+	state := do.thin.ddlState.Load()
 	if state == thinDDLClosed {
-		do.thinDDLMu.Unlock()
+		do.thin.ddlMu.Unlock()
 		return nil, context.Canceled
 	}
 	if err := do.ctx.Err(); err != nil {
-		do.thinDDLMu.Unlock()
+		do.thin.ddlMu.Unlock()
 		return nil, err
 	}
 	switch state {
 	case thinDDLDormant:
 		if err := do.startThinDDLLocked(); err != nil {
-			do.thinDDLMu.Unlock()
+			do.thin.ddlMu.Unlock()
 			return nil, err
 		}
 	case thinDDLSleeping:
 		if om := do.ddl.OwnerManager(); om != nil {
 			if err := om.CampaignOwner(); err != nil {
-				do.thinDDLMu.Unlock()
+				do.thin.ddlMu.Unlock()
 				return nil, err
 			}
 		}
-		do.thinDDLState.Store(thinDDLActive)
+		do.thin.ddlState.Store(thinDDLActive)
 		logutil.BgLogger().Info("woke sleeping thin keyspace DDL runtime",
 			zap.String("keyspace", do.store.GetKeyspace()))
 	}
-	do.thinDDLActiveOps.Add(1)
-	do.thinDDLLastUsed.Store(time.Now().UnixNano())
-	do.thinDDLMu.Unlock()
+	do.thin.ddlActiveOps.Add(1)
+	do.thin.ddlLastUsed.Store(time.Now().UnixNano())
+	do.thin.ddlMu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			do.thinDDLLastUsed.Store(time.Now().UnixNano())
-			do.thinDDLActiveOps.Add(-1)
+			do.thin.ddlLastUsed.Store(time.Now().UnixNano())
+			do.thin.ddlActiveOps.Add(-1)
 		})
 	}, nil
 }
@@ -304,8 +350,8 @@ func (do *Domain) startThinDDLLocked() error {
 	do.minJobIDRefresher = do.ddl.GetMinJobIDRefresher()
 	do.isSyncer.SetMinJobIDRefresher(do.minJobIDRefresher)
 
-	do.thinDDLState.Store(thinDDLActive)
-	do.thinDDLLastUsed.Store(time.Now().UnixNano())
+	do.thin.ddlState.Store(thinDDLActive)
+	do.thin.ddlLastUsed.Store(time.Now().UnixNano())
 	logutil.BgLogger().Info("lazily activated thin keyspace DDL runtime",
 		zap.String("keyspace", do.store.GetKeyspace()))
 	return nil
@@ -314,29 +360,29 @@ func (do *Domain) startThinDDLLocked() error {
 // SleepThinDDLIfIdle cancels the idle owner's campaign but leaves DDL workers
 // running. AcquireThinDDL resumes campaigning on the next DDL statement.
 func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
-	if do == nil || !do.thinMode || !do.thinDDLRunEnabled || idleTimeout <= 0 {
+	if !do.IsThinMode() || !do.thin.ddlRunEnabled || idleTimeout <= 0 {
 		return false
 	}
-	if do.thinDDLState.Load() != thinDDLActive || do.thinDDLActiveOps.Load() > 0 {
+	if do.thin.ddlState.Load() != thinDDLActive || do.thin.ddlActiveOps.Load() > 0 {
 		return false
 	}
-	lastUsed := do.thinDDLLastUsed.Load()
+	lastUsed := do.thin.ddlLastUsed.Load()
 	if lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
 		return false
 	}
 
-	do.thinDDLMu.Lock()
-	defer do.thinDDLMu.Unlock()
-	if do.ctx.Err() != nil || do.thinDDLState.Load() != thinDDLActive || do.thinDDLActiveOps.Load() > 0 {
+	do.thin.ddlMu.Lock()
+	defer do.thin.ddlMu.Unlock()
+	if do.ctx.Err() != nil || do.thin.ddlState.Load() != thinDDLActive || do.thin.ddlActiveOps.Load() > 0 {
 		return false
 	}
-	if lastUsed = do.thinDDLLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
+	if lastUsed = do.thin.ddlLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
 		return false
 	}
 	if om := do.ddl.OwnerManager(); om != nil {
 		om.CampaignCancel()
 	}
-	do.thinDDLState.Store(thinDDLSleeping)
+	do.thin.ddlState.Store(thinDDLSleeping)
 	logutil.BgLogger().Info("put idle thin keyspace DDL runtime to sleep",
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
@@ -346,16 +392,16 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 // ThinDDLState returns a human-readable lifecycle state for this keyspace's DDL
 // runtime: "disabled", "dormant", "sleeping", or "active".
 func (do *Domain) ThinDDLState() string {
-	if do == nil || !do.thinDDLRunEnabled {
+	if !do.IsThinMode() || !do.thin.ddlRunEnabled {
 		return "disabled"
 	}
-	switch do.thinDDLState.Load() {
+	switch do.thin.ddlState.Load() {
 	case thinDDLDormant:
 		return "dormant"
 	case thinDDLSleeping:
 		return "sleeping"
 	case thinDDLClosed:
-		return do.thinDDLStateAtClose
+		return do.thin.ddlStateAtClose
 	default:
 		return "active"
 	}
@@ -387,7 +433,7 @@ func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, c
 // Un-analyzed tables are negatively cached for thinStatsRetryInterval so
 // subsequent queries incur zero TiKV round-trips.
 func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int64) {
-	if do == nil || !do.thinMode || physicalID <= 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
+	if !do.IsThinMode() || physicalID <= 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
 		return
 	}
 	sh := do.StatsHandle()
@@ -399,17 +445,17 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 	}
 
 	now := time.Now()
-	do.thinStatsMu.Lock()
-	if do.thinStatsAttempted == nil {
-		do.thinStatsAttempted = make(map[int64]time.Time)
-		do.thinStatsLoading = make(map[int64]chan struct{})
+	do.thin.statsMu.Lock()
+	if do.thin.statsAttempted == nil {
+		do.thin.statsAttempted = make(map[int64]time.Time)
+		do.thin.statsLoading = make(map[int64]chan struct{})
 	}
-	if ts, ok := do.thinStatsAttempted[physicalID]; ok && now.Sub(ts) < thinStatsRetryInterval {
-		do.thinStatsMu.Unlock()
+	if ts, ok := do.thin.statsAttempted[physicalID]; ok && now.Sub(ts) < thinStatsRetryInterval {
+		do.thin.statsMu.Unlock()
 		return
 	}
-	if waitCh, inFlight := do.thinStatsLoading[physicalID]; inFlight {
-		do.thinStatsMu.Unlock()
+	if waitCh, inFlight := do.thin.statsLoading[physicalID]; inFlight {
+		do.thin.statsMu.Unlock()
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
@@ -417,14 +463,14 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 		return
 	}
 	doneCh := make(chan struct{})
-	do.thinStatsLoading[physicalID] = doneCh
-	do.thinStatsMu.Unlock()
+	do.thin.statsLoading[physicalID] = doneCh
+	do.thin.statsMu.Unlock()
 
 	defer func() {
-		do.thinStatsMu.Lock()
-		do.thinStatsAttempted[physicalID] = time.Now()
-		delete(do.thinStatsLoading, physicalID)
-		do.thinStatsMu.Unlock()
+		do.thin.statsMu.Lock()
+		do.thin.statsAttempted[physicalID] = time.Now()
+		delete(do.thin.statsLoading, physicalID)
+		do.thin.statsMu.Unlock()
 		close(doneCh)
 	}()
 
@@ -447,7 +493,7 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 // goroutines. Failed or un-analyzed items are negatively cached for
 // thinStatsRetryInterval so repeated queries incur zero extra TiKV round-trips.
 func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.StatsLoadItem) {
-	if do == nil || !do.thinMode || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
+	if !do.IsThinMode() || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
 		return
 	}
 	if ctx.Err() != nil {
@@ -502,18 +548,18 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 	}
 
 	if len(negCacheItems) > 0 {
-		do.thinStatsMu.Lock()
-		if do.thinStatsItemAttempt == nil {
-			do.thinStatsItemAttempt = make(map[string]time.Time)
+		do.thin.statsMu.Lock()
+		if do.thin.statsItemAttempt == nil {
+			do.thin.statsItemAttempt = make(map[string]time.Time)
 		}
 		for _, item := range negCacheItems {
 			k := item.Key()
-			if ts, attempted := do.thinStatsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
+			if ts, attempted := do.thin.statsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
 				continue
 			}
 			toLoad = append(toLoad, item)
 		}
-		do.thinStatsMu.Unlock()
+		do.thin.statsMu.Unlock()
 	}
 
 	if len(toLoad) == 0 {
@@ -527,11 +573,11 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 	}
 	if len(negCacheItems) > 0 {
 		doneAt := time.Now()
-		do.thinStatsMu.Lock()
+		do.thin.statsMu.Lock()
 		for _, item := range negCacheItems {
-			do.thinStatsItemAttempt[item.Key()] = doneAt
+			do.thin.statsItemAttempt[item.Key()] = doneAt
 		}
-		do.thinStatsMu.Unlock()
+		do.thin.statsMu.Unlock()
 	}
 }
 

@@ -132,7 +132,7 @@ func (do *Domain) rebuildSysVarCache(ctx sessionctx.Context) error {
 		return err
 	}
 
-	newSessionCache, newGlobalCache, hooks := variable.SysVarCacheValuesAndHooks(tableContents, do.thinMode)
+	newSessionCache, newGlobalCache, hooks := variable.SysVarCacheValuesAndHooks(tableContents, do.IsThinMode())
 	for _, sv := range hooks {
 		sVal := sv.ValidateWithRelaxedValidation(ctx.GetSessionVars(), newGlobalCache[sv.Name], vardef.ScopeGlobal)
 		if err := sv.SetGlobal(context.Background(), ctx.GetSessionVars(), sVal); err != nil {
