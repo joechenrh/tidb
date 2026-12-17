@@ -84,13 +84,16 @@ TiProxy / Gateway (consistent-hash routing by keyspace; SessionToken migration)
    ├── Tier 1: Multi-Keyspace Pool Pod (deploy-mode = "starter", NextGen)
    │     ├── Server + MultiKeyspaceDriver (4 KB ThinReaderSize, pooled I/O bufs)
    │     ├── PodRuntime (fixed shared infrastructure + Manager lifecycle)
-   │     │     ├── multiks.Manager (singleflight hydrate, refcount, TTL/LRU eviction)
-   │     │     ├── sharedClusterTransport (1 PD, 1 TiKV RPCClient, RegionCache, Oracle*, SafeTS*)
-   │     │     ├── Shared Etcd Pool (1 client + watch demux per distinct endpoint set)
+   │     │     ├── multiks.Manager (singleflight hydrate, placement Reserve/Drain/Revoke, TTL/LRU eviction)
+   │     │     ├── ClusterTransport -> tikv.SharedCluster (1 PD, 1 TiKV RPCClient, 100k-capped RegionCache, Oracle*, SafeTS*)
+   │     │     ├── Shared Etcd Pool (1 client + watch demux per distinct endpoint set, refcounted views)
+   │     │     ├── MultiKeyspaceRUDispatcher (Pod-level ResourceControlInterceptor -> per-KS ResourceGroupController)
+   │     │     ├── Pod-level LoadSigningCertLoop (shared SessionToken cert, KeyspaceID-bound tokens)
    │     │     ├── Shared Isolated CoprCache & ScopedInstancePlanCache
    │     │     └── Shared Read-Only Virtual Schemas (INFO/PERF/METRICS_SCHEMA)
-   │     └── runtimeEntry[1..N] (hydrated on demand in Manager; Domain graph reclaimed on eviction)
-   │           ├── Thin Domain (LazyDDL, LazyStats, MapCache, thinBindingCache)
+   │     └── runtimeEntry[1..N] (hydrated on demand in Manager; Domain.thin graph reclaimed on eviction)
+   │           ├── Thin Domain (Domain.thin: LazyDDL, LazyStats, MapCache, thinBindingCache)
+   │           ├── CloudTenantContext (PlacementEpoch, ResourceGroup, Tenant/Project/Cluster/Export IDs)
    │           ├── KeyspaceVars (per-tenant atomic sysvars) + InfoSyncer + SessionMgr
    │           ├── ksMemTracker + ksQuerySem / ksHeavyQuerySem
    │           └── extworkload.Manager (per-keyspace GCV2 / TTL / Auto-Analyze RPCs)
@@ -125,8 +128,8 @@ Key `[multi-keyspace]` settings (`pkg/config/config.go`) and their defaults:
 
 To eliminate implicit `1 process == 1 tenant` assumptions, `pkg/multiks` separates node-level and tenant-level ownership:
 
-* **`PodRuntime` (fixed per-process control plane)**: Instantiated once via `multiks.NewPodRuntime` in `runMultiKeyspaceServer()` (`cmd/tidb-server/main.go`). It owns `multiks.Manager` (`PodRuntime.Manager()`), whose lifecycle directly owns the shared `*driver.ClusterTransport` and `*store.EtcdPool` instances (no package-level static transport maps), and coordinates deterministic teardown in `PodRuntime.Close()` (`Manager.Close()` followed by `copr.CloseSharedCoprCache()`). While manager and transport instances are fixed per pod, shared caches (`RegionCache`, `CoprCache`, `PlanCache`), etcd entries per unique endpoint set, and `metaInfoByKS` scale with active and historical workload.
-* **Per-keyspace `runtimeEntry` in `Manager` (1 per hydrated keyspace)**: Tracks `keyspace`, active connection refcount, hydration/idle timestamps, scoped `kv.Storage` view, and thin `*domain.Domain` (created directly outside global `domap`, owning `InfoSyncer`, `InfoSchema`, `BindHandle`, `StatsHandle`, `extworkload.Manager`, isolated `*vardef.KeyspaceVars`, and per-tenant diagnostic collectors `StmtSummaryMap`, `DeadlockHistory`, and `TrxHistoryRecorder`), leased to active connections via `Handle` (`Keyspace()`, `Store()`, `Domain()`, `Release()`). On eviction, `Manager` invokes `closeRuntimeFn` to tear down the keyspace's `Domain` (executing registered LIFO `closeHooks`), `extworkload.Manager`, and `Storage` view and drops the `runtimeEntry`, allowing Go's garbage collector to reclaim the tenant `Domain` object graph; entries already cached in shared `RegionCache` / `CoprCache` decay separately via TTL/LRU.
+* **`PodRuntime` (fixed per-process control plane)**: Instantiated once via `multiks.NewPodRuntime` in `runMultiKeyspaceServer()` (`cmd/tidb-server/main.go`). It owns `multiks.Manager` (`PodRuntime.Manager()`), whose lifecycle directly owns the shared `*driver.ClusterTransport` (wrapping `tikv.SharedCluster`), `*store.EtcdPool`, and `*MultiKeyspaceRUDispatcher` (installed once via `tikv.SetResourceControlInterceptor` and removed on `Close()`). `PodRuntime` also starts a single Pod-level `LoadSigningCertLoop` (`+0 goroutines/KS`) for `AuthTiDBSessionToken` signing, and coordinates deterministic teardown in `PodRuntime.Close()` (`Manager.Close()` followed by `copr.CloseSharedCoprCache()`). While manager and transport instances are fixed per pod, shared caches (`RegionCache` capped at 100k regions, `CoprCache`, `PlanCache`) and etcd entries per unique endpoint set scale with active and historical workload.
+* **Per-keyspace `runtimeEntry` in `Manager` (1 per hydrated keyspace)**: Tracks `keyspace`, optional `CloudTenantContext` (with `PlacementEpoch`, `ResourceGroup`, and Cloud tenant/cluster IDs), active connection refcount, active-query count (distinguishing `active` vs. `connected_idle`), hydration/idle timestamps, scoped `kv.Storage` view, and thin `*domain.Domain` (created directly outside global `domap`, aggregating thin-only state into `Domain.thin *thinRuntime`, and owning `InfoSyncer`, `InfoSchema`, `BindHandle`, `StatsHandle`, `extworkload.Manager`, isolated `*vardef.KeyspaceVars`, and per-tenant diagnostic collectors `StmtSummaryMap`, `DeadlockHistory`, and `TrxHistoryRecorder`), leased to active connections via `Handle` (`Keyspace()`, `Store()`, `Domain()`, `TenantContext()`, `Release()`). On eviction, `Manager` unregisters the tenant from `MultiKeyspaceRUDispatcher`, invokes `closeRuntimeFn` to tear down the keyspace's `Domain` (executing registered LIFO `closeHooks`), `extworkload.Manager`, and `Storage` view, and drops the `runtimeEntry`, allowing Go's garbage collector to reclaim the tenant `Domain` object graph; entries already cached in shared `RegionCache` / `CoprCache` decay separately via TTL/LRU.
 
 ### Shared Resource Boundaries and Key Design Trade-offs
 
@@ -146,7 +149,7 @@ Key architectural trade-offs:
 
 ### Shared Cluster Transport, GC Visibility Contract, and Etcd Watch Demultiplexing
 
-* **Explicit `ClusterTransport` (`pkg/store/driver/shared_transport.go`)**: `driver.NewClusterTransport` creates a `ClusterTransport` owned by `multiks.Manager` containing a single API-v1 `pd.Client`, `pdhttp.Client`, codec-free `tikv.Client` (`RPCClient`), physical-key `RegionCache`, `Oracle`, and `SharedSafeTSCache`. `ClusterTransport.OpenKeyspaceStore(keyspaceName)` validates keyspace `ENABLED` state, API v2 identity, name match, and TSO keyspace-group compatibility, then opens tenant stores directly against that transport, wrapping the shared client in a zero-goroutine `keyspaceCodecClient` (attaching `tikv-keyspace-id` gRPC metadata on unary RPCs and applying `codec.EncodeRequest`/`DecodeResponse`), `nonClosingPDClient`, and a `CodecPDClient` keyspace view. Note: `BatchCommands` currently multiplexes onto the shared codec-free stream without a per-stream `tikv-keyspace-id` header (protobuf request contexts still carry keyspace IDs; tracked for CSE protocol alignment).
+* **Explicit `ClusterTransport` (`pkg/store/driver/shared_transport.go`)**: `driver.NewClusterTransport` creates a `ClusterTransport` owned by `multiks.Manager` wrapping a `tikv.SharedCluster` (single API-v1 `pd.Client`, `pdhttp.Client`, codec-free `tikv.Client` (`RPCClient`), 100k-capped physical-key `RegionCache`, `Oracle`, and `SharedSafeTSCache`). `ClusterTransport.OpenKeyspaceStore(keyspaceName)` validates keyspace `ENABLED` state, API v2 identity, name match, and TSO keyspace-group compatibility, then opens tenant stores directly against that `SharedCluster`, wrapping the shared client in a zero-goroutine `keyspaceCodecClient` (attaching `tikv-keyspace-id` gRPC metadata on unary RPCs and applying `codec.EncodeRequest`/`DecodeResponse`) and a `CodecPDClient` keyspace view (`borrowedClients`). Note: `BatchCommands` currently multiplexes onto the shared codec-free stream without a per-stream `tikv-keyspace-id` header (protobuf request contexts still carry keyspace IDs; tracked for NextGen storage protocol verification).
 * **GC Visibility & SafePoint Contract (`client-go/tikv/kv.go`, `pkg/store/driver/shared_transport.go`)**:
   1. Shared-transport stores pass `tikv.NewMockSafePointKV()` (avoiding per-keyspace etcd connections) and fetch `TxnSafePoint` per keyspace from PD via `pdClient.GetGCStatesClient(ksID).GetGCState(KeyspaceScope=ksID)`.
   2. Each tenant `KVStore` retains its own independent `TxnSafePoint` visibility cache checked on reads (`CheckVisibility(startTS)`).
@@ -157,19 +160,28 @@ Key architectural trade-offs:
 
 ### Lifecycle Management, MySQL Routing, and Internal RPCs
 
-#### Keyspace Lifecycle State Machine (`pkg/multiks/manager.go`)
+#### Keyspace Lifecycle, Placement Fencing & RU Dispatch (`pkg/multiks/manager.go`, `placement.go`, `ru_dispatcher.go`)
 
 ```text
-[Cold] --(first Acquire / singleflight)--> [Hydrating] --(success)--> [Active (activeConns > 0)]
+[Cold] --(first Acquire / singleflight)--> [Hydrating] --(success)--> [Active (activeQueries > 0)]
   ▲                                                                        │        ▲
-  │                                                      last conn closes  │        │ Acquire
+  │                                               queries finish (conns>0) ▼        │ query starts
+  │                                                                 [ConnectedIdle] │
+  │                                                       last conn closes │        │ Acquire
   │                                                                        ▼        │
-  └─────────(IdleTimeout TTL / MaxActive LRU / POST /multi-keyspace/evict)── [WarmIdle (activeConns == 0)]
+  ├──(IdleTimeout / MaxActive LRU / /evict)─────────────────────────── [WarmIdle (activeConns == 0)]
+  │                                                                        │
+  └──(Revoke(epoch) / Drain completes)◄──── [Draining (reject new Acquire)]┘
 ```
 
+* **Epoch-Fenced Placement (`pkg/multiks/placement.go`, `pkg/multiks/http.go`)**: Control-plane placement is modeled via immutable `CloudTenantContext` (`KeyspaceID`, `KeyspaceName`, `TenantID`, `ProjectID`, `ClusterID`, `ExportID`, `ResourceGroup`, `WorkerRole`, `PlacementEpoch`) and three monotonic-epoch operations exposed over HTTP (`POST /multi-keyspace/placements/{keyspace}/{reserve,drain,revoke}`, documented in `docs/tidb_http_api.md`):
+  * `Reserve(ctx)`: authorizes or updates a keyspace placement at `PlacementEpoch` (rejecting stale epochs). When a placement record exists for a keyspace, `Acquire` enforces authorization and stamps `SessionVars.PlacementResourceGroup` (preserved across `rebindDroppedResourceGroup`).
+  * `Drain(ks, epoch)`: marks the keyspace `draining`, immediately rejecting new `Acquire` calls so stale Gateway routes cannot re-hydrate a migrating tenant while existing connections finish gracefully.
+  * `Revoke(ks, epoch)`: marks the placement revoked and evicts the runtime once connections drain (or immediately if `WarmIdle`).
+* **Pod-Level RU Dispatch (`pkg/multiks/ru_dispatcher.go`)**: `PodRuntime` installs one process-wide `MultiKeyspaceRUDispatcher` via `tikv.SetResourceControlInterceptor` and registers/moves/unregisters each keyspace's `ResourceGroupController` as runtimes hydrate or evict, routing KV/Copr/SQL RU accounting by keyspace ID without per-tenant global interceptor conflicts.
 * **Coalesced Hydration & Eviction Serialization**: `Manager.Acquire` coalesces concurrent cold connects for the same keyspace on a detached `hydrateCall` running under `m.ctx` so canceling one client handshake does not abort hydration for sibling clients. The process-wide manager allows up to `max(2, 2 * GOMAXPROCS)` concurrent hydrations across distinct keyspaces. Queued calls stop on manager shutdown. If a keyspace is currently evicting (`m.evicting[ks]`), incoming `Acquire` calls wait on `evictDone` before re-hydrating so teardown and re-open never race on `domap` or `globalOwnerManagers`.
 * **Eviction**: `sweepLoop` runs every `SweepInterval` (bounded down to `200 ms` for short timeouts), sleeping idle DDL runtimes past `DDLIdleTimeout` and evicting `WarmIdle` runtimes past `IdleTimeout`. When `len(entries)+len(hydrating) >= MaxActive`, `Acquire` selects the oldest `WarmIdle` victim (`pickLRUIdleLocked`); if all slots have active connections, it fails fast with `ErrMaxActiveKeyspacesReached`.
-* **HTTP Operations (`pkg/multiks/http.go`, `pkg/server/http_status.go`)**: `GET /multi-keyspace/status` returns `StatusSnapshot` (per-keyspace state, `ddl_state`, active/rejected queries, `mem_consumed_bytes`, hydration latency, cumulative hydration/eviction counts), and `POST /multi-keyspace/evict` immediately evicts all `WarmIdle` runtimes.
+* **HTTP Operations (`pkg/multiks/http.go`, `pkg/server/http_status.go`)**: `GET /multi-keyspace/status` returns `StatusSnapshot` (per-keyspace 4-state `active`/`connected_idle`/`warm_idle`/`draining`, `placement_epoch`, `ddl_state`, active/rejected queries, `mem_consumed_bytes`, hydration latency, cumulative hydration/eviction counts), `POST /multi-keyspace/evict` immediately evicts all `WarmIdle` runtimes, and `POST /multi-keyspace/placements/{keyspace}/{reserve,drain,revoke}` manages placement fencing.
 
 #### MySQL Handshake Routing and Connection Memory Pooling (`pkg/server/driver_multiks.go`, `pkg/server/conn.go`)
 
@@ -213,7 +225,7 @@ TiDB historically stored 119+ `atomic` variables in `pkg/sessionctx/vardef/tidb_
 
 ### External Workload Coordination and DXF Offload
 
-* **External Workload (`pkg/multiks/manager.go`, `pkg/domain/domain.go`, `pkg/extworkload/`)**: When `deploymode.IsStarter()` and `[external-workload] enable = true`, `defaultHydrate` creates a per-keyspace `extworkload.Manager` initialized with the keyspace's `keyspacepb.KeyspaceMeta` (stamping `KeyspaceID` and `KeyspaceName` on gRPC headers), binds it directly onto the tenant `Domain` via `ThinBootstrapOptions.ExtWorkloadMgr` (without `store.SetOption` side-channels), and calls `session.InitializeExternalWorkloadGCV2`. TTL table registration/deletion and GCV2 scheduling are thereby offloaded per tenant to the external workload controller (note: Auto-Analyze currently has client RPC methods only, without a Thin Runtime producer loop yet). If external-workload initialization fails, the current prototype detaches the external manager and continues serving (logged as a degraded state; production alerting/retry is required so GCV2/TTL registration is not silently skipped).
+* **External Workload (`pkg/multiks/manager.go`, `pkg/domain/domain.go`, `pkg/ddl/ddl.go`, `pkg/extworkload/`)**: When `deploymode.IsStarter()` and `[external-workload] enable = true`, `defaultHydrate` creates a per-keyspace `extworkload.Manager` initialized with the keyspace's `keyspacepb.KeyspaceMeta` (stamping `KeyspaceID` and `KeyspaceName` on gRPC headers), binds it directly onto the tenant `Domain` via `ThinBootstrapOptions.ExtWorkloadMgr` (without `store.SetOption` side-channels), and calls `session.InitializeExternalWorkloadGCV2`. `DDL.SetExternalWorkloadManager` is synchronized under `extWorkloadMu` (`RWMutex`) so detaching on initialization failure clears both `Domain` and `DDL` references race-free. TTL table registration/deletion and GCV2 scheduling are thereby offloaded per tenant to the external workload controller (note: Auto-Analyze currently has client RPC methods only, without a Thin Runtime producer loop yet). If external-workload initialization fails, the current prototype detaches the external manager and continues serving (logged as a degraded state; production alerting/retry is required so GCV2/TTL registration is not silently skipped).
 * **DXF Offload & Thin Pool `IMPORT INTO` Guardrail (`pkg/executor/import_into.go`)**: Heavy distributed execution (`DXF`) runs in the NextGen `SYSTEM` keyspace rather than inside stateless Starter frontend pool Pods (`StartThin` omits `InitDistTaskLoop`). Both `ImportIntoExec.Next` and `ImportIntoActionExec.Next` (`CANCEL IMPORT JOB`) fail fast with `ErrNotSupportedYet` when `InMultiKSThinMode` is true, preventing orphaned `mysql.tidb_import_jobs` records or indefinite waits for absent local DXF workers.
 
 ### Global-State Elimination and Diagnostic Table Isolation
@@ -243,7 +255,7 @@ Because every tenant in Tier 1 already stores its data in an isolated TiKV API v
 
 1. **Tier 1 (Shared Multi-KS Thin Pool)** handles free, low-load, and bursty agent workspaces with ~100x compute/memory savings and 13–70 ms cold wake.
 2. **Tier 2 (Dedicated Light TiDB Pod)** activates on demand from Starter's `--standby` pool (~279 ms) when a tenant crosses sustained QPS/memory thresholds, requires restricted `SET GLOBAL`/`SET INSTANCE` knobs, or uses heterogeneous collation/MDL.
-3. **Connection Handoff (Target Protocol)**: TiProxy migrates active client sessions to Tier 2 using Starter's `AuthTiDBSessionToken` (`pkg/sessionctx/sessionstates/session_token.go`, 8-hour token lifetime) without dropping client connections; Tier 1 subsequently evicts the idle keyspace runtime (`runtimeEntry`) via `IdleTimeout`. (The current playground demonstrates in-memory feature-driven placement; the persisted, recoverable migration state machine is tracked in the Roadmap.)
+3. **Connection Handoff (Target Protocol)**: TiProxy migrates active client sessions to Tier 2 using Starter's `AuthTiDBSessionToken` (`pkg/sessionctx/sessionstates/session_token.go`, 8-hour token lifetime) signed by `PodRuntime`'s single `LoadSigningCertLoop`. In multi-keyspace thin mode, `SessionToken` embeds `*uint32 KeyspaceID` (`json:"keyspace-id,omitempty"`) stamped from `kv.APIKeyspaceID(store)` and verified fail-closed during token authentication (`pkg/privilege/privileges/privileges.go`), preventing cross-tenant token replay under shared Pod signing certificates. Tier 1 subsequently drains and evicts the keyspace runtime via `Drain(epoch)` / `Revoke(epoch)` or `IdleTimeout`. (The current playground demonstrates in-memory feature-driven placement; the persisted, recoverable migration state machine is tracked in the Roadmap.)
 
 ### Engineering and Code Style Principles
 
@@ -299,6 +311,10 @@ Measured against live local API v2 PD + TiKV clusters:
    * Storm peak memory: **212.9 MB heap / 875.8 MB RSS** (down 74% heap / 33% RSS).
    * Pathological ~140 MB `GROUP_CONCAT` OOM query: **100% contained (`Error 8175`)** with zero impact on co-hosted tenants.
    * Shared `CoprCache` warm scan: 17.80 ms -> **1.49 ms** (**11.95x speedup**, 100% keyspace-isolated); steady post-workload idle density: **2.87 MB/KS**.
+5. **25-Keyspace 2C/4G Mixed Live Stress Test (`c5a71b3359` + `client-go` `394e36a`, 23 OLTP + 2 heavy 4-way JOIN storm)**:
+   * OLTP throughput: **6,455.7 QPS** (P50 `3.11 ms`, P99 `11.16 ms`), Heavy storm throughput: **125.5 QPS**, **0 errors**.
+   * Peak process footprint: **118.4 MiB Heap / 318.8 MiB RSS / 63 FDs**; `TIKV_REGION_PEERS` foreign keyspace leak = **0**; `CLUSTER_PROCESSLIST` scoped cleanly.
+   * Full eviction (`POST /multi-keyspace/evict`): 25/25 keyspaces evicted (`702 -> 135 goroutines`, `63 -> 31 FDs`); post-evict cold re-hydrate latency: **74.7 ms**.
 
 ## Impacts & Risks
 
@@ -325,34 +341,21 @@ Measured against live local API v2 PD + TiKV clusters:
 3. **Auto-Promotion Thresholds in TiProxy**: What exact telemetry signals (`MemConsumedBytes`, `ActiveQueries`, `RejectedQueries`, CPU time, or restricted `SET GLOBAL` errors) should drive automated Tier-1 to Tier-2 promotion policies?
 4. **TODO — `LazyDDL` per-tenant goroutines**. Thin DDL skips the storage class transition polling loop and the server-state watcher no longer creates a lease. Reprofile active tenants and evaluate sharing the remaining owner and server-info leases.
 
-## Production Readiness Roadmap (Prototype -> Cloud Starter / `tidb-cse`)
+## Production Readiness Roadmap (Prototype -> 2609 NextGen Cloud Starter)
 
-Items identified during independent cross-reviews (including direct architectural comparison against TiDB Cloud's production `tidb-cse` `main-8.5-keyspace`) that must be completed before serving production Starter workloads. Position the shared pool as an **additional Starter compute backend coexisting with Dedicated `tidb-cse` Pods**, rather than a drop-in replacement for single-tenant CSE Pods.
+Target baseline is **2609 NextGen Starter** (`release-nextgen-202609`, using PD `GetGCState`, `extworkload`, and `starter_bootstrap_file`; Starter v1 `tidb-cse` 8.5 upgrades one-way in-place via `cse-nextgen` to 2609 NextGen, so legacy 8.5 Etcd `SafePointV2` and `tidbworker`/`Scaler` compatibility shims are intentionally excluded). Position the shared pool as an **additional Starter compute backend coexisting with Dedicated NextGen Pods**.
 
-### P0 — Required Before First Cloud PoC (10–50 Constrained Tenants)
+### Completed 2609 NextGen Core P0 Foundations
 
-1. **Cloud Tenant Context & Control-Plane Placement Authorization**:
-   * Promote tenant initialization from a bare `keyspaceName` to an immutable `CloudTenantContext` (`KeyspaceID`, `KeyspaceName`, `TenantID`, `ProjectID`, `ClusterID`, `ExportID`, `ResourceGroup`, `WorkerRole`, `PlacementEpoch`) authorized by the control plane.
-   * Reject unauthorized, paused, deleted, or stale-epoch keyspaces before hydration; support keyspace-level `Drain(epoch)` so old Gateway routes cannot re-hydrate a revoked runtime.
-2. **Version Alignment, Provisioning Bootstrap & Privilege Reset**:
-   * Align core/serverless bootstrap versions (`tidb-cse` core 220 + `serverless_version` 43 vs. upstream NextGen core 321 + `starter_bootstrap_file`) so shared-pool hydration never accidentally upgrades a production keyspace beyond Dedicated Pod compatibility.
-   * Run Cloud bootstrap, branch/restore privilege reset (`serverless_is_branch` / `serverless_is_bootstrapped_for_restore`), and security baseline initialization in an independent Provisioning/Bootstrap Worker (or thin-compatible bootstrap gate) before a keyspace enters Serving.
-3. **PD-CSE SafePoint & Storage Protocol Compatibility**:
-   * Abstract a pluggable `SafePoint Source` supporting both PD `GetGCState` and CSE-compatible Etcd `SafePointKV` (over the shared `EtcdPool` with keyspace namespace), since `tidb-cse` (`tidbcloud/kvproto`) uses `SafePointV2`/Etcd rather than `GetGCState`.
-   * Verify CSE server handling of mixed-keyspace `BatchCommands` (or isolate per-keyspace batch streams over the shared connection), `SharedSafeTSCache` zero/stale/CSE fallback, and dynamic TSO keyspace-group re-assignment.
-4. **Tenant-Scoped RU Attribution, Strict SEM & Audit Baseline**:
-   * Replace the skipped per-tenant `ResourceGroupController` with a **Pod-level singleton `ResourceControlInterceptor` + per-tenant RU dispatcher** (covering SQL, KV, Copr, DDL, retries, and `ExportID`), plus tiered observability (Pod Prometheus, Top-K tenant metrics, independent billing/metering event stream).
-   * Align with `tidb-cse` Strict SEM (`RESOURCE GROUP`, `Placement Policy`, `FLASHBACK CLUSTER`, password policy minimums) so forbidden Cloud SQL is rejected rather than triggering Tier-2 promotion.
-   * Isolate Serverless Audit policies and tag every audit/slow-log/statement-summary event with immutable Cloud tenant identity (or reject audit-enabled tenants in Phase-1 PoC).
-5. **Session Token Signing & External Maintenance Ownership**:
-   * Start Pod-level `LoadSigningCertLoop` in multi-keyspace mode and bind `KeyspaceID` + `ClusterID` into `AuthTiDBSessionToken` so tokens cannot cross tenants under shared certs.
-   * Fix `detachExternalWorkloadManager` leaving a closed manager reference inside `DDL`, provide a `tidbworker` (`Scaler`) adapter alongside `extworkload.Manager`, and ensure AutoID Service / GC / TTL continue even when all SQL runtimes are evicted.
+* **Placement Authorization & Epoch Fencing (`pkg/multiks/placement.go`, `http.go`)**: Immutable `CloudTenantContext`, monotonic `Reserve`/`Drain`/`Revoke(epoch)` lifecycle, 4-state runtime tracking (`active`, `connected_idle`, `warm_idle`, `draining`), and `POST /multi-keyspace/placements/{keyspace}/{reserve,drain,revoke}` endpoints.
+* **Pod-Level RU Attribution (`pkg/multiks/ru_dispatcher.go`)**: Single Pod-level `MultiKeyspaceRUDispatcher` registered via `tikv.SetResourceControlInterceptor` with per-keyspace `ResourceGroupController` routing and `SessionVars.PlacementResourceGroup` binding.
+* **Session Token Signing & Tenant Binding (`pkg/multiks/pod_runtime.go`, `session_token.go`, `privileges.go`)**: Single Pod-level `LoadSigningCertLoop` (`+0 goroutines/KS`) with fail-closed `*uint32 KeyspaceID` binding in `AuthTiDBSessionToken`.
+* **External Workload Sync & Runtime Consolidation**: `DDL.SetExternalWorkloadManager` `extWorkloadMu` synchronization, `Domain.thin *thinRuntime` aggregation, `tikv.SharedCluster` (100k region cap + GC TOCTOU fix), `ClusterTransport` decoupling from global `mc`, `EtcdPool` per-view refcount reclamation, `thinQuerySlot` detached cursor admission, and `helper.Helper` keyspace-clipped PD HTTP region diagnostics.
 
-### P1 — Full Cloud Subsystem & Scale Hardening
+### Remaining Cloud Integration Gates (Before Production Rollout)
 
-1. **Persistent, Recoverable Two-Tier Migration State Machine**: Persisted `Reserve -> Warm -> Pin -> Publish -> ACK -> Drain -> Transfer -> Evict -> Release`, explicitly distinguishing new-connection switch, transparent `SessionStates` migration, and bounded drain for non-migratable sessions (active txns, temp tables, locks).
-2. **`ConnectedIdle` vs. `EnableZeroBackend` Cost Model**: Distinguish `Active`, `ConnectedIdle` (idle client connections with no active txn), `WarmIdle`, and `Draining` to align with `tidb-cse`'s `EnableZeroBackend` idle-reclaim semantics and avoid long-lived idle client pools pinning full Thin Domains.
-3. **Structural vs. Runtime Cost Decoupling & Auto-Analyze Producer**: Track persistent logical schema size separately from transient `tableCache` bytes; drive promotion by real RU/CPU/queue-wait signals; implement external Auto-Analyze task generation/scheduling; give Dedicated nodes distinct execution budgets.
-4. **Remaining Global-State & Watch Hardening**: Eliminate `InitTiDBSchemaCacheSize` writing global `vardef.SchemaCacheSize` and `globalInnerTxnTsBox` (`GetMinInnerTxnStartTS`) cross-tenant GC coupling; refine query admission with two-stage physical-plan classification; coordinate privilege watch revision continuity across reconnects; account for persisted unfinished DDL jobs in `SleepThinDDLIfIdle`.
-
-*(Completed in prototype: `RegionCache` 100k hard cap + GC TOCTOU fix, `SharedCluster` unified ownership, `ClusterTransport` decoupling from global `mc` & removal of `metaInfoByKS`, `StartOwnerManagerWithEtcdPool` failure rollback, `EtcdPool` per-view refcount reclamation, `Domain.thin` struct aggregation, `thinQuerySlot` detached cursor admission, and `helper.Helper` keyspace-clipped PD HTTP region diagnostics.)*
+1. **Provisioning Bootstrap & Branch/Restore Privilege Reset**: Run Cloud bootstrap (`starter_bootstrap_file`) and branch/restore privilege reset in an independent Provisioning/Bootstrap Worker (or thin-compatible bootstrap gate) before a keyspace enters Serving, ensuring schema/bootstrap version alignment with Dedicated 2609 Pods.
+2. **Strict SEM, Audit Identity & Tiered Metering**: Align with Cloud Starter Strict SEM (`RESOURCE GROUP`, `Placement Policy`, `FLASHBACK CLUSTER`, password policy minimums) so forbidden Cloud SQL is rejected rather than triggering Tier-2 promotion; isolate Serverless Audit policies with immutable Cloud tenant identity; emit tiered observability (Pod Prometheus, Top-K tenant metrics, independent billing/metering event stream).
+3. **Storage & MCS PD Protocol Verification**: Verify mixed-keyspace `BatchCommands` multiplexing on NextGen CSE storage, `SharedSafeTSCache` zero/stale fallback, and dynamic TSO keyspace-group re-assignment across MCS PD groups.
+4. **Persistent Two-Tier Migration Coordinator & Auto-Analyze Producer**: Persist `Reserve -> Warm -> Pin -> Publish -> ACK -> Drain -> Transfer -> Evict -> Release` in the control plane (distinguishing new-connection switch, transparent `SessionStates` migration, and bounded drain for non-migratable sessions); add an external Auto-Analyze task producer; track persistent logical schema size separately from transient `tableCache` bytes.
+5. **Remaining Global-State & Watch Hardening**: Eliminate `InitTiDBSchemaCacheSize` writing global `vardef.SchemaCacheSize` and `globalInnerTxnTsBox` (`GetMinInnerTxnStartTS`) cross-tenant GC coupling; refine query admission with two-stage physical-plan classification; coordinate privilege watch revision continuity across reconnects; account for persisted unfinished DDL jobs in `SleepThinDDLIfIdle`.
