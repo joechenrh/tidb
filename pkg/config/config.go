@@ -1181,6 +1181,9 @@ func (m MultiKeyspace) Valid() error {
 	if !m.Enabled {
 		return nil
 	}
+	if !m.RunDDL {
+		return fmt.Errorf("multi-keyspace.run-ddl must be true when multi-keyspace mode is enabled")
+	}
 	if m.IdleTimeout != "" {
 		d, err := time.ParseDuration(m.IdleTimeout)
 		if err != nil || d < 0 {

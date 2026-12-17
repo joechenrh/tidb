@@ -19,10 +19,73 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 )
+
+func TestThinQueryResult(t *testing.T) {
+	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	defer store.Close()
+	dom, err := BootstrapThinKeyspaceSession(t.Context(), store, ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	require.NoError(t, err)
+	defer dom.Close()
+	se, err := CreateSessionWithDomain(store, dom)
+	require.NoError(t, err)
+	defer se.Close()
+
+	se.SetConnectionID(12345)
+	checkActive := func(want int64) {
+		t.Helper()
+		active, _, _ := dom.ThinMetrics()
+		require.Equal(t, want, active)
+	}
+
+	MustExec(t, se, "create table test.t (a int)")
+	rs := MustExecToRecodeSet(t, se, "select * from test.t")
+	checkActive(1)
+	require.Implements(t, (*sqlexec.DetachableRecordSet)(nil), rs)
+	se.GetSessionVars().SetStatusFlag(mysql.ServerStatusCursorExists, true)
+	cursor, detached, err := rs.(sqlexec.DetachableRecordSet).TryDetach()
+	require.NoError(t, err)
+	require.True(t, detached)
+	require.NoError(t, cursor.Close())
+	se.GetSessionVars().SetStatusFlag(mysql.ServerStatusCursorExists, false)
+	checkActive(0)
+
+	rs = MustExecToRecodeSet(t, se, "select 1")
+	checkActive(1)
+	finisher, ok := rs.(interface{ Finish() error })
+	require.True(t, ok)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/finishStmtError", "return(12345)")
+	require.ErrorContains(t, finisher.Finish(), "occur an error after finishStmt")
+	checkActive(1)
+	for range 2 {
+		require.NoError(t, rs.Close())
+		checkActive(0)
+	}
+}
+
+func TestClassifyThinDDL(t *testing.T) {
+	p := parser.New()
+	for _, sql := range []string{
+		"ALTER TABLE t ADD COLUMN a INT",
+		"CREATE TABLE t (a INT)",
+		"CREATE INDEX idx ON t (a)",
+		"DROP TABLE t",
+	} {
+		stmt, err := p.ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		guard, heavy := classifyThinQuery(stmt, nil)
+		require.False(t, guard, sql)
+		require.False(t, heavy, sql)
+	}
+}
 
 func TestClassifyThinQuery(t *testing.T) {
 	p := parser.New()

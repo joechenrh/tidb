@@ -129,7 +129,8 @@ type Data struct {
 	// referredForeignKeys records all table's ReferredFKInfo.
 	referredForeignKeys atomic.Pointer[btree.BTreeG[*referredForeignKeyItem]]
 
-	tableCache *Sieve[tableCacheKey, table.Table]
+	tableCache  *Sieve[tableCacheKey, table.Table]
+	loadTableSF singleflight.Group
 
 	// For information_schema/metrics_schema/performance_schema etc
 	specials sync.Map
@@ -1559,7 +1560,7 @@ func (is *infoschemaV2) loadTableInfo(ctx context.Context, tblID, dbID int64, ts
 		failpoint.Return(nil, errors.New("mockLoadTableInfoError"))
 	})
 	// Try to avoid repeated concurrency loading.
-	res, err, _ := loadTableSF.Do(fmt.Sprintf("%d-%d-%d", dbID, tblID, schemaVersion), func() (any, error) {
+	res, err, _ := is.Data.loadTableSF.Do(fmt.Sprintf("%d-%d-%d", dbID, tblID, schemaVersion), func() (any, error) {
 		// Keep retry independent of an individual singleflight caller's cancellation.
 		tblInfo, err := retryOnFlashbackInProgress(context.Background(), func() (*model.TableInfo, error) {
 			snapshot := is.r.Store().GetSnapshot(kv.NewVersion(ts))
@@ -1602,8 +1603,6 @@ func (is *infoschemaV2) loadTableInfo(ctx context.Context, tblID, dbID int64, ts
 	}
 	return res.(table.Table), nil
 }
-
-var loadTableSF = &singleflight.Group{}
 
 // IsV2 tells whether an InfoSchema is v2 or not.
 func IsV2(is InfoSchema) (bool, *infoschemaV2) {

@@ -189,8 +189,8 @@ func detachExternalWorkloadManager(dom *domain.Domain, mgr extworkload.Manager) 
 
 // classifyThinQuery classifies a user SQL statement for per-keyspace
 // concurrency admission:
-//   - guard=false: transaction/session lifecycle statements bypass limiting so
-//     active transactions can always commit or roll back without deadlocking.
+//   - guard=false: transaction/session lifecycle statements and DDL bypass limiting.
+//     DDL can wait for MDL held by a transaction that needs another query slot.
 //   - guard=true, heavy=false: fast single-table OLTP lookups, SHOW, EXPLAIN,
 //     and simple DML use reserved fast slots so heavy analytical queries within
 //     the same tenant cannot starve its own online point queries.
@@ -212,7 +212,7 @@ func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard
 		}
 	}
 	switch st := stmtNode.(type) {
-	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt, *ast.PrepareStmt:
+	case ast.DDLNode, *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt, *ast.PrepareStmt:
 		return false, false
 	case *ast.ShowStmt, *ast.ExplainStmt:
 		return true, false
@@ -294,14 +294,22 @@ func containsSubqueryOrAgg(node ast.Node) bool {
 	return f.found
 }
 
-type thinGuardedRecordSet struct {
-	sqlexec.RecordSet
+// The point-get fast path returns the executor result directly, bypassing execStmtResult.
+type pointGetResult interface {
+	sqlexec.DetachableRecordSet
+	Finish() error
+	OnFetchReturned()
+	GetExecutor4Test() any
+}
+
+type thinPointGetResult struct {
+	pointGetResult
 	release func()
 }
 
-func (r *thinGuardedRecordSet) Close() error {
+func (r *thinPointGetResult) Close() error {
 	defer r.release()
-	return r.RecordSet.Close()
+	return r.pointGetResult.Close()
 }
 
 // checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted

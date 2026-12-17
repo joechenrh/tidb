@@ -1057,7 +1057,9 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	}
 	var logOnQueryExceedMemQuota func(uint64)
 	if sessDom != nil {
-		logOnQueryExceedMemQuota = sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota
+		if eqh := sessDom.ExpensiveQueryHandle(); eqh != nil {
+			logOnQueryExceedMemQuota = eqh.LogOnQueryExceedMemQuota
+		}
 	}
 	switch vardef.OOMAction.Load() {
 	case vardef.OOMActionCancel:

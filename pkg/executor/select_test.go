@@ -18,12 +18,15 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func BenchmarkResetContextOfStmt(b *testing.B) {
@@ -33,6 +36,21 @@ func BenchmarkResetContextOfStmt(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		executor.ResetContextOfStmt(ctx, stmt)
 	}
+}
+
+func TestResetContextOfStmtWithoutExpensiveQueryHandle(t *testing.T) {
+	defer log.SetLevel(log.GetLevel())
+	log.SetLevel(zapcore.WarnLevel)
+	defer vardef.OOMAction.Store(vardef.OOMAction.Load())
+	vardef.OOMAction.Store(vardef.OOMActionLog)
+
+	ctx := mock.NewContext()
+	ctx.BindDomainAndSchValidator(&domain.Domain{}, nil)
+	require.NoError(t, executor.ResetContextOfStmt(ctx, &ast.SelectStmt{}))
+	tracker := ctx.GetSessionVars().MemTracker
+	tracker.SetBytesLimit(1)
+	require.NotPanics(t, func() { tracker.Consume(2) })
+	require.True(t, tracker.CheckExceed())
 }
 
 func TestResetContextOfStmtTiKVShortCircuitExpression(t *testing.T) {

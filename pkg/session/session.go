@@ -2526,35 +2526,24 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		releaseQuerySlot                        func()
 	)
 	if !s.sessionVars.InRestrictedSQL {
-		if guard, heavy := classifyThinQuery(stmtNode, s.sessionVars); guard {
-			if dom := domain.GetDomain(s); dom != nil {
-				var acquireErr error
-				releaseQuerySlot, acquireErr = dom.AcquireThinQuerySlot(ctx, heavy)
-				if acquireErr != nil {
-					return nil, acquireErr
+		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
+			if guard, heavy := classifyThinQuery(stmtNode, s.sessionVars); guard {
+				releaseQuerySlot, err = dom.AcquireThinQuerySlot(ctx, heavy)
+				if err != nil {
+					return nil, err
 				}
 			}
 		}
 	}
-	defer func() {
-		if releaseQuerySlot == nil {
-			return
-		}
-		if err != nil || recordSet == nil {
-			releaseQuerySlot()
-			return
-		}
-		recordSet = &thinGuardedRecordSet{
-			RecordSet: recordSet,
-			release:   releaseQuerySlot,
-		}
-	}()
 	// This is deliberately the first defer: once Compile publishes a nonnil
 	// ExecStmt, it must observe errors and panics from the remaining body and
 	// every later defer. PointGet and delayed file-transfer success are also
 	// published here, after all of those paths have completed normally.
 	defer func() {
 		r := recover()
+		if releaseQuerySlot != nil && (r != nil || err != nil || recordSet == nil) {
+			releaseQuerySlot()
+		}
 		if stmt == nil {
 			if r != nil {
 				panic(r)
@@ -2841,7 +2830,11 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			}
 		}()
 
-		recordSet, err = stmt.PointGet(ctx)
+		rs, pointErr := stmt.PointGet(ctx)
+		recordSet, err = rs, pointErr
+		if releaseQuerySlot != nil && err == nil {
+			recordSet = &thinPointGetResult{rs, releaseQuerySlot}
+		}
 		s.setLastTxnInfoBeforeTxnEnd()
 		s.txn.changeToInvalid()
 		failpoint.Inject("statementRUPointGetPostExecPanicForTest", func(val failpoint.Value) {
@@ -2850,7 +2843,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			}
 		})
 	} else {
-		recordSet, err = runStmt(ctx, s, stmt)
+		recordSet, err = runStmt(ctx, s, stmt, releaseQuerySlot)
 		// A handler can survive a failed previous statement. A current result set must publish
 		// its own outcome in execStmtResult.Finish instead of being mistaken for file transfer.
 		publishStatementRUOutcomeOnNormalReturn = recordSet == nil && err == nil && s.hasFileTransInConn()
@@ -3094,7 +3087,7 @@ func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte
 }
 
 // runStmt executes the sqlexec.Statement and commit or rollback the current transaction.
-func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.RecordSet, err error) {
+func runStmt(ctx context.Context, se *session, s sqlexec.Statement, releaseQuerySlot func()) (rs sqlexec.RecordSet, err error) {
 	failpoint.Inject("assertTxnManagerInRunStmt", func() {
 		sessiontxn.RecordAssert(se, "assertTxnManagerInRunStmt", true)
 		if stmt, ok := s.(*executor.ExecStmt); ok {
@@ -3223,9 +3216,10 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 			}
 		}
 		return &execStmtResult{
-			RecordSet: rs,
-			sql:       s,
-			se:        se,
+			RecordSet:        rs,
+			releaseQuerySlot: releaseQuerySlot,
+			sql:              s,
+			se:               se,
 		}, err
 	}
 
@@ -3265,10 +3259,11 @@ const ExecStmtVarKey ExecStmtVarKeyType = 0
 // RecordSet, so this struct exists and RecordSet.Close() is overridden to handle that.
 type execStmtResult struct {
 	sqlexec.RecordSet
-	se     *session
-	sql    sqlexec.Statement
-	once   sync.Once
-	closed bool
+	releaseQuerySlot func()
+	se               *session
+	sql              sqlexec.Statement
+	once             sync.Once
+	closed           bool
 }
 
 func (rs *execStmtResult) Finish() error {
@@ -3294,6 +3289,9 @@ func (rs *execStmtResult) Finish() error {
 func (rs *execStmtResult) Close() error {
 	if rs.closed {
 		return nil
+	}
+	if rs.releaseQuerySlot != nil {
+		defer rs.releaseQuerySlot()
 	}
 	err1 := rs.Finish()
 	err2 := rs.RecordSet.Close()
@@ -3323,6 +3321,10 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 	detachedRS, ok, err := drs.TryDetach()
 	if !ok || err != nil {
 		return nil, ok, err
+	}
+	// Once detached, the server no longer closes the original result, even on error.
+	if rs.releaseQuerySlot != nil {
+		defer rs.releaseQuerySlot()
 	}
 	cursorHandle := rs.se.GetCursorTracker().NewCursor(
 		cursor.State{StartTS: rs.se.GetSessionVars().TxnCtx.StartTS},

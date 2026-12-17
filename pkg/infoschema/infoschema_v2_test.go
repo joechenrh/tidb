@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/infoschema/internal"
@@ -27,8 +28,63 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/stretchr/testify/require"
 )
+
+type blockedSnapshotStore struct {
+	kv.Storage
+	resume <-chan struct{}
+}
+
+func (s *blockedSnapshotStore) GetSnapshot(ver kv.Version) kv.Snapshot {
+	<-s.resume
+	return s.Storage.GetSnapshot(ver)
+}
+
+func TestTableByNameIsolatedLoads(t *testing.T) {
+	dbName, tblName := ast.NewCIStr("test"), ast.NewCIStr("t")
+	columns := [...]string{"tenant_a", "tenant_b"}
+	var schemas [len(columns)]infoschemaV2
+	var stores [len(columns)]blockedSnapshotStore
+	for i, column := range columns {
+		store := internal.CreateAutoIDRequirement(t).Store()
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		db := internal.MockDBInfo(t, store, dbName.O)
+		tbl := internal.MockTableInfo(t, store, tblName.O)
+		db.ID, tbl.ID = 1, 2
+		tbl.Columns[0].Name = ast.NewCIStr(column)
+		internal.AddDB(t, store, db)
+		internal.AddTable(t, store, db.ID, tbl)
+		stores[i].Storage = store
+		schemas[i] = NewInfoSchemaV2(internal.CreateAutoIDRequirementWithStore(t, &stores[i]), nil, NewData())
+		is := &schemas[i]
+		is.schemaMetaVersion = 2
+		is.ts = kv.MaxVersion.Ver
+		is.addDB(1, db)
+		is.addTableIndex(&tableItem{dbName, db.ID, tblName, tbl.ID, 2, false}, nil)
+	}
+
+	var tables [len(columns)]table.Table
+	var errs [len(columns)]error
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		for i := range schemas {
+			stores[i].resume = resume
+			go func() {
+				tables[i], errs[i] = schemas[i].TableByName(t.Context(), dbName, tblName)
+			}()
+		}
+		// Both misses must enter singleflight before either snapshot can be read.
+		synctest.Wait()
+		close(resume)
+	})
+	for i, column := range columns {
+		require.NoError(t, errs[i])
+		require.Equal(t, column, tables[i].Cols()[0].Name.O)
+	}
+	require.NotSame(t, tables[0], tables[1])
+}
 
 func TestCacheStats(t *testing.T) {
 	data := NewData()

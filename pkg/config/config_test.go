@@ -2224,6 +2224,16 @@ func TestExternalWorkloadValid(t *testing.T) {
 	require.Equal(t, RoleGCV2Worker, conf.ExternalWorkload.Role)
 }
 
+func TestMultiKeyspaceRequiresRunDDL(t *testing.T) {
+	m := defaultMultiKeyspace()
+	m.RunDDL = false
+	require.NoError(t, m.Valid())
+	m.Enabled = true
+	require.ErrorContains(t, m.Valid(), "multi-keyspace.run-ddl must be true")
+	m.RunDDL = true
+	require.NoError(t, m.Valid())
+}
+
 func TestMultiKeyspaceValid(t *testing.T) {
 	conf := NewConfig()
 	require.NoError(t, conf.Valid())
