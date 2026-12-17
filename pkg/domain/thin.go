@@ -45,6 +45,13 @@ import (
 )
 
 const (
+	thinDDLDormant int32 = iota
+	thinDDLActive
+	thinDDLSleeping
+	thinDDLClosed
+)
+
+const (
 	// ngaut/pools.NewResourcePool creates sessions lazily on demand; capacity only
 	// sizes the channel buffer (a few KB). Keep capacity large enough for DDL's
 	// workerPool + delRange + jobScheduler + nested SubmitBatch sessions, and use a
@@ -97,9 +104,7 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool, globalHeavyQuerySem chan struc
 	do.initThinGuardrails()
 
 	do.thinDDLRunEnabled = runDDL
-	if !runDDL {
-		do.thinDDLStarted.Store(true)
-	} else if !lazyDDL {
+	if runDDL && !lazyDDL {
 		release, err := do.AcquireThinDDL()
 		if err != nil {
 			return err
@@ -248,7 +253,8 @@ func (do *Domain) AcquireThinDDL() (func(), error) {
 	}
 
 	do.thinDDLMu.Lock()
-	if do.thinDDLClosing.Load() {
+	state := do.thinDDLState.Load()
+	if state == thinDDLClosed {
 		do.thinDDLMu.Unlock()
 		return nil, context.Canceled
 	}
@@ -256,19 +262,20 @@ func (do *Domain) AcquireThinDDL() (func(), error) {
 		do.thinDDLMu.Unlock()
 		return nil, err
 	}
-	if !do.thinDDLStarted.Load() {
+	switch state {
+	case thinDDLDormant:
 		if err := do.startThinDDLLocked(); err != nil {
 			do.thinDDLMu.Unlock()
 			return nil, err
 		}
-	} else if do.thinDDLSleeping.Load() {
+	case thinDDLSleeping:
 		if om := do.ddl.OwnerManager(); om != nil {
 			if err := om.CampaignOwner(); err != nil {
 				do.thinDDLMu.Unlock()
 				return nil, err
 			}
 		}
-		do.thinDDLSleeping.Store(false)
+		do.thinDDLState.Store(thinDDLActive)
 		logutil.BgLogger().Info("woke sleeping thin keyspace DDL runtime",
 			zap.String("keyspace", do.store.GetKeyspace()))
 	}
@@ -297,8 +304,7 @@ func (do *Domain) startThinDDLLocked() error {
 	do.minJobIDRefresher = do.ddl.GetMinJobIDRefresher()
 	do.isSyncer.SetMinJobIDRefresher(do.minJobIDRefresher)
 
-	do.thinDDLStarted.Store(true)
-	do.thinDDLSleeping.Store(false)
+	do.thinDDLState.Store(thinDDLActive)
 	do.thinDDLLastUsed.Store(time.Now().UnixNano())
 	logutil.BgLogger().Info("lazily activated thin keyspace DDL runtime",
 		zap.String("keyspace", do.store.GetKeyspace()))
@@ -311,7 +317,7 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 	if do == nil || !do.thinMode || !do.thinDDLRunEnabled || idleTimeout <= 0 {
 		return false
 	}
-	if !do.thinDDLStarted.Load() || do.thinDDLSleeping.Load() || do.thinDDLActiveOps.Load() > 0 {
+	if do.thinDDLState.Load() != thinDDLActive || do.thinDDLActiveOps.Load() > 0 {
 		return false
 	}
 	lastUsed := do.thinDDLLastUsed.Load()
@@ -321,7 +327,7 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 
 	do.thinDDLMu.Lock()
 	defer do.thinDDLMu.Unlock()
-	if do.thinDDLClosing.Load() || do.ctx.Err() != nil || !do.thinDDLStarted.Load() || do.thinDDLSleeping.Load() || do.thinDDLActiveOps.Load() > 0 {
+	if do.ctx.Err() != nil || do.thinDDLState.Load() != thinDDLActive || do.thinDDLActiveOps.Load() > 0 {
 		return false
 	}
 	if lastUsed = do.thinDDLLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
@@ -330,7 +336,7 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 	if om := do.ddl.OwnerManager(); om != nil {
 		om.CampaignCancel()
 	}
-	do.thinDDLSleeping.Store(true)
+	do.thinDDLState.Store(thinDDLSleeping)
 	logutil.BgLogger().Info("put idle thin keyspace DDL runtime to sleep",
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
@@ -343,13 +349,16 @@ func (do *Domain) ThinDDLState() string {
 	if do == nil || !do.thinDDLRunEnabled {
 		return "disabled"
 	}
-	if !do.thinDDLStarted.Load() {
+	switch do.thinDDLState.Load() {
+	case thinDDLDormant:
 		return "dormant"
-	}
-	if do.thinDDLSleeping.Load() {
+	case thinDDLSleeping:
 		return "sleeping"
+	case thinDDLClosed:
+		return do.thinDDLStateAtClose
+	default:
+		return "active"
 	}
-	return "active"
 }
 
 // ThinPlanCachePrefix returns a unique cache key prefix binding store UUID,

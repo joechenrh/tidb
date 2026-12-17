@@ -54,27 +54,22 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-type storeKey struct {
-	uuid      string
-	transport *ClusterTransport
-}
-
 type storeCache struct {
 	sync.Mutex
-	cache map[storeKey]*tikvStore
+	cache map[string]*tikvStore
 }
 
 var mc storeCache
 
 func init() {
-	mc.cache = make(map[storeKey]*tikvStore)
+	mc.cache = make(map[string]*tikvStore)
 
 	// Setup the Hooks to dynamic control global resource controller.
 	variable.EnableGlobalResourceControlFunc = tikv.EnableResourceControl
 	variable.DisableGlobalResourceControlFunc = tikv.DisableResourceControl
 }
 
-// ListCachedStores returns every TiKV store opened in this process (each keyspace).
+// ListCachedStores returns the standalone stores cached by TiKVDriver.
 func ListCachedStores() []kv.Storage {
 	mc.Lock()
 	defer mc.Unlock()
@@ -199,7 +194,7 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	// FIXME: uuid will be a very long and ugly string, simplify it.
 	clusterID := pdCli.GetClusterID(context.TODO())
 	uuid := fmt.Sprintf("tikv-%v/%s", clusterID, keyspaceName)
-	if store, ok := mc.cache[storeKey{uuid: uuid}]; ok {
+	if store, ok := mc.cache[uuid]; ok {
 		pdCli.Close()
 		return store, nil
 	}
@@ -257,12 +252,16 @@ func (d *TiKVDriver) OpenWithOptions(path string, options ...Option) (resStore k
 	if d.txnLocalLatches.Enabled {
 		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
 	}
-	key := storeKey{uuid: uuid}
-	store, err := buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo, key)
+	store, err := buildTiKVStore(s, tlsConfig, disableGC, codec, clusterID, keyspaceName, metaServiceInfo)
 	if err != nil {
 		return nil, err
 	}
-	mc.cache[key] = store
+	store.onClose = func() {
+		mc.Lock()
+		delete(mc.cache, uuid)
+		mc.Unlock()
+	}
+	mc.cache[uuid] = store
 	return store, nil
 }
 
@@ -274,7 +273,6 @@ func buildTiKVStore(
 	clusterID uint64,
 	keyspaceName string,
 	metaServiceInfo *metaservice.Info,
-	key storeKey,
 ) (*tikvStore, error) {
 	var (
 		coprStore *copr.Store
@@ -307,7 +305,6 @@ func buildTiKVStore(
 	}
 
 	store := &tikvStore{
-		cacheKey:  key,
 		KVStore:   s,
 		tlsConfig: tlsConfig,
 		memCache:  kv.NewCacheDB(),
@@ -373,7 +370,6 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 }
 
 type tikvStore struct {
-	cacheKey storeKey
 	*tikv.KVStore
 	tlsConfig *tls.Config
 	memCache  kv.MemManager // this is used to query from memory
@@ -384,7 +380,8 @@ type tikvStore struct {
 	opts      sync.Map
 	clusterID uint64
 	keyspace  string
-	closed    bool
+	closeOnce sync.Once
+	onClose   func()
 
 	metaServiceInfo *metaservice.Info
 }
@@ -478,22 +475,15 @@ func (s *tikvStore) GetMPPClient() kv.MPPClient {
 
 // Close and unregister the store.
 func (s *tikvStore) Close() error {
-	mc.Lock()
-	defer mc.Unlock()
-	// we shouldn't call Close twice, but store is cached, and in some real TiKV
-	// test of nextgen, we have multiple places want to manage the store's lifecycle,
-	// such as real TiKV testkit and cross keyspace session manager, so we add it
-	// to avoid double close.
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	delete(mc.cache, s.cacheKey)
-	if s.gcWorker != nil {
-		s.gcWorker.Close()
-	}
-	s.coprStore.Close()
-	err := s.KVStore.Close()
+	var err error
+	s.closeOnce.Do(func() {
+		s.onClose()
+		if s.gcWorker != nil {
+			s.gcWorker.Close()
+		}
+		s.coprStore.Close()
+		err = s.KVStore.Close()
+	})
 	return derr.ToTiDBErr(err)
 }
 

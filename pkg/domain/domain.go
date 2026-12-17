@@ -261,9 +261,8 @@ type Domain struct {
 	ksVars               *vardef.KeyspaceVars
 	thinDDLRunEnabled    bool
 	thinDDLMu            sync.Mutex
-	thinDDLClosing       atomic.Bool
-	thinDDLStarted       atomic.Bool
-	thinDDLSleeping      atomic.Bool
+	thinDDLState         atomic.Int32
+	thinDDLStateAtClose  string // Published by thinDDLClosed to preserve the last reported state.
 	thinDDLActiveOps     atomic.Int64
 	thinDDLLastUsed      atomic.Int64
 	ksMemTracker         *memory.Tracker
@@ -539,7 +538,10 @@ func (do *Domain) Close() {
 		// Prevent concurrent AcquireThinDDL / SleepThinDDLIfIdle from racing
 		// against do.ddl.Stop() on OwnerManager state.
 		do.thinDDLMu.Lock()
-		do.thinDDLClosing.Store(true)
+		if do.thinDDLState.Load() != thinDDLClosed {
+			do.thinDDLStateAtClose = do.ThinDDLState()
+			do.thinDDLState.Store(thinDDLClosed)
+		}
 		do.thinDDLMu.Unlock()
 	}
 	if do.ddl != nil {

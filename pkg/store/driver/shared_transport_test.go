@@ -177,6 +177,10 @@ func TestClusterTransport(t *testing.T) {
 	require.Same(t, a.store, again.store)
 	require.EqualValues(t, 1, pd.alphaLoads.Load())
 	alpha, beta := a.store, b.store
+	for _, cached := range ListCachedStores() {
+		require.NotSame(t, alpha, cached)
+		require.NotSame(t, beta, cached)
+	}
 	require.NotEqual(t, alpha.GetCodec().GetKeyspaceID(), beta.GetCodec().GetKeyspaceID())
 	require.False(t, alpha.enableGC)
 	require.NoError(t, alpha.Close())

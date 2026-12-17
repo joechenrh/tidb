@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -50,7 +51,10 @@ type ClusterTransport struct {
 	tlsConfig *tls.Config
 	cluster   *tikv.SharedCluster
 	clusterID uint64
-	opening   map[string]chan struct{} // protected by mc, nil after Close
+
+	mu      sync.Mutex
+	stores  map[string]*tikvStore
+	opening map[string]chan struct{} // nil after Close
 }
 
 // NewClusterTransport connects to one PD cluster.
@@ -108,6 +112,7 @@ func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.C
 		tlsConfig: tlsConfig,
 		cluster:   cluster,
 		clusterID: clusterID,
+		stores:    make(map[string]*tikvStore),
 		opening:   make(map[string]chan struct{}),
 	}
 	logutil.BgLogger().Info("created shared TiKV/PD cluster transport and region cache", zap.Uint64("clusterID", clusterID))
@@ -124,9 +129,10 @@ func newKeyspaceRPCClient(shared tikv.Client, codec tikv.Codec) *keyspaceCodecCl
 
 // Close releases the transport after its keyspace stores have closed.
 func (tr *ClusterTransport) Close() {
-	mc.Lock()
+	tr.mu.Lock()
 	tr.opening = nil
-	mc.Unlock()
+	tr.stores = nil
+	tr.mu.Unlock()
 	if err := tr.cluster.Close(); err != nil {
 		logutil.BgLogger().Warn("failed to close shared TiKV cluster", zap.Error(err))
 	}
@@ -206,43 +212,54 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 	}
 	var d TiKVDriver
 	d.setDefaultAndOptions(opts...)
-	uuid := "tikv-" + strconv.FormatUint(tr.clusterID, 10) + "/" + keyspaceName
-	key := storeKey{uuid: uuid, transport: tr}
 	for {
-		mc.Lock()
+		tr.mu.Lock()
 		if tr.opening == nil {
-			mc.Unlock()
+			tr.mu.Unlock()
 			return nil, errors.New("cluster transport is closed")
 		}
-		if store := mc.cache[key]; store != nil {
-			mc.Unlock()
+		if store := tr.stores[keyspaceName]; store != nil {
+			tr.mu.Unlock()
 			return store, nil
 		}
 		if done := tr.opening[keyspaceName]; done != nil {
-			mc.Unlock()
+			tr.mu.Unlock()
 			<-done
 			continue
 		}
 		done := make(chan struct{})
 		tr.opening[keyspaceName] = done
-		mc.Unlock()
+		tr.mu.Unlock()
 
-		store, err := tr.openKeyspaceStore(key, keyspaceName, &d)
-		mc.Lock()
-		if err == nil {
-			mc.cache[key] = store
+		store, err := tr.openKeyspaceStore(keyspaceName, &d)
+		tr.mu.Lock()
+		closed := tr.opening == nil
+		if err == nil && !closed {
+			tr.stores[keyspaceName] = store
 		}
 		delete(tr.opening, keyspaceName)
 		close(done)
-		mc.Unlock()
+		tr.mu.Unlock()
 		if err != nil {
 			return nil, err
+		}
+		if closed {
+			_ = store.Close()
+			return nil, errors.New("cluster transport is closed")
 		}
 		return store, nil
 	}
 }
 
-func (tr *ClusterTransport) openKeyspaceStore(key storeKey, keyspaceName string, d *TiKVDriver) (*tikvStore, error) {
+func (tr *ClusterTransport) removeStore(name string, store *tikvStore) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.stores[name] == store {
+		delete(tr.stores, name)
+	}
+}
+
+func (tr *ClusterTransport) openKeyspaceStore(keyspaceName string, d *TiKVDriver) (*tikvStore, error) {
 	pdClient, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, tr.cluster.PDClient(), keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -254,7 +271,8 @@ func (tr *ClusterTransport) openKeyspaceStore(key storeKey, keyspaceName string,
 	}
 
 	ksRPCClient := newKeyspaceRPCClient(tr.cluster.RPCClient(), codec)
-	s, err := tr.cluster.OpenKeyspaceStore(key.uuid, pdClient, &injectTraceClient{Client: ksRPCClient})
+	uuid := "tikv-" + strconv.FormatUint(tr.clusterID, 10) + "/" + keyspaceName
+	s, err := tr.cluster.OpenKeyspaceStore(uuid, pdClient, &injectTraceClient{Client: ksRPCClient})
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -262,5 +280,10 @@ func (tr *ClusterTransport) openKeyspaceStore(key storeKey, keyspaceName string,
 	if d.txnLocalLatches.Enabled {
 		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
 	}
-	return buildTiKVStore(s, tr.tlsConfig, true, codec, tr.clusterID, keyspaceName, metaServiceInfo, key)
+	store, err := buildTiKVStore(s, tr.tlsConfig, true, codec, tr.clusterID, keyspaceName, metaServiceInfo)
+	if err != nil {
+		return nil, err
+	}
+	store.onClose = func() { tr.removeStore(keyspaceName, store) }
+	return store, nil
 }
