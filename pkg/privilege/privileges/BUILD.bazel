@@ -96,7 +96,9 @@ go_test(
         "@com_github_lestrrat_go_jwx_v2//jwt",
         "@com_github_lestrrat_go_jwx_v2//jwt/openid",
         "@com_github_ngaut_pools//:pools",
+        "@com_github_pingcap_kvproto//pkg/keyspacepb",
         "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//tikv",
         "@org_uber_go_goleak//:goleak",
     ],
 )

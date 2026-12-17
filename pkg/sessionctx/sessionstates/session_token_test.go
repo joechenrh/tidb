@@ -433,3 +433,23 @@ func SetupSigningCertForTest(t *testing.T) {
 	SetKeyPath(keyPath)
 	SetCertPath(certPath)
 }
+
+func TestSessionTokenKeyspace(t *testing.T) {
+	SetupSigningCertForTest(t)
+	sign := func(id *uint32) []byte {
+		token, err := CreateSessionTokenForKeyspace("root", "%", id)
+		require.NoError(t, err)
+		data, err := json.Marshal(token)
+		require.NoError(t, err)
+		return data
+	}
+	zero, one, two := uint32(0), uint32(1), uint32(2)
+	data := sign(&zero)
+	require.NoError(t, ValidateSessionTokenForKeyspace(data, "root", "%", &zero, true))
+	require.True(t, ErrCannotMigrateSession.Equal(ValidateSessionTokenForKeyspace(data, "root", "%", &one, false)))
+	require.True(t, ErrCannotMigrateSession.Equal(ValidateSessionToken(data, "root", "%")))
+	require.True(t, ErrCannotMigrateSession.Equal(ValidateSessionTokenForKeyspace(sign(&one), "root", "%", &two, true)))
+	legacy := sign(nil)
+	require.True(t, ErrCannotMigrateSession.Equal(ValidateSessionTokenForKeyspace(legacy, "root", "%", &zero, true)))
+	require.NoError(t, ValidateSessionTokenForKeyspace(legacy, "root", "%", &zero, false))
+}

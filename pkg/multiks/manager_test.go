@@ -16,9 +16,12 @@ package multiks
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,8 +35,10 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -615,5 +620,31 @@ func TestManagerHydrationAdmission(t *testing.T) {
 		require.ErrorIs(t, <-queued, errManagerClosed)
 		require.Empty(t, started)
 		require.Empty(t, m.hydrating)
+	})
+}
+
+func TestPodRuntimeSigningCert(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	require.NoError(t, util.CreateCertificates(cert, key, 2048, x509.RSA, x509.UnknownSignatureAlgorithm))
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Security.SessionTokenSigningCert = cert
+		c.Security.SessionTokenSigningKey = key
+	})
+	synctest.Test(t, func(t *testing.T) {
+		pod := NewPodRuntime(Config{})
+		defer pod.Close()
+		id := uint32(1)
+		first, err := sessionstates.CreateSessionTokenForKeyspace("root", "%", &id)
+		require.NoError(t, err)
+		require.Len(t, first.Signature, 2048/8)
+
+		require.NoError(t, util.CreateCertificates(cert, key, 0, x509.Ed25519, x509.UnknownSignatureAlgorithm))
+		time.Sleep(sessionstates.GetLoadCertInterval())
+		synctest.Wait()
+		rotated, err := sessionstates.CreateSessionTokenForKeyspace("root", "%", &id)
+		require.NoError(t, err)
+		require.Len(t, rotated.Signature, ed25519.SignatureSize)
 	})
 }

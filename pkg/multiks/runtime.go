@@ -16,7 +16,10 @@ package multiks
 
 import (
 	"sync"
+	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/store/copr"
 )
 
@@ -29,8 +32,27 @@ type PodRuntime struct {
 
 // NewPodRuntime creates a PodRuntime and its multi-keyspace Manager.
 func NewPodRuntime(cfg Config, opts ...Option) *PodRuntime {
-	return &PodRuntime{
-		mgr: NewManager(cfg, opts...),
+	p := &PodRuntime{mgr: NewManager(cfg, opts...)}
+	security := config.GetGlobalConfig().Security
+	if security.SessionTokenSigningCert != "" && security.SessionTokenSigningKey != "" {
+		sessionstates.SetCertPath(security.SessionTokenSigningCert)
+		sessionstates.SetKeyPath(security.SessionTokenSigningKey)
+		sessionstates.ReloadSigningCert()
+		p.mgr.wg.Go(p.loadSigningCertLoop)
+	}
+	return p
+}
+
+func (p *PodRuntime) loadSigningCertLoop() {
+	ticker := time.NewTicker(sessionstates.GetLoadCertInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.mgr.ctx.Done():
+			return
+		case <-ticker.C:
+			sessionstates.ReloadSigningCert()
+		}
 	}
 }
 

@@ -181,6 +181,8 @@ var (
 
 // DDL is responsible for updating schema in data store and maintaining in-memory InfoSchema cache.
 type DDL interface {
+	// SetExternalWorkloadManager waits for outstanding TTL reports before the old manager can be closed.
+	SetExternalWorkloadManager(extworkload.Manager)
 	// Start campaigns the owner and starts workers.
 	// ctxPool is used for the worker's delRangeManager and creates sessions.
 	Start(startMode StartMode, ctxPool *pools.ResourcePool) error
@@ -355,8 +357,10 @@ type ddlCtx struct {
 	etcdCli      *clientv3.Client
 	autoidCli    *autoid.ClientDiscover
 	schemaLoader SchemaLoader
-	extWorkload  extworkload.Manager
 	ksVars       *vardef.KeyspaceVars
+
+	extWorkloadMu sync.RWMutex
+	extWorkload   extworkload.Manager
 
 	// reorgCtx is used for reorganization.
 	reorgCtx reorgContexts
@@ -663,6 +667,12 @@ func DisableTiFlashPoll(d any) {
 	if dd, ok := d.(*ddl); ok {
 		dd.enableTiFlashPoll.Store(false)
 	}
+}
+
+func (d *ddl) SetExternalWorkloadManager(manager extworkload.Manager) {
+	d.extWorkloadMu.Lock()
+	d.extWorkload = manager
+	d.extWorkloadMu.Unlock()
 }
 
 // IsTiFlashPollEnabled reveals enableTiFlashPoll

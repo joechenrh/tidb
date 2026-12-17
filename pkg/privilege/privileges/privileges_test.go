@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -54,6 +55,7 @@ import (
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestCheckDBPrivilege(t *testing.T) {
@@ -2314,6 +2316,13 @@ func TestPasswordExpireWithSandBoxMode(t *testing.T) {
 	require.False(t, tk.Session().InSandBoxMode())
 }
 
+type sessionTokenStore struct {
+	kv.Storage
+	codec tikv.Codec
+}
+
+func (s *sessionTokenStore) GetCodec() tikv.Codec { return s.codec }
+
 func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	// prepare signing certs
 	tempDir := t.TempDir()
@@ -2340,6 +2349,26 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	err = tk.Session().Auth(user, tokenBytes, nil, nil)
 	require.NoError(t, err)
 	require.False(t, tk.Session().InSandBoxMode())
+
+	t.Run("thin session", func(t *testing.T) {
+		codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1}, Name: "tenant"})
+		require.NoError(t, err)
+		tenant := &sessionTokenStore{Storage: store, codec: codec}
+		source := testkit.NewTestKit(t, tenant)
+		require.NoError(t, source.Session().Auth(user, tokenBytes, nil, nil))
+		se := testkit.NewTestKit(t, tenant).Session()
+		se.GetSessionVars().InMultiKSThinMode = true
+		require.Error(t, se.Auth(user, tokenBytes, nil, nil))
+		otherID := uint32(2)
+		other, err := sessionstates.CreateSessionTokenForKeyspace("testuser", "localhost", &otherID)
+		require.NoError(t, err)
+		data, err := json.Marshal(other)
+		require.NoError(t, err)
+		require.Error(t, se.Auth(user, data, nil, nil))
+
+		issued := source.MustQuery("show session_states").Rows()[0][1].(string)
+		require.NoError(t, se.Auth(user, []byte(issued), nil, nil))
+	})
 
 	// Test password expiration with sandbox.
 	vardef.IsSandBoxModeEnabled.Store(true)

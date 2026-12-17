@@ -100,12 +100,16 @@ func onTTLInfoChange(jobCtx *jobContext, job *model.Job) (ver int64, err error) 
 	return ver, nil
 }
 
-func (dc *ddlCtx) externalWorkloadManager() (extworkload.Manager, bool) {
+func (dc *ddlCtx) withExternalWorkloadManager(report func(extworkload.Manager) error) error {
 	if dc == nil {
-		return nil, false
+		return nil
 	}
-	manager := dc.extWorkload
-	return manager, extworkload.IsEnabled(manager)
+	dc.extWorkloadMu.RLock()
+	defer dc.extWorkloadMu.RUnlock()
+	if !extworkload.IsEnabled(dc.extWorkload) {
+		return nil
+	}
+	return report(dc.extWorkload)
 }
 
 func cancelJobOnExternalTTLWorkloadError(job *model.Job, err error) error {
@@ -122,11 +126,9 @@ func (dc *ddlCtx) registerTTLTableToExternalWorkload(ctx context.Context, tblInf
 }
 
 func (dc *ddlCtx) registerTTLTableIDToExternalWorkload(ctx context.Context, tableID int64) error {
-	manager, ok := dc.externalWorkloadManager()
-	if !ok {
-		return nil
-	}
-	return manager.RegisterTTLTableInfo(ctx, tableID, dc.keyspaceVars().EnableTTLJob.Load())
+	return dc.withExternalWorkloadManager(func(manager extworkload.Manager) error {
+		return manager.RegisterTTLTableInfo(ctx, tableID, dc.keyspaceVars().EnableTTLJob.Load())
+	})
 }
 
 // tblInfo must be non-nil.
@@ -138,11 +140,9 @@ func (dc *ddlCtx) syncTTLTableToExternalWorkload(ctx context.Context, tblInfo *m
 }
 
 func (dc *ddlCtx) deleteTTLTableFromExternalWorkload(ctx context.Context, tableID int64) error {
-	manager, ok := dc.externalWorkloadManager()
-	if !ok {
-		return nil
-	}
-	return manager.DeleteTTLTableInfo(ctx, tableID)
+	return dc.withExternalWorkloadManager(func(manager extworkload.Manager) error {
+		return manager.DeleteTTLTableInfo(ctx, tableID)
+	})
 }
 
 // checkTTLInfoValid checks the TTL settings for a table.

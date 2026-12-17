@@ -168,6 +168,7 @@ func TestIsSystemKS(t *testing.T) {
 }
 
 func TestKeyspaceHelpers(t *testing.T) {
+	assert.Nil(t, APIKeyspaceID(nil))
 	assert.Empty(t, KeyspaceName(nil))
 	name, id := KeyspaceInfo(nil)
 	assert.Empty(t, name)
@@ -175,6 +176,7 @@ func TestKeyspaceHelpers(t *testing.T) {
 	assert.Nil(t, KeyspaceBytes(nil))
 
 	v1Store := &keyspaceGetterStore{ks: "ks_a", codec: tikv.NewCodecV1(tikv.ModeTxn)}
+	assert.Nil(t, APIKeyspaceID(v1Store))
 	assert.Equal(t, "ks_a", KeyspaceName(v1Store))
 	name, id = KeyspaceInfo(v1Store)
 	assert.Equal(t, "ks_a", name)
@@ -190,4 +192,9 @@ func TestKeyspaceHelpers(t *testing.T) {
 	assert.Equal(t, "ks_a", name)
 	assert.Equal(t, uint32(42), id)
 	assert.Equal(t, []byte("ks_a"), KeyspaceBytes(v2Store))
+	require.Equal(t, &id, APIKeyspaceID(v2Store))
+
+	defaultCodec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 0}})
+	require.NoError(t, err)
+	require.Equal(t, new(uint32), APIKeyspaceID(&keyspaceGetterStore{codec: defaultCodec}))
 }

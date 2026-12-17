@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
+	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -642,6 +643,11 @@ func (*Checker) BatchCreateTableWithInfo(_ sessionctx.Context, _ ast.CIStr, _ []
 func (*Checker) CreatePlacementPolicyWithInfo(_ sessionctx.Context, _ *model.PolicyInfo, _ ddl.OnExist) error {
 	//TODO implement me
 	panic("implement me")
+}
+
+// SetExternalWorkloadManager implements the DDL interface.
+func (d *Checker) SetExternalWorkloadManager(manager extworkload.Manager) {
+	d.realDDL.SetExternalWorkloadManager(manager)
 }
 
 // Start implements the DDL interface.

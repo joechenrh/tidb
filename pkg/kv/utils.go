@@ -107,6 +107,19 @@ func KeyspaceName(store Storage) string {
 	return store.GetKeyspace()
 }
 
+// APIKeyspaceID returns nil for unscoped stores and preserves API v2 keyspace zero.
+func APIKeyspaceID(store Storage) *uint32 {
+	if store == nil {
+		return nil
+	}
+	codec := store.GetCodec()
+	if codec == nil || codec.GetAPIVersion() != kvrpcpb.APIVersion_V2 {
+		return nil
+	}
+	id := uint32(codec.GetKeyspaceID())
+	return &id
+}
+
 // KeyspaceInfo returns the keyspace name and numeric API-v2 keyspace ID
 // from store. When store uses a V1 codec (e.g. mockstore in classic tests),
 // id is 0 while name preserves store.GetKeyspace().

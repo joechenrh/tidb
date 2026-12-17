@@ -1110,6 +1110,9 @@ func (do *Domain) SetOnClose(onClose func()) {
 // background components that coordinate work with an external controller.
 func (do *Domain) SetExternalWorkloadManager(manager extworkload.Manager) {
 	do.extWorkloadMgr = manager
+	if do.ddl != nil {
+		do.ddl.SetExternalWorkloadManager(manager)
+	}
 }
 
 // GetExternalWorkloadManager returns the external workload manager for this domain.

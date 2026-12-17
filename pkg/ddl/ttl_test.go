@@ -303,11 +303,21 @@ func TestExternalWorkloadTTLTableReportsOnlyFromMaster(t *testing.T) {
 	require.Equal(t, int64(123), master.deletedTable)
 
 	ttlWorker := &fakeExternalWorkloadManager{role: config.RoleTTLTaskWorker}
-	dc = &ddlCtx{extWorkload: ttlWorker, ksVars: vardef.DefaultKeyspaceVars()}
+	d := &ddl{ddlCtx: dc}
+	d.SetExternalWorkloadManager(ttlWorker)
 	require.NoError(t, dc.registerTTLTableToExternalWorkload(context.Background(), tblInfo))
 	require.NoError(t, dc.deleteTTLTableFromExternalWorkload(context.Background(), tblInfo.ID))
 	require.Equal(t, int64(123), ttlWorker.registeredTable)
 	require.Equal(t, int64(123), ttlWorker.deletedTable)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- dc.deleteTTLTableFromExternalWorkload(t.Context(), tblInfo.ID)
+	}()
+	d.SetExternalWorkloadManager(nil)
+	require.NoError(t, <-done)
+	require.NoError(t, dc.deleteTTLTableFromExternalWorkload(t.Context(), 456))
+	require.Equal(t, tblInfo.ID, ttlWorker.deletedTable)
 }
 
 func TestExternalWorkloadTTLTableRegisterSkipsDisabledTTL(t *testing.T) {

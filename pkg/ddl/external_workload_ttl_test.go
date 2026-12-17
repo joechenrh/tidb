@@ -170,6 +170,14 @@ func createTTLExternalWorkloadTestKit(t *testing.T, mgr *recordingExternalWorklo
 }
 
 func TestExternalWorkloadTTLDDLIntegration(t *testing.T) {
+	t.Run("detached manager", func(t *testing.T) {
+		mgr := &recordingExternalWorkloadManager{role: config.RoleMaster}
+		tk, _ := createTTLExternalWorkloadTestKit(t, mgr)
+		domain.GetDomain(tk.Session()).SetExternalWorkloadManager(nil)
+		require.NoError(t, mgr.Close())
+		tk.MustExec(ttlTableSQL)
+		require.Empty(t, mgr.registeredTTLTables())
+	})
 	t.Run("create table registration failure aborts ddl", func(t *testing.T) {
 		mgr := &recordingExternalWorkloadManager{
 			role:          config.RoleMaster,

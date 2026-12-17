@@ -100,7 +100,9 @@ type SessionToken struct {
 	Username string `json:"username"`
 	// Omit an empty hostname so re-marshalling tokens from older servers
 	// preserves the original signed payload, which has no hostname field.
-	Hostname   string    `json:"hostname,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	// API v2 keyspace zero is distinct from an unscoped token.
+	KeyspaceID *uint32   `json:"keyspace-id,omitempty"`
 	SignTime   time.Time `json:"sign-time"`
 	ExpireTime time.Time `json:"expire-time"`
 	Signature  []byte    `json:"signature,omitempty"`
@@ -108,10 +110,16 @@ type SessionToken struct {
 
 // CreateSessionToken creates a token bound to the matched privilege account for the proxy.
 func CreateSessionToken(username, hostname string) (*SessionToken, error) {
+	return CreateSessionTokenForKeyspace(username, hostname, nil)
+}
+
+// CreateSessionTokenForKeyspace signs the account and optional API v2 keyspace together.
+func CreateSessionTokenForKeyspace(username, hostname string, keyspaceID *uint32) (*SessionToken, error) {
 	now := getNow()
 	token := &SessionToken{
 		Username:   username,
 		Hostname:   hostname,
+		KeyspaceID: keyspaceID,
 		SignTime:   now,
 		ExpireTime: now.Add(currentTokenLifetime()),
 	}
@@ -126,7 +134,12 @@ func CreateSessionToken(username, hostname string) (*SessionToken, error) {
 }
 
 // ValidateSessionToken validates the token sent from the proxy.
-func ValidateSessionToken(tokenBytes []byte, username, hostname string) (err error) {
+func ValidateSessionToken(tokenBytes []byte, username, hostname string) error {
+	return ValidateSessionTokenForKeyspace(tokenBytes, username, hostname, nil, false)
+}
+
+// ValidateSessionTokenForKeyspace permits legacy tokens only when the target does not require a keyspace.
+func ValidateSessionTokenForKeyspace(tokenBytes []byte, username, hostname string, expectedKeyspaceID *uint32, requireKeyspace bool) (err error) {
 	var token SessionToken
 	if err = json.Unmarshal(tokenBytes, &token); err != nil {
 		return errors.Trace(err)
@@ -150,6 +163,13 @@ func ValidateSessionToken(tokenBytes []byte, username, hostname string) (err err
 	// - There may exist time bias between TiDB instances, so we can't check `now.After(token.SignTime)`
 	if token.SignTime.Add(currentTokenLifetime()).Before(now) {
 		return ErrCannotMigrateSession.GenWithStackByArgs("token lifetime is too long", token.SignTime.String())
+	}
+	if token.KeyspaceID == nil {
+		if requireKeyspace {
+			return ErrCannotMigrateSession.GenWithStackByArgs("missing keyspace ID")
+		}
+	} else if expectedKeyspaceID == nil || *token.KeyspaceID != *expectedKeyspaceID {
+		return ErrCannotMigrateSession.GenWithStackByArgs("keyspace ID does not match")
 	}
 	// Privilege records identify accounts by exact username and matched host.
 	if username != token.Username {
