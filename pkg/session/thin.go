@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
@@ -294,6 +295,41 @@ func containsSubqueryOrAgg(node ast.Node) bool {
 	return f.found
 }
 
+// A detached cursor retains the admission policy but owns no slot between fetches.
+type thinQuerySlot struct {
+	dom       *domain.Domain
+	heavy     bool
+	releaseFn func()
+}
+
+func (s *thinQuerySlot) release() {
+	if s != nil {
+		s.releaseFn()
+	}
+}
+
+func (s *thinQuerySlot) wrapDetached(rs sqlexec.RecordSet) sqlexec.RecordSet {
+	if s == nil {
+		return rs
+	}
+	return &admittedCursorRecordSet{RecordSet: rs, dom: s.dom, heavy: s.heavy}
+}
+
+type admittedCursorRecordSet struct {
+	sqlexec.RecordSet
+	dom   *domain.Domain
+	heavy bool
+}
+
+func (r *admittedCursorRecordSet) Next(ctx context.Context, req *chunk.Chunk) error {
+	release, err := r.dom.AcquireThinQuerySlot(ctx, r.heavy)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return r.RecordSet.Next(ctx, req)
+}
+
 // The point-get fast path returns the executor result directly, bypassing execStmtResult.
 type pointGetResult interface {
 	sqlexec.DetachableRecordSet
@@ -304,12 +340,21 @@ type pointGetResult interface {
 
 type thinPointGetResult struct {
 	pointGetResult
-	release func()
+	slot *thinQuerySlot
 }
 
 func (r *thinPointGetResult) Close() error {
-	defer r.release()
+	defer r.slot.release()
 	return r.pointGetResult.Close()
+}
+
+func (r *thinPointGetResult) TryDetach() (sqlexec.RecordSet, bool, error) {
+	detached, ok, err := r.pointGetResult.TryDetach()
+	if !ok || err != nil {
+		return detached, ok, err
+	}
+	r.slot.release()
+	return r.slot.wrapDetached(detached), true, nil
 }
 
 // checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted

@@ -15,6 +15,7 @@
 package session
 
 import (
+	"context"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -24,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +34,8 @@ func TestThinQueryResult(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	defer store.Close()
-	dom, err := BootstrapThinKeyspaceSession(t.Context(), store, ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	heavy := make(chan struct{}, 1)
+	dom, err := BootstrapThinKeyspaceSession(t.Context(), store, ThinBootstrapOptions{RunDDL: true, LazyDDL: true, GlobalHeavyQuerySem: heavy})
 	require.NoError(t, err)
 	defer dom.Close()
 	se, err := CreateSessionWithDomain(store, dom)
@@ -40,35 +43,99 @@ func TestThinQueryResult(t *testing.T) {
 	defer se.Close()
 
 	se.SetConnectionID(12345)
-	checkActive := func(want int64) {
+	checkActive := func(t *testing.T, want int64) {
 		t.Helper()
 		active, _, _ := dom.ThinMetrics()
 		require.Equal(t, want, active)
 	}
 
-	MustExec(t, se, "create table test.t (a int)")
+	MustExec(t, se, "create table test.t (a int primary key)")
 	rs := MustExecToRecodeSet(t, se, "select * from test.t")
-	checkActive(1)
+	checkActive(t, 1)
 	require.Implements(t, (*sqlexec.DetachableRecordSet)(nil), rs)
 	se.GetSessionVars().SetStatusFlag(mysql.ServerStatusCursorExists, true)
 	cursor, detached, err := rs.(sqlexec.DetachableRecordSet).TryDetach()
 	require.NoError(t, err)
 	require.True(t, detached)
+	checkActive(t, 0)
+	require.Empty(t, heavy)
+	t.Run("lazy cursor", func(t *testing.T) {
+		chk := cursor.NewChunk(nil)
+		heavy <- struct{}{}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := cursor.Next(ctx, chk)
+		<-heavy
+		require.ErrorIs(t, err, context.Canceled)
+		checkActive(t, 0)
+		_, before := dom.ThinQueryTotals()
+		require.NoError(t, cursor.Next(t.Context(), chk))
+		_, after := dom.ThinQueryTotals()
+		require.Equal(t, before+1, after)
+		require.Empty(t, heavy)
+		checkActive(t, 0)
+	})
 	require.NoError(t, cursor.Close())
 	se.GetSessionVars().SetStatusFlag(mysql.ServerStatusCursorExists, false)
-	checkActive(0)
+	checkActive(t, 0)
+
+	t.Run("point get detach", func(t *testing.T) {
+		release, err := dom.AcquireThinQuerySlot(t.Context(), true)
+		require.NoError(t, err)
+		defer release()
+		mock := &detachablePointGet{onNext: func() {
+			checkActive(t, 1)
+			require.Len(t, heavy, 1)
+		}}
+		result := &thinPointGetResult{pointGetResult: mock, slot: &thinQuerySlot{dom: dom, heavy: true, releaseFn: release}}
+		cursor, ok, err := result.TryDetach()
+		require.NoError(t, err)
+		require.True(t, ok)
+		checkActive(t, 0)
+		require.Empty(t, heavy)
+		require.NoError(t, cursor.Next(t.Context(), nil))
+		checkActive(t, 0)
+		require.Empty(t, heavy)
+	})
+
+	t.Run("point get error", func(t *testing.T) {
+		id, _, _, err := se.PrepareStmt("select * from test.t where a = 1")
+		require.NoError(t, err)
+		rs, err := se.ExecutePreparedStmt(t.Context(), id, nil)
+		require.NoError(t, err)
+		require.NoError(t, rs.Close())
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/statementRUPointGetErrorForTest", "return(12345)")
+		rs, err = se.ExecutePreparedStmt(t.Context(), id, nil)
+		require.ErrorContains(t, err, "statement RU PointGet test error")
+		checkActive(t, 0)
+		require.True(t, rs == nil)
+	})
 
 	rs = MustExecToRecodeSet(t, se, "select 1")
-	checkActive(1)
+	checkActive(t, 1)
 	finisher, ok := rs.(interface{ Finish() error })
 	require.True(t, ok)
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/finishStmtError", "return(12345)")
 	require.ErrorContains(t, finisher.Finish(), "occur an error after finishStmt")
-	checkActive(1)
+	checkActive(t, 1)
 	for range 2 {
 		require.NoError(t, rs.Close())
-		checkActive(0)
+		checkActive(t, 0)
 	}
+}
+
+type detachablePointGet struct {
+	pointGetResult
+	onNext func()
+}
+
+func (r *detachablePointGet) TryDetach() (sqlexec.RecordSet, bool, error) {
+	return r, true, nil
+}
+
+func (r *detachablePointGet) Next(context.Context, *chunk.Chunk) error {
+	r.onNext()
+	return nil
 }
 
 func TestClassifyThinDDL(t *testing.T) {
