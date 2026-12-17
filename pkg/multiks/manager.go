@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
 	tikvcfg "github.com/tikv/client-go/v2/config"
+	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	"go.uber.org/zap"
 )
 
@@ -142,6 +143,10 @@ type StatusSnapshot struct {
 }
 
 type runtimeEntry struct {
+	ruDispatcher    *MultiKeyspaceRUDispatcher
+	ruGroup         string
+	ruInterceptor   rmclient.ResourceGroupKVInterceptor
+	ruCleanup       func()
 	tenantCtx       CloudTenantContext
 	keyspace        string
 	keyspaceID      uint32
@@ -156,28 +161,42 @@ type runtimeEntry struct {
 	dom   *domain.Domain
 }
 
-func newRuntimeEntry(
-	keyspace string,
-	store kv.Storage,
-	dom *domain.Domain,
-	hydratedAt time.Time,
-	hydrateDuration time.Duration,
-) *runtimeEntry {
+func newRuntimeEntry(keyspace string, store kv.Storage, dom *domain.Domain) *runtimeEntry {
 	name, ksID := kv.KeyspaceInfo(store)
 	if name == "" {
 		name = keyspace
 	}
 	return &runtimeEntry{
-		keyspace:        keyspace,
-		keyspaceID:      ksID,
-		tenantCtx:       CloudTenantContext{KeyspaceName: name, KeyspaceID: ksID},
-		hydratedAt:      hydratedAt,
-		hydrateDuration: hydrateDuration,
-		lastActiveAt:    hydratedAt,
-		lastIdleAt:      hydratedAt,
-		store:           store,
-		dom:             dom,
+		keyspace:   keyspace,
+		keyspaceID: ksID,
+		tenantCtx:  CloudTenantContext{KeyspaceName: name, KeyspaceID: ksID},
+		store:      store,
+		dom:        dom,
 	}
+}
+
+func (m *Manager) initRUInterceptor(ctx context.Context, e *runtimeEntry) error {
+	if m.ruDispatcher == nil {
+		return nil
+	}
+	e.ruDispatcher = m.ruDispatcher
+	if m.ruFactory == nil {
+		if e.dom != nil {
+			if ctrl := e.dom.ResourceGroupsController(); ctrl != nil {
+				e.ruInterceptor = ctrl
+			}
+		}
+		return nil
+	}
+	// Run the factory outside the manager lock. Acquire rechecks placement before publication.
+	m.mu.Lock()
+	if rec := m.placements[e.keyspace]; rec != nil {
+		e.setTenantContext(rec.ctx)
+	}
+	m.mu.Unlock()
+	var err error
+	e.ruInterceptor, e.ruCleanup, err = m.ruFactory(ctx, e.store, e.dom, e.tenantCtx)
+	return err
 }
 
 func (e *runtimeEntry) storage() kv.Storage {
@@ -202,6 +221,12 @@ func (e *runtimeEntry) close(closeFn CloseRuntimeFunc) {
 
 	if closeFn != nil {
 		closeFn(store, dom)
+	}
+	if e.ruGroup != "" {
+		e.ruDispatcher.Unregister(e.ruGroup, e.ruInterceptor)
+	}
+	if e.ruCleanup != nil {
+		e.ruCleanup()
 	}
 }
 
@@ -244,6 +269,13 @@ func (h *Handle) Release() {
 // Option customizes a Manager instance.
 type Option func(*Manager)
 
+type ruInterceptorFactory func(context.Context, kv.Storage, *domain.Domain, CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error)
+
+// WithRUInterceptorFactory overrides the domain controller for each hydrated tenant.
+func WithRUInterceptorFactory(fn ruInterceptorFactory) Option {
+	return func(m *Manager) { m.ruFactory = fn }
+}
+
 // WithHydrateFunc overrides the keyspace hydration function (primarily for tests).
 func WithHydrateFunc(fn HydrateFunc) Option {
 	return func(m *Manager) {
@@ -261,6 +293,8 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
 // co-hosted keyspace runtimes.
 type Manager struct {
+	ruDispatcher      *MultiKeyspaceRUDispatcher
+	ruFactory         ruInterceptorFactory
 	cfg               Config
 	hydrateSem        chan struct{}
 	heavyQuerySem     chan struct{}
@@ -542,6 +576,11 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 				}
 				store, dom, err = m.defaultHydrate(hydrateCtx, keyspaceName, factory)
 			}
+			var entry *runtimeEntry
+			if err == nil {
+				entry = newRuntimeEntry(keyspaceName, store, dom)
+				err = m.initRUInterceptor(hydrateCtx, entry)
+			}
 			cancelHydrate()
 			elapsed := time.Since(start)
 
@@ -556,11 +595,11 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 				call.err = errManagerClosed
 			}
 			if call.err != nil {
-				if err == nil {
+				if entry != nil {
 					// A newer reservation must wait for cleanup without inheriting this call's error.
 					m.evicting[keyspaceName] = call.done
 					m.mu.Unlock()
-					m.closeRuntimeFn(store, dom)
+					entry.close(m.closeRuntimeFn)
 					m.mu.Lock()
 					delete(m.evicting, keyspaceName)
 				}
@@ -571,10 +610,14 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			if m.sessionMgrFactory != nil && (sessionFactory == nil || m.hydrateFn != nil) {
 				dom.InfoSyncer().SetSessionManager(m.sessionMgrFactory(keyspaceName, dom))
 			}
-			entry := newRuntimeEntry(keyspaceName, store, dom, time.Now(), elapsed)
+			entry.hydratedAt = time.Now()
+			entry.lastActiveAt = entry.hydratedAt
+			entry.lastIdleAt = entry.hydratedAt
+			entry.hydrateDuration = elapsed
 			if rec != nil {
 				entry.setTenantContext(rec.ctx)
 			}
+			entry.registerRU()
 			m.entries[keyspaceName] = entry
 			m.totalHydrations.Add(1)
 			close(call.done)

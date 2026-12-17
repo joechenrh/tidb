@@ -444,3 +444,30 @@ func mysqlHandshakeWithKeyspaceAttr(addr, user, ksAttr string) error {
 	}
 	return nil
 }
+
+func TestMultiKeyspaceSessionResourceGroup(t *testing.T) {
+	m, addr := startTestMultiKSServer(t, map[string]uint32{"ks": 0})
+	driver := server.NewMultiKeyspaceDriver(m)
+	tenant := multiks.CloudTenantContext{KeyspaceName: "ks", KeyspaceID: 42}
+	for _, group := range []string{"default", "rg", "export"} {
+		if group == "rg" {
+			tenant.ResourceGroup = group
+		}
+		if group == "export" {
+			tenant.ExportID = group
+		}
+		require.NoError(t, m.Reserve(t.Context(), tenant, false, false))
+		tc, err := driver.OpenCtx(t.Context(), 1, 0, 45, "", "ks", nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, group, tc.GetSessionVars().ResourceGroupName)
+		require.Equal(t, group, tc.GetSessionVars().StmtCtx.ResourceGroupName)
+		require.NoError(t, tc.Close())
+		db, err := sql.Open("mysql", fmt.Sprintf("ks.root@tcp(%s)/", addr))
+		require.NoError(t, err)
+		var actual string
+		err = db.QueryRow("SELECT CURRENT_RESOURCE_GROUP()").Scan(&actual)
+		require.NoError(t, db.Close())
+		require.NoError(t, err)
+		require.Equal(t, group, actual)
+	}
+}

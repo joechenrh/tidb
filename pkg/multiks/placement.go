@@ -98,6 +98,18 @@ func (e *runtimeEntry) setTenantContext(tenant CloudTenantContext) {
 	e.tenantCtx = tenant
 }
 
+func (e *runtimeEntry) registerRU() {
+	if e.ruInterceptor == nil {
+		return
+	}
+	group := e.tenantCtx.EffectiveResourceGroup()
+	if group == e.ruGroup {
+		return
+	}
+	e.ruDispatcher.register(e.ruGroup, group, e.ruInterceptor)
+	e.ruGroup = group
+}
+
 // Reserve authorizes new handles. Warming failures leave the reservation in place.
 func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, warm bool) error {
 	ks := tenant.KeyspaceName
@@ -119,6 +131,7 @@ func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, w
 	m.placements[ks] = &placementRecord{ctx: tenant, state: placementAuthorized, pinned: pin}
 	if e := m.entries[ks]; e != nil {
 		e.setTenantContext(tenant)
+		e.registerRU()
 	}
 	m.mu.Unlock()
 	if warm {

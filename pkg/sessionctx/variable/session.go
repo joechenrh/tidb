@@ -1934,6 +1934,9 @@ type SessionVars struct {
 	// tenant Domain inside a multi-keyspace TiDB pool.
 	InMultiKSThinMode bool
 
+	// PlacementResourceGroup is assigned by the pod and may be absent from SQL metadata.
+	PlacementResourceGroup string
+
 	// KeyspaceVars points to the owning tenant Domain's isolated KeyspaceVars
 	// (or vardef.DefaultKeyspaceVars() in classic single-tenant mode).
 	KeyspaceVars *vardef.KeyspaceVars

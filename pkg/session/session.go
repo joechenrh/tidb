@@ -3784,7 +3784,7 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 func (s *session) rebindDroppedResourceGroup(ctx context.Context) {
 	sessVars := s.sessionVars
 	dropped := sessVars.ResourceGroupName
-	if dropped == "" || dropped == resourcegroup.DefaultResourceGroupName {
+	if dropped == "" || dropped == resourcegroup.DefaultResourceGroupName || dropped == sessVars.PlacementResourceGroup {
 		return
 	}
 	is := s.infoCache.GetLatest()

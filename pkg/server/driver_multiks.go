@@ -69,6 +69,12 @@ func (d *MultiKeyspaceDriver) OpenCtx(ctx context.Context, connID uint64, capabi
 		handle.Release()
 		return nil, err
 	}
+	if tenant := handle.TenantContext(); tenant.ExportID != "" || tenant.ResourceGroup != "" {
+		vars := se.GetSessionVars()
+		vars.PlacementResourceGroup = tenant.EffectiveResourceGroup()
+		vars.SetResourceGroupName(vars.PlacementResourceGroup)
+		vars.StmtCtx.ResourceGroupName = vars.ResourceGroupName
+	}
 	return tc, nil
 }
 
