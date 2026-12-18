@@ -359,3 +359,28 @@ Target baseline is **2609 NextGen Starter** (`release-nextgen-202609`, using PD 
 3. **Storage & MCS PD Protocol Verification**: Verify mixed-keyspace `BatchCommands` multiplexing on NextGen CSE storage, `SharedSafeTSCache` zero/stale fallback, and dynamic TSO keyspace-group re-assignment across MCS PD groups.
 4. **Persistent Two-Tier Migration Coordinator & Auto-Analyze Producer**: Persist `Reserve -> Warm -> Pin -> Publish -> ACK -> Drain -> Transfer -> Evict -> Release` in the control plane (distinguishing new-connection switch, transparent `SessionStates` migration, and bounded drain for non-migratable sessions); add an external Auto-Analyze task producer; track persistent logical schema size separately from transient `tableCache` bytes.
 5. **Remaining Global-State & Watch Hardening**: Eliminate `InitTiDBSchemaCacheSize` writing global `vardef.SchemaCacheSize` and `globalInnerTxnTsBox` (`GetMinInnerTxnStartTS`) cross-tenant GC coupling; refine query admission with two-stage physical-plan classification; coordinate privilege watch revision continuity across reconnects; account for persisted unfinished DDL jobs in `SleepThinDDLIfIdle`.
+
+## Upstream Merge Strategy (General Precursor PRs)
+
+When preparing to upstream this work to `master` (cross-reviewed independently by Antigravity and Codex), split out general, self-contained PRs **from `master` by problem** (not by prototype commit history) before submitting the Multi-Keyspace Pool RFC/feature:
+
+1. **Phase 1 — Independent Correctness & Hardening PRs (parallel across `client-go` and TiDB, zero Multi-KS dependency)**:
+   * **`client-go` C1**: Revalidate expired regions before deletion in `RegionCache.gcRoundFunc()` (pointer + TTL recheck under write lock; move regression test into standard `region_cache_test.go`).
+   * **`client-go` C2**: Fix API v2 `LocateEndKey` for empty end keys (`getKeyspaceEndRegion` handling upper-bound boundaries).
+   * **`client-go` C3**: Validate keyspace metadata (`ENABLED`, non-V3 identity, name match) in `NewCodecPDClientWithKeyspace`.
+   * **TiDB T1**: Scope `InfoSchema V2` `loadTableSF` singleflight to `Data` (with deterministic `synctest` regression test).
+   * **TiDB T2**: Scope `stats` sync-load singleflight (`globalStatsSyncLoadSingleFlight`) to `statsSyncLoad` (without `LoadItemsInline`).
+   * **TiDB T3**: Coalesce concurrent privilege cache misses in `EnsureActiveUser` via per-handle singleflight.
+   * **TiDB T4**: Reduce per-session allocations via lazy initialization of prepared/lock/role maps (with allocations/session benchmark).
+   * **TiDB T5**: Scope PD HTTP region diagnostics to the current keyspace in `helper.Helper` (`clipRegionToRange`).
+2. **Phase 2 — General Single-Tenant Performance & Hygiene PRs (gated on ordinary TiDB benchmarks, without Multi-KS feature flags)**:
+   * **TiDB T6**: Optimize `InfoSchema V2` full-load index construction (`indexBatch` + skip virtual tables from Sieve cache; exclude `sharedVirtualSchemas` global cache).
+   * **TiDB T7**: Idle connection I/O buffer reuse (`bufWriterPool` / `ReleaseIdleWriter` / allocator pooling for normal connections, without `ThinReaderSize=4KB`).
+   * **TiDB T8**: Share immutable `baseSystems` sysvar snapshots via copy-on-write for normal sessions (decoupled from `KeyspaceVars`).
+   * **`client-go` C4**: Adaptive `RegionCache` GC scanning (bounded up to 4096/round, separate from C1 with perf data).
+   * **TiDB T9** (parallel track): Propagate `bootstrap`/`upgrade` errors instead of `MustNil`/`Fatal` (split into 3 mechanical PRs).
+   * **Selective**: Store-based keyspace helpers (`pkg/kv/utils.go`) migrated incrementally along active call chains (avoiding unused helpers).
+3. **Hold for Phase 3 (Multi-KS Feature RFC — Do NOT Upstream Early)**:
+   * `client-go`: `SharedCluster`, `NewKeyspaceView`, `WithMaxCachedRegions`, `WithLazyTxnSafePoint`, shared Oracle/SafeTS, and fixes specific to the new shared-cache model.
+   * TiDB: `pkg/multiks/`, `ClusterTransport`, `EtcdPool`, `KeyspaceVars`, `sharedVirtualSchemas`, scoped plan/binding/copr caches, tenant-scoped diagnostic collectors, `SessionToken` keyspace binding (compatibility contract needs dedicated review), `LazyDDL` / `Domain.thin` / `[multi-keyspace]` config.
+   * Cross-repo order: land `client-go` Phase 1/2 -> bump `client-go` in TiDB -> land `SharedCluster` RFC in `client-go` -> bump `client-go` -> land TiDB `ClusterTransport` / `EtcdPool` / thin runtime / pool lifecycle (never ship local `go.mod` `replace`).
