@@ -54,15 +54,26 @@ func (m *Manager) EvictHandler() http.HandlerFunc {
 			return
 		}
 		evicted := 0
-		if ks := r.URL.Query().Get("keyspace"); ks == "" {
+		ks := r.URL.Query().Get("keyspace")
+		if ks == "" {
 			evicted = m.EvictIdleNow()
 		} else if m.EvictKeyspace(ks) {
 			evicted = 1
 		}
 		w.Header().Set("Content-Type", "application/json")
+		// The placement controller checks for the target's absence before moving it.
+		m.mu.Lock()
+		total := len(m.entries)
+		runtimes := make([]RuntimeStatus, 0, 1)
+		if e := m.entries[ks]; e != nil {
+			st := RuntimeStatus{Keyspace: ks, ActiveConns: e.activeConns}
+			st.classify(nil)
+			runtimes = append(runtimes, st)
+		}
+		m.mu.Unlock()
 		if err := json.NewEncoder(w).Encode(map[string]any{
-			"evicted": evicted,
-			"status":  m.SnapshotStatus(),
+			"evicted": evicted, "keyspace": ks, "total_hydrated": total,
+			"status": map[string]any{"total_hydrated": total, "total_evictions": m.totalEvictions.Load(), "runtimes": runtimes},
 		}); err != nil {
 			logutil.BgLogger().Warn("failed to encode multi-keyspace evict response", zap.Error(err))
 		}
@@ -132,7 +143,15 @@ func (m *Manager) PlacementHandler() http.HandlerFunc {
 		}
 		switch {
 		case err == nil:
-			m.writeStatus(w)
+			m.mu.Lock()
+			p := m.placements[ks]
+			state := [...]string{"authorized", "draining", "revoked"}[p.state]
+			epoch, pinned, warmed := p.ctx.PlacementEpoch, p.pinned, m.entries[ks] != nil
+			m.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(map[string]any{"keyspace": ks, "state": state, "placement_epoch": epoch, "pinned": pinned, "warmed": warmed}); err != nil {
+				logutil.BgLogger().Warn("failed to encode placement response", zap.Error(err))
+			}
 		case errors.Is(err, ErrStalePlacementEpoch):
 			w.WriteHeader(http.StatusConflict)
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):

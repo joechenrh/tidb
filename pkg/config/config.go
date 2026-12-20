@@ -1121,6 +1121,8 @@ type MultiKeyspace struct {
 	// IdleTimeout specifies how long an idle keyspace runtime (with zero active
 	// connections) is kept warm before automatic eviction (e.g. "5m", "30s").
 	IdleTimeout string `toml:"idle-timeout" json:"idle-timeout"`
+	// PerKeyspaceMaxConnections limits concurrent handles per tenant. Zero disables the limit.
+	PerKeyspaceMaxConnections int `toml:"per-keyspace-max-connections" json:"per-keyspace-max-connections"`
 	// MaxActiveKeyspaces limits the maximum number of simultaneously hydrated
 	// keyspace runtimes in this process; idle runtimes are LRU-evicted above it.
 	MaxActiveKeyspaces int `toml:"max-active-keyspaces" json:"max-active-keyspaces"`
@@ -1161,6 +1163,7 @@ func defaultMultiKeyspace() MultiKeyspace {
 		Enabled:                   false,
 		IdleTimeout:               "5m",
 		MaxActiveKeyspaces:        1000,
+		PerKeyspaceMaxConnections: 32,
 		SharedTransport:           true,
 		RunDDL:                    true,
 		LazyDDL:                   true,
@@ -1197,6 +1200,9 @@ func (m MultiKeyspace) Valid() error {
 		if err != nil || d < 0 {
 			return fmt.Errorf("invalid multi-keyspace.ddl-idle-timeout %q", m.DDLIdleTimeout)
 		}
+	}
+	if m.PerKeyspaceMaxConnections < 0 {
+		return fmt.Errorf("multi-keyspace.per-keyspace-max-connections should not be negative")
 	}
 	if m.MaxActiveKeyspaces < 0 {
 		return fmt.Errorf("multi-keyspace.max-active-keyspaces should not be negative")

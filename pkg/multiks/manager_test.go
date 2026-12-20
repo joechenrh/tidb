@@ -195,8 +195,8 @@ func TestManagerEvictKeyspace(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
 		require.Equal(t, want, result.Evicted)
-		require.Len(t, result.Status.Runtimes, 1)
-		require.Equal(t, "ks_a", result.Status.Runtimes[0].Keyspace)
+		require.Empty(t, result.Status.Runtimes)
+		require.Equal(t, 1, result.Status.TotalHydrated)
 		require.Equal(t, int64(2), result.Status.TotalEvictions)
 	}
 }
@@ -399,8 +399,8 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.Equal(t, "dormant", dom.ThinDDLState(), "SELECT must not trigger lazy DDL activation")
 	require.Equal(t, vardef.DefInitChunkSize, se.GetSessionVars().BatchSize.InitChunkSize)
 	require.Equal(t, vardef.DefMaxChunkSize, se.GetSessionVars().BatchSize.MaxChunkSize)
-	require.Equal(t, vardef.DefDistSQLScanConcurrency, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
-	require.Equal(t, vardef.DefExecutorConcurrency, se.GetSessionVars().Concurrency.ExecutorConcurrency)
+	require.Equal(t, 4, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
+	require.Equal(t, 2, se.GetSessionVars().Concurrency.ExecutorConcurrency)
 	require.Equal(t, int64(64<<20), se.GetSessionVars().MemQuota.MemQuotaQuery)
 	require.True(t, se.GetSessionVars().EnablePreparedPlanCache)
 	require.False(t, se.GetSessionVars().EnableNonPreparedPlanCache)
@@ -647,4 +647,35 @@ func TestPodRuntimeSigningCert(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rotated.Signature, ed25519.SignatureSize)
 	})
+}
+
+func TestManagerConnectionCap(t *testing.T) {
+	m := NewManager(Config{PerKeyspaceMaxConnections: 1}, WithHydrateFunc(func(context.Context, string) (kv.Storage, *domain.Domain, error) { return nil, nil, nil }))
+	defer m.Close()
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	handles := make([]*Handle, 8)
+	errs := make([]error, len(handles))
+	for i := range handles {
+		wg.Go(func() { handles[i], errs[i] = m.Acquire(ctx, "a") })
+	}
+	wg.Wait()
+	var winner *Handle
+	for i, h := range handles {
+		if h == nil {
+			require.ErrorContains(t, errs[i], "per-keyspace-max-connections=1")
+			continue
+		}
+		require.Nil(t, winner)
+		winner = h
+	}
+	require.NotNil(t, winner)
+	require.NoError(t, m.Reserve(ctx, CloudTenantContext{KeyspaceName: "a"}, false, true))
+	other, err := m.Acquire(ctx, "b")
+	require.NoError(t, err)
+	other.Release()
+	winner.Release()
+	h, err := m.Acquire(ctx, "a")
+	require.NoError(t, err)
+	h.Release()
 }

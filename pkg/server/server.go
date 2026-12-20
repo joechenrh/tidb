@@ -138,8 +138,9 @@ type Server struct {
 	socket            net.Listener
 	concurrentLimiter *util.TokenLimiter
 
-	rwlock  sync.RWMutex
-	clients map[uint64]*clientConn
+	rwlock      sync.RWMutex
+	clients     map[uint64]*clientConn
+	clientsByKS map[string]map[uint64]*clientConn
 	// gracefulShutdownCond is used by Starter graceful shutdown to wait until all connections are closed.
 	gracefulShutdownCond *sync.Cond
 
@@ -801,7 +802,34 @@ func (s *Server) registerConn(conn *clientConn) bool {
 		return false
 	}
 	s.clients[conn.connectionID] = conn
+	if ks := conn.keyspaceName; ks != "" {
+		if s.clientsByKS == nil {
+			s.clientsByKS = make(map[string]map[uint64]*clientConn)
+		}
+		if s.clientsByKS[ks] == nil {
+			s.clientsByKS[ks] = make(map[uint64]*clientConn)
+		}
+		s.clientsByKS[ks][conn.connectionID] = conn
+	}
 	return true
+}
+
+func (s *Server) unregisterConnLocked(conn *clientConn) {
+	delete(s.clients, conn.connectionID)
+	if bucket := s.clientsByKS[conn.keyspaceName]; bucket != nil {
+		delete(bucket, conn.connectionID)
+		if len(bucket) == 0 {
+			delete(s.clientsByKS, conn.keyspaceName)
+		}
+	}
+	s.notifyGracefulShutdownCondIfNeededLocked()
+}
+
+func (s *Server) clientsLocked(ks string) map[uint64]*clientConn {
+	if ks == "" {
+		return s.clients
+	}
+	return s.clientsByKS[ks]
 }
 
 func (s *Server) notifyGracefulShutdownCondIfNeededLocked() {
@@ -1018,10 +1046,7 @@ func (s *Server) userProcessList(keyspaceFilter string) map[uint64]*sessmgr.Proc
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if pi := client.ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = pi
 		}
@@ -1056,10 +1081,7 @@ func (s *Server) showTxnList(keyspaceFilter string) []*txninfo.TxnInfo {
 		capHint = len(s.clients)
 	}
 	rs := make([]*txninfo.TxnInfo, 0, capHint)
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if client.ctx.Session != nil {
 			info := client.ctx.Session.TxnInfo()
 			if info != nil && info.ProcessInfo != nil {
@@ -1118,10 +1140,7 @@ func (s *Server) getConAttrs(user *auth.UserIdentity, keyspaceFilter string) map
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if user != nil && (user.Username != client.user || user.Hostname != client.peerHost) {
 			continue
 		}
@@ -1412,10 +1431,7 @@ func (s *Server) checkOldRunningTxn(jobs map[int64]*mdldef.JobMDL, keyspaceFilte
 	if nowNano-lastNano > int64(10*time.Second) && lastPrintNano.CompareAndSwap(lastNano, nowNano) {
 		printLog = true
 	}
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if se := client.ctx.Session; se != nil {
 			variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, printLog)
 		}
@@ -1434,10 +1450,7 @@ func (s *Server) killNonFlashbackClusterConn(keyspaceFilter string, kill func(ui
 		capHint = len(s.clients)
 	}
 	connIDs := make([]uint64, 0, capHint)
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if client.ctx.Session != nil {
 			processInfo := client.ctx.Session.ShowProcess()
 			if processInfo == nil || processInfo.StmtCtx == nil {
@@ -1469,10 +1482,7 @@ func (s *Server) getStatusVars(keyspaceFilter string) map[uint64]map[string]stri
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
-	for _, client := range s.clients {
-		if keyspaceFilter != "" && client.keyspaceName != keyspaceFilter {
-			continue
-		}
+	for _, client := range s.clientsLocked(keyspaceFilter) {
 		if pi := client.ctx.ShowProcess(); pi != nil {
 			if connState := client.getTLSState(); connState != nil {
 				rs[pi.ID] = map[string]string{

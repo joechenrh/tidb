@@ -2253,6 +2253,13 @@ func TestMultiKeyspaceRequiresRunDDL(t *testing.T) {
 }
 
 func TestMultiKeyspaceValid(t *testing.T) {
+	mk := NewConfig().MultiKeyspace
+	mk.Enabled = true
+	require.Equal(t, 32, mk.PerKeyspaceMaxConnections)
+	mk.PerKeyspaceMaxConnections = 0
+	require.NoError(t, mk.Valid())
+	mk.PerKeyspaceMaxConnections = -1
+	require.ErrorContains(t, mk.Valid(), "per-keyspace-max-connections")
 	conf := NewConfig()
 	require.NoError(t, conf.Valid())
 

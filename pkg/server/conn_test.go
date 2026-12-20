@@ -3962,3 +3962,23 @@ func TestParseHandshakeAttrsTruncation(t *testing.T) {
 		require.Equal(t, int64(0), vardef.ConnectAttrsLost.Load())
 	})
 }
+
+func TestMultiKeyspaceClientIndex(t *testing.T) {
+	s := NewTestServer(config.NewConfig())
+	a := &clientConn{server: s, connectionID: 1, keyspaceName: "a"}
+	b := &clientConn{server: s, connectionID: 2, keyspaceName: "b"}
+	require.True(t, s.registerConn(a))
+	require.True(t, s.registerConn(b))
+	require.Len(t, s.clientsLocked(""), 2)
+	require.Len(t, s.clientsLocked("a"), 1)
+	require.Same(t, a, s.clientsLocked("a")[1])
+	require.NoError(t, a.Close())
+	require.NotContains(t, s.clientsByKS, "a")
+	require.Same(t, b, s.clientsLocked("b")[2])
+	s.rwlock.Lock()
+	err := b.closeWithoutLock()
+	s.rwlock.Unlock()
+	require.NoError(t, err)
+	require.Empty(t, s.clientsByKS)
+	require.Empty(t, s.clients)
+}

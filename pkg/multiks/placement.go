@@ -95,13 +95,19 @@ func (p *placementRecord) wakeDrains() {
 }
 
 func (e *runtimeEntry) setTenantContext(tenant CloudTenantContext) {
-	if tenant.KeyspaceID == 0 {
+	if e.keyspaceID != 0 {
+		tenant.KeyspaceID = e.keyspaceID
+	} else if tenant.KeyspaceID == 0 {
 		tenant.KeyspaceID = e.tenantCtx.KeyspaceID
 	}
 	e.tenantCtx = tenant
 }
 
 func (e *runtimeEntry) registerRU() {
+	if e.ruClient != nil {
+		e.ruClient.updateGroup(e.tenantCtx.EffectiveResourceGroup())
+		return
+	}
 	if e.ruInterceptor == nil {
 		return
 	}
@@ -137,6 +143,7 @@ func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, w
 	if e := m.entries[ks]; e != nil {
 		e.setTenantContext(tenant)
 		e.registerRU()
+		warm = false // A hydrated runtime needs no temporary connection slot.
 	}
 	m.mu.Unlock()
 	if warm {

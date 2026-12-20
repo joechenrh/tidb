@@ -3416,6 +3416,10 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 
 // SetResourceGroupName changes the resource group name and inc/dec the metrics accordingly.
 func (s *SessionVars) SetResourceGroupName(groupName string) {
+	// Login, SET RESOURCE GROUP and session restore share this setter.
+	if s.PlacementResourceGroup != "" {
+		groupName = s.PlacementResourceGroup
+	}
 	if s.ResourceGroupName != groupName {
 		metrics.ConnGauge.WithLabelValues(s.ResourceGroupName).Dec()
 		metrics.ConnGauge.WithLabelValues(groupName).Inc()

@@ -416,8 +416,7 @@ func (cc *clientConn) Close() error {
 	// times.
 
 	cc.server.rwlock.Lock()
-	delete(cc.server.clients, cc.connectionID)
-	cc.server.notifyGracefulShutdownCondIfNeededLocked()
+	cc.server.unregisterConnLocked(cc)
 	cc.server.rwlock.Unlock()
 	metrics.DDLClearTempIndexWrite(cc.connectionID)
 	return closeConn(cc)
@@ -458,8 +457,7 @@ func closeConn(cc *clientConn) error {
 
 // closeWithoutLock removes cc from the server connection map. The caller must hold server.rwlock.
 func (cc *clientConn) closeWithoutLock() error {
-	delete(cc.server.clients, cc.connectionID)
-	cc.server.notifyGracefulShutdownCondIfNeededLocked()
+	cc.server.unregisterConnLocked(cc)
 	return closeConn(cc)
 }
 
@@ -878,8 +876,9 @@ func (cc *clientConn) openSession() error {
 			}
 		} else if ksName == "" {
 			return errors.New("keyspace is required in multi-keyspace mode: specify username as '<keyspace>.<user>' or connection attribute 'keyspace'")
+		} else {
+			cc.keyspaceName = ksName
 		}
-		cc.keyspaceName = ksName
 		cc.bareUser = bareUser
 	}
 	ctx, err := cc.server.driver.OpenCtx(context.Background(), cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.keyspaceName, cc.getTLSState(), cc.extensions)
@@ -2825,7 +2824,7 @@ func (cc *clientConn) upgradeToTLS(tlsConfig *tls.Config) error {
 func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	oldResourceGroup := cc.currentResourceGroupName()
 	oldUser, oldDBName, oldAuthPlugin := cc.user, cc.dbname, cc.authPlugin
-	oldKeyspaceName, oldBareUser := cc.keyspaceName, cc.bareUser
+	oldBareUser := cc.bareUser
 	oldCtx := cc.getCtx()
 	user, data := util2.ParseNullTermString(data)
 	newUser := string(hack.String(user))
@@ -2869,7 +2868,6 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		cc.user = oldUser
 		cc.dbname = oldDBName
 		cc.authPlugin = oldAuthPlugin
-		cc.keyspaceName = oldKeyspaceName
 		cc.bareUser = oldBareUser
 	}
 	if err != nil {

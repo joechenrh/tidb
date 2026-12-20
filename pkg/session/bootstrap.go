@@ -554,6 +554,9 @@ func doDMLWorks(s sessionapi.Session) error {
 			continue
 		}
 		vVal := variable.GlobalSystemVariableInitialValue(v.Name, v.Value)
+		if s.GetSessionVars().InMultiKSThinMode {
+			vVal = variable.ThinSessionDefault(v.Name, vVal)
+		}
 
 		// sanitize k and vVal
 		value := fmt.Sprintf(`("%s", "%s")`, sqlescape.EscapeString(k), sqlescape.EscapeString(vVal))

@@ -464,11 +464,27 @@ func TestMultiKeyspaceSessionResourceGroup(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, group, tc.GetSessionVars().ResourceGroupName)
 		require.Equal(t, group, tc.GetSessionVars().StmtCtx.ResourceGroupName)
+		if group != "default" {
+			vars := tc.GetSessionVars()
+			vars.SetResourceGroupName("other")
+			require.Equal(t, group, vars.ResourceGroupName)
+		}
 		require.NoError(t, tc.Close())
 		db, err := sql.Open("mysql", fmt.Sprintf("ks.root@tcp(%s)/", addr))
 		require.NoError(t, err)
 		var actual string
-		err = db.QueryRow("SELECT CURRENT_RESOURCE_GROUP()").Scan(&actual)
+		if group == "default" {
+			_, err = db.Exec(`UPDATE mysql.user SET user_attributes='{"resource_group":"other"}' WHERE user='root'`)
+			require.NoError(t, err)
+			_, err = db.Exec("FLUSH PRIVILEGES")
+			require.NoError(t, err)
+		} else {
+			require.NoError(t, db.QueryRow("SELECT CURRENT_RESOURCE_GROUP()").Scan(&actual))
+			require.Equal(t, group, actual)
+			_, err = db.Exec("SET RESOURCE GROUP `default`")
+			require.NoError(t, err)
+		}
+		err = db.QueryRow("SELECT /*+ RESOURCE_GROUP(`default`) */ CURRENT_RESOURCE_GROUP()").Scan(&actual)
 		require.NoError(t, db.Close())
 		require.NoError(t, err)
 		require.Equal(t, group, actual)

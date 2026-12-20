@@ -4610,6 +4610,17 @@ func SysVarCacheValuesAndHooks(tableContents map[string]string, thin bool) (sess
 	return sysVarCacheValues(tableContents, true, thin)
 }
 
+// ThinSessionDefault bounds worker fanout before bootstrap persists global defaults.
+func ThinSessionDefault(name, fallback string) string {
+	switch name {
+	case vardef.TiDBExecutorConcurrency:
+		return "2"
+	case vardef.TiDBDistSQLScanConcurrency:
+		return "4"
+	}
+	return fallback
+}
+
 func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool) (session, global map[string]string, hooks []*SysVar) {
 	if deploymode.IsStarter() {
 		overrideSysVarWithConfig(tableContents)
@@ -4622,6 +4633,8 @@ func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool)
 		value := sv.Value
 		if tableValue, ok := tableContents[sv.Name]; ok && !sv.IsInitedFromConfig {
 			value = tableValue
+		} else if thin {
+			value = ThinSessionDefault(sv.Name, value)
 		}
 		// session cache stores non-skippable variables, which essentially means session scope.
 		// for historical purposes there are some globals, but these should eventually be removed.

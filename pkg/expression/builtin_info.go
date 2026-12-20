@@ -337,7 +337,7 @@ func (b *builtinCurrentResourceGroupSig) evalString(ctx EvalContext, row chunk.R
 // explicitly check the hint here.
 func getHintResourceGroupName(vars *variable.SessionVars) string {
 	groupName := vars.StmtCtx.ResourceGroupName
-	if vars.StmtCtx.HasResourceGroup {
+	if vars.PlacementResourceGroup == "" && vars.StmtCtx.HasResourceGroup {
 		groupName = vars.StmtCtx.StmtHints.ResourceGroup
 	}
 	return groupName

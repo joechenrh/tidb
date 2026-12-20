@@ -16,6 +16,7 @@ package session
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -164,6 +165,14 @@ func TestClassifyThinQuery(t *testing.T) {
 	}{
 		{"SELECT v FROM t WHERE id = ?", false},
 		{"INSERT INTO t VALUES (?, ?)", false},
+		{"UPDATE t SET v=1", true},
+		{"DELETE FROM t", true},
+		{"SELECT * FROM t LIMIT 1000", false},
+		{"SELECT * FROM t LIMIT 1001", true},
+		{"SELECT * FROM t LIMIT ?", true},
+		{"WITH u AS (SELECT 1) SELECT * FROM u LIMIT 1", true},
+		{"INSERT INTO t VALUES " + strings.Repeat("(1),", 100) + "(1)", true},
+		{"INSERT INTO t SELECT * FROM u", true},
 		{"SELECT t.v FROM t JOIN u ON t.id = u.id WHERE t.id = ?", true},
 		{"SELECT COUNT(*) FROM t WHERE id = ?", true},
 	} {
@@ -208,4 +217,18 @@ func TestThinRejectsIncompatibleSystemTZ(t *testing.T) {
 	defer se.Close()
 	MustExec(t, se, "update mysql.tidb set variable_value=if(variable_value='UTC','Asia/Tokyo','UTC') where variable_name='system_tz'")
 	require.ErrorContains(t, validateAndInitThinSystemDBBaseline(t.Context(), st, dom), "system_tz")
+}
+
+func TestThinConcurrencyDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		persisted      map[string]string
+		executor, scan string
+	}{
+		{nil, "2", "4"},
+		{map[string]string{vardef.TiDBExecutorConcurrency: "7", vardef.TiDBDistSQLScanConcurrency: "9"}, "7", "9"},
+	} {
+		cache, _, _ := variable.SysVarCacheValuesAndHooks(tc.persisted, true)
+		require.Equal(t, tc.executor, cache[vardef.TiDBExecutorConcurrency])
+		require.Equal(t, tc.scan, cache[vardef.TiDBDistSQLScanConcurrency])
+	}
 }

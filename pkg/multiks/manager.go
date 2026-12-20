@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
 	tikvcfg "github.com/tikv/client-go/v2/config"
+	tikvutil "github.com/tikv/client-go/v2/util"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	"go.uber.org/zap"
 )
@@ -60,14 +62,15 @@ const (
 
 // Config configures a multi-keyspace Manager.
 type Config struct {
-	RequirePlacement bool
-	IdleTimeout      time.Duration
-	DDLIdleTimeout   time.Duration
-	SweepInterval    time.Duration
-	MaxActive        int
-	SharedTransport  bool
-	RunDDL           bool
-	LazyDDL          bool
+	RequirePlacement          bool
+	IdleTimeout               time.Duration
+	DDLIdleTimeout            time.Duration
+	SweepInterval             time.Duration
+	PerKeyspaceMaxConnections int
+	MaxActive                 int
+	SharedTransport           bool
+	RunDDL                    bool
+	LazyDDL                   bool
 }
 
 // ConfigFromGlobal builds a Config from global TiDB configuration.
@@ -86,13 +89,14 @@ func ConfigFromGlobal() Config {
 		}
 	}
 	return Config{
-		RequirePlacement: mk.RequirePlacement,
-		IdleTimeout:      idleTimeout,
-		DDLIdleTimeout:   ddlIdleTimeout,
-		MaxActive:        mk.MaxActiveKeyspaces,
-		SharedTransport:  mk.SharedTransport,
-		RunDDL:           mk.RunDDL,
-		LazyDDL:          mk.LazyDDL,
+		RequirePlacement:          mk.RequirePlacement,
+		IdleTimeout:               idleTimeout,
+		DDLIdleTimeout:            ddlIdleTimeout,
+		PerKeyspaceMaxConnections: mk.PerKeyspaceMaxConnections,
+		MaxActive:                 mk.MaxActiveKeyspaces,
+		SharedTransport:           mk.SharedTransport,
+		RunDDL:                    mk.RunDDL,
+		LazyDDL:                   mk.LazyDDL,
 	}
 }
 
@@ -104,6 +108,8 @@ type CloseRuntimeFunc func(store kv.Storage, dom *domain.Domain)
 
 // RuntimeStatus describes one hydrated keyspace entry in StatusSnapshot.
 type RuntimeStatus struct {
+	ReadRU           float64       `json:"read_ru"`
+	WriteRU          float64       `json:"write_ru"`
 	PlacementEpoch   uint64        `json:"placement_epoch"`
 	Pinned           bool          `json:"pinned"`
 	InTransConns     int           `json:"in_trans_conns"`
@@ -146,6 +152,7 @@ type StatusSnapshot struct {
 
 type runtimeEntry struct {
 	ruDispatcher    *MultiKeyspaceRUDispatcher
+	ruClient        *ruClient
 	ruGroup         string
 	ruInterceptor   rmclient.ResourceGroupKVInterceptor
 	ruCleanup       func()
@@ -182,23 +189,30 @@ func (m *Manager) initRUInterceptor(ctx context.Context, e *runtimeEntry) error 
 		return nil
 	}
 	e.ruDispatcher = m.ruDispatcher
-	if m.ruFactory == nil {
-		if e.dom != nil {
-			if ctrl := e.dom.ResourceGroupsController(); ctrl != nil {
-				e.ruInterceptor = ctrl
-			}
+	if m.ruFactory != nil {
+		// Reserve may change the group while the factory runs. Recheck at publication.
+		m.mu.Lock()
+		if rec := m.placements[e.keyspace]; rec != nil {
+			e.setTenantContext(rec.ctx)
 		}
-		return nil
+		m.mu.Unlock()
+		var err error
+		e.ruInterceptor, e.ruCleanup, err = m.ruFactory(ctx, e.store, e.dom, e.tenantCtx)
+		if err != nil {
+			return err
+		}
+	} else if e.dom != nil {
+		if ctrl := e.dom.ResourceGroupsController(); ctrl != nil {
+			e.ruInterceptor = ctrl
+		}
 	}
-	// Run the factory outside the manager lock. Acquire rechecks placement before publication.
-	m.mu.Lock()
-	if rec := m.placements[e.keyspace]; rec != nil {
-		e.setTenantContext(rec.ctx)
+	if store, ok := e.store.(ruStore); ok {
+		route := ruRoute{group: e.tenantCtx.EffectiveResourceGroup(), controller: e.ruInterceptor, total: tikvutil.NewRUDetails()}
+		var err error
+		e.ruClient, err = m.ruDispatcher.bind(store, e.keyspaceID, route)
+		return err
 	}
-	m.mu.Unlock()
-	var err error
-	e.ruInterceptor, e.ruCleanup, err = m.ruFactory(ctx, e.store, e.dom, e.tenantCtx)
-	return err
+	return nil
 }
 
 func (e *runtimeEntry) storage() kv.Storage {
@@ -224,7 +238,9 @@ func (e *runtimeEntry) close(closeFn CloseRuntimeFunc) {
 	if closeFn != nil {
 		closeFn(store, dom)
 	}
-	if e.ruGroup != "" {
+	if e.ruClient != nil {
+		e.ruDispatcher.unbind(e.keyspaceID)
+	} else if e.ruGroup != "" {
 		e.ruDispatcher.Unregister(e.ruGroup, e.ruInterceptor)
 	}
 	if e.ruCleanup != nil {
@@ -501,6 +517,10 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			return nil, err
 		}
 		if entry, ok := m.entries[keyspaceName]; ok {
+			if limit := m.cfg.PerKeyspaceMaxConnections; limit > 0 && entry.activeConns >= int64(limit) {
+				m.mu.Unlock()
+				return nil, errors.Errorf("keyspace connection limit reached (multi-keyspace.per-keyspace-max-connections=%d)", limit)
+			}
 			entry.activeConns++
 			entry.lastActiveAt = time.Now()
 			h := &Handle{mgr: m, entry: entry, tenantCtx: entry.tenantCtx}
@@ -790,8 +810,9 @@ func (m *Manager) closeEvicted(entry *runtimeEntry, reason string, done chan str
 
 // SnapshotStatus returns a point-in-time status summary of all hydrated keyspaces.
 func (m *Manager) SnapshotStatus() StatusSnapshot {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/memory/classes/heap/unused:bytes"}}
+	metrics.Read(samples)
+	objects := samples[0].Value.Uint64()
 	goroutines := runtime.NumGoroutine()
 
 	m.mu.Lock()
@@ -803,8 +824,8 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		SharedTransport: m.cfg.SharedTransport,
 		TotalHydrations: m.totalHydrations.Load(),
 		TotalEvictions:  m.totalEvictions.Load(),
-		HeapAllocBytes:  ms.HeapAlloc,
-		HeapInuseBytes:  ms.HeapInuse,
+		HeapAllocBytes:  objects,
+		HeapInuseBytes:  objects + samples[1].Value.Uint64(),
 		Goroutines:      goroutines,
 		Runtimes:        make([]RuntimeStatus, 0, len(m.entries)),
 	}
@@ -816,6 +837,11 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 			HydrateDuration: e.hydrateDuration,
 			HydrateMs:       float64(e.hydrateDuration.Microseconds()) / 1000.0,
 			LastActiveAt:    e.lastActiveAt,
+		}
+		if e.ruClient != nil {
+			total := e.ruClient.route.Load().total
+			st.ReadRU = total.RRU()
+			st.WriteRU = total.WRU()
 		}
 		dom := e.domain()
 		if dom != nil {

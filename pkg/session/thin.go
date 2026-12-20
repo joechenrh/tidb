@@ -210,7 +210,17 @@ func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard
 	case *ast.ShowStmt, *ast.ExplainStmt:
 		return true, false
 	case *ast.SelectStmt:
-		if containsSubqueryOrAgg(st) {
+		if st.Limit != nil {
+			count, ok := st.Limit.Count.(ast.ValueExpr)
+			if !ok {
+				return true, true
+			}
+			n, ok := count.GetValue().(uint64)
+			if !ok || n > 1000 {
+				return true, true
+			}
+		}
+		if st.With != nil || containsSubqueryOrAgg(st) {
 			return true, true
 		}
 		if st.From == nil || st.From.TableRefs == nil {
@@ -230,12 +240,12 @@ func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard
 		}
 		return true, false
 	case *ast.InsertStmt:
-		return true, st.Select != nil
+		return true, st.Select != nil || len(st.Lists) > 100
 	case *ast.UpdateStmt:
 		if st.MultipleTable || st.Order != nil {
 			return true, true
 		}
-		if st.Where != nil && containsSubquery(st.Where) {
+		if st.Where == nil || containsSubquery(st.Where) {
 			return true, true
 		}
 		return true, false
@@ -243,7 +253,7 @@ func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard
 		if st.IsMultiTable || st.Order != nil {
 			return true, true
 		}
-		if st.Where != nil && containsSubquery(st.Where) {
+		if st.Where == nil || containsSubquery(st.Where) {
 			return true, true
 		}
 		return true, false

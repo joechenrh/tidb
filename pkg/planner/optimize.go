@@ -166,7 +166,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 			// Override the resource group if the hint is set.
 			// resource group name is case-insensitive. so we need to convert it to lower case.
 			lowerRgName := strings.ToLower(sessVars.StmtCtx.StmtHints.ResourceGroup)
-			if sessVars.StmtCtx.StmtHints.HasResourceGroup {
+			if sessVars.StmtCtx.StmtHints.HasResourceGroup && sessVars.PlacementResourceGroup == "" {
 				if vardef.EnableResourceControl.Load() {
 					hasPriv := true
 					// only check dynamic privilege when strict-mode is enabled.

@@ -22,13 +22,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/coprocessor"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/util/async"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
@@ -209,4 +215,124 @@ func TestRUDispatcherRevokeDuringHydration(t *testing.T) {
 		require.True(t, cleaned)
 		require.Empty(t, pod.RUDispatcher().byGroup)
 	})
+}
+
+func openRUStore(_ context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+	id := uint32(41)
+	if ks == "b" {
+		id = 42
+	}
+	st, err := mockstore.NewMockStore(mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: ks, State: keyspacepb.KeyspaceState_ENABLED}))
+	return st, nil, err
+}
+
+func TestPodRUStoreRouting(t *testing.T) {
+	ctx := t.Context()
+	a, b := &ruRecorder{group: "old"}, &ruRecorder{group: "other"}
+	pod := NewPodRuntime(Config{}, WithHydrateFunc(openRUStore), WithRUInterceptorFactory(func(_ context.Context, _ kv.Storage, _ *domain.Domain, tenant CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
+		if tenant.KeyspaceID == 41 {
+			return a, nil, nil
+		}
+		return b, nil, nil
+	}))
+	defer pod.Close()
+	m := pod.Manager()
+	tenant := CloudTenantContext{KeyspaceName: "a", KeyspaceID: 42, ExportID: "old"}
+	require.NoError(t, m.Reserve(ctx, tenant, false, true))
+	require.NoError(t, m.Reserve(ctx, CloudTenantContext{KeyspaceName: "b", ExportID: "other"}, false, true))
+	h, err := m.Acquire(ctx, "a")
+	require.NoError(t, err)
+	defer h.Release()
+	read := func(group string) {
+		snap := h.Store().GetSnapshot(kv.MaxVersion)
+		snap.SetOption(kv.ResourceGroupName, group)
+		_, err := snap.Get(ctx, kv.Key("missing"))
+		require.True(t, kv.IsErrNotFound(err))
+	}
+	read("other")
+	read("")
+	require.EqualValues(t, 2, a.requests.Load())
+	require.Zero(t, b.requests.Load())
+	tenant.ExportID = ""
+	tenant.ResourceGroup = "new"
+	a.group = "new"
+	require.NoError(t, m.Reserve(ctx, tenant, false, false))
+	read("old")
+	require.EqualValues(t, 3, a.requests.Load())
+	require.EqualValues(t, 3, a.waits.Load())
+	require.False(t, a.wrong.Load())
+}
+
+var registerRUStore = sync.OnceValue(func() error {
+	return store.Register(config.StoreTypeMockTiKV, mockstore.MockTiKVDriver{})
+})
+
+func TestPodRUDefault(t *testing.T) {
+	require.NoError(t, registerRUStore())
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.MultiKeyspace.Enabled = true
+		cfg.Store = config.StoreTypeMockTiKV
+		cfg.Path = ""
+	})
+	pod := NewPodRuntime(ConfigFromGlobal())
+	defer pod.Close()
+	m := pod.Manager()
+	ctx := t.Context()
+	h, err := m.Acquire(ctx, "a")
+	require.NoError(t, err)
+	defer h.Release()
+	before := m.SnapshotStatus().Runtimes[0]
+	snap := h.Store().GetSnapshot(kv.MaxVersion)
+	snap.SetOption(kv.ResourceGroupName, "other")
+	_, err = snap.Get(ctx, kv.Key("missing"))
+	require.True(t, kv.IsErrNotFound(err))
+	txn, err := h.Store().Begin()
+	require.NoError(t, err)
+	require.NoError(t, txn.Set(kv.Key("x"), []byte("value")))
+	require.NoError(t, txn.Commit(ctx))
+	after := m.SnapshotStatus().Runtimes[0]
+	require.Greater(t, after.ReadRU, before.ReadRU)
+	require.Greater(t, after.WriteRU, before.WriteRU)
+}
+
+type delayedCopClient struct {
+	tikv.Client
+	callback async.Callback[*tikvrpc.Response]
+}
+
+func (c *delayedCopClient) SendRequestAsync(_ context.Context, _ string, _ *tikvrpc.Request, cb async.Callback[*tikvrpc.Response]) {
+	c.callback = cb
+}
+
+func TestPodRUAsyncReserve(t *testing.T) {
+	ctx := t.Context()
+	rec := &ruRecorder{group: "old"}
+	transport := &delayedCopClient{}
+	pod := NewPodRuntime(Config{}, WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+		st, dom, err := openRUStore(ctx, ks)
+		if err == nil {
+			store := st.(ruStore)
+			transport.Client = store.GetTiKVClient()
+			store.SetTiKVClient(transport)
+		}
+		return st, dom, err
+	}), WithRUInterceptorFactory(func(context.Context, kv.Storage, *domain.Domain, CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
+		return rec, nil, nil
+	}))
+	defer pod.Close()
+	m := pod.Manager()
+	tenant := CloudTenantContext{KeyspaceName: "a", ExportID: "old"}
+	require.NoError(t, m.Reserve(ctx, tenant, false, true))
+	h, err := m.Acquire(ctx, "a")
+	require.NoError(t, err)
+	defer h.Release()
+	req := tikvrpc.NewRequest(tikvrpc.CmdCop, &coprocessor.Request{})
+	client := h.Store().(ruStore).GetTiKVClient()
+	client.SendRequestAsync(ctx, "", req, async.NewCallback(nil, func(_ *tikvrpc.Response, err error) { require.NoError(t, err) }))
+	tenant.ExportID = "new"
+	require.NoError(t, m.Reserve(ctx, tenant, false, false))
+	transport.callback.Invoke(&tikvrpc.Response{Resp: &coprocessor.Response{}}, nil)
+	require.False(t, rec.wrong.Load())
+	require.EqualValues(t, 1, rec.waits.Load())
 }

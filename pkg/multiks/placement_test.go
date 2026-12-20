@@ -220,7 +220,8 @@ func TestPlacementHandler(t *testing.T) {
 		m.PlacementHandler()(w, httptest.NewRequest(method, "/multi-keyspace/placements/ks/"+action, strings.NewReader(body)))
 		require.Equal(t, code, w.Code)
 		if code == http.StatusOK {
-			require.Contains(t, w.Body.String(), "total_hydrated")
+			require.Contains(t, w.Body.String(), `"keyspace":"ks"`)
+			require.NotContains(t, w.Body.String(), "runtimes")
 		}
 	}
 	check("GET", "reserve", "", 405)
