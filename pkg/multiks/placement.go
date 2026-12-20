@@ -65,6 +65,38 @@ const (
 	placementRevoked
 )
 
+func (s placementState) String() string {
+	switch s {
+	case placementAuthorized:
+		return "authorized"
+	case placementDraining:
+		return "draining"
+	case placementRevoked:
+		return "revoked"
+	default:
+		return "unknown"
+	}
+}
+
+// PlacementResult describes the placement applied by one operation.
+type PlacementResult struct {
+	Keyspace       string `json:"keyspace"`
+	State          string `json:"state"`
+	PlacementEpoch uint64 `json:"placement_epoch"`
+	Pinned         bool   `json:"pinned"`
+	Warmed         bool   `json:"warmed"`
+}
+
+func (p *placementRecord) result(warmed bool) PlacementResult {
+	return PlacementResult{
+		Keyspace:       p.ctx.KeyspaceName,
+		State:          p.state.String(),
+		PlacementEpoch: p.ctx.PlacementEpoch,
+		Pinned:         p.pinned,
+		Warmed:         warmed,
+	}
+}
+
 type placementRecord struct {
 	ctx       CloudTenantContext
 	state     placementState
@@ -101,52 +133,39 @@ func (e *runtimeEntry) setTenantContext(tenant CloudTenantContext) {
 		tenant.KeyspaceID = e.tenantCtx.KeyspaceID
 	}
 	e.tenantCtx = tenant
-}
-
-func (e *runtimeEntry) registerRU() {
 	if e.ruClient != nil {
-		e.ruClient.updateGroup(e.tenantCtx.EffectiveResourceGroup())
-		return
+		e.ruClient.updateGroup(tenant.EffectiveResourceGroup())
 	}
-	if e.ruInterceptor == nil {
-		return
-	}
-	group := e.tenantCtx.EffectiveResourceGroup()
-	if group == e.ruGroup {
-		return
-	}
-	e.ruDispatcher.register(e.ruGroup, group, e.ruInterceptor)
-	e.ruGroup = group
 }
 
 // Reserve authorizes new handles. A failed warm restores the previous placement unless superseded.
-func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, warm bool) error {
+func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, warm bool) (PlacementResult, error) {
 	ks := tenant.KeyspaceName
 	if err := validateKeyspace(ks); err != nil {
-		return err
+		return PlacementResult{}, err
 	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return errManagerClosed
+		return PlacementResult{}, errManagerClosed
 	}
 	cur := m.placements[ks]
 	if cur != nil {
 		if cur.ctx.PlacementEpoch > tenant.PlacementEpoch || (cur.state != placementAuthorized && cur.ctx.PlacementEpoch == tenant.PlacementEpoch) {
 			m.mu.Unlock()
-			return ErrStalePlacementEpoch
+			return PlacementResult{}, ErrStalePlacementEpoch
 		}
 		cur.wakeDrains()
 	}
 	reservation := &placementRecord{ctx: tenant, state: placementAuthorized, pinned: pin}
 	m.placements[ks] = reservation
-	if e := m.entries[ks]; e != nil {
-		e.setTenantContext(tenant)
-		e.registerRU()
-		warm = false // A hydrated runtime needs no temporary connection slot.
+	entry := m.entries[ks]
+	if entry != nil {
+		entry.setTenantContext(tenant)
 	}
+	result := reservation.result(warm || entry != nil)
 	m.mu.Unlock()
-	if warm {
+	if warm && entry == nil {
 		h, err := m.Acquire(ctx, ks)
 		if err != nil {
 			m.mu.Lock()
@@ -157,19 +176,20 @@ func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, w
 					m.placements[ks] = cur
 				}
 				if e := m.entries[ks]; e != nil {
-					e.tenantCtx = CloudTenantContext{KeyspaceName: ks, KeyspaceID: e.keyspaceID}
+					restored := CloudTenantContext{KeyspaceName: ks}
 					if cur != nil {
-						e.setTenantContext(cur.ctx)
+						restored = cur.ctx
 					}
-					e.registerRU()
+					e.tenantCtx = CloudTenantContext{}
+					e.setTenantContext(restored)
 				}
 			}
 			m.mu.Unlock()
-			return err
+			return PlacementResult{}, err
 		}
 		h.Release()
 	}
-	return nil
+	return result, nil
 }
 
 func (m *Manager) fenceLocked(ks string, epoch uint64, state placementState) (*placementRecord, error) {
@@ -197,22 +217,22 @@ func (m *Manager) fenceLocked(ks string, epoch uint64, state placementState) (*p
 }
 
 // Drain leaves admission fenced on timeout. A retry can finish the drain.
-func (m *Manager) Drain(ctx context.Context, ks string, epoch uint64) error {
+func (m *Manager) Drain(ctx context.Context, ks string, epoch uint64) (PlacementResult, error) {
 	if err := validateKeyspace(ks); err != nil {
-		return err
+		return PlacementResult{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, err := m.fenceLocked(ks, epoch, placementDraining)
 	if err != nil {
-		return err
+		return PlacementResult{}, err
 	}
 	for {
 		if m.closed {
-			return errManagerClosed
+			return PlacementResult{}, errManagerClosed
 		}
 		if m.placements[ks] != p {
-			return ErrStalePlacementEpoch
+			return PlacementResult{}, ErrStalePlacementEpoch
 		}
 		e := m.entries[ks]
 		var wait chan struct{}
@@ -223,7 +243,7 @@ func (m *Manager) Drain(ctx context.Context, ks string, epoch uint64) error {
 			wait = m.evicting[ks]
 		case e == nil:
 			p.state = placementRevoked
-			return nil
+			return p.result(false), nil
 		case e.activeConns > 0:
 			if p.drainedCh == nil {
 				p.drainedCh = make(chan struct{})
@@ -241,28 +261,30 @@ func (m *Manager) Drain(ctx context.Context, ks string, epoch uint64) error {
 		}
 		m.mu.Lock()
 		if err := ctx.Err(); err != nil {
-			return err
+			return PlacementResult{}, err
 		}
 	}
 }
 
 // Revoke fences RPCs as well as new connections without waiting for handles.
-func (m *Manager) Revoke(ks string, epoch uint64) error {
+func (m *Manager) Revoke(ks string, epoch uint64) (PlacementResult, error) {
 	if err := validateKeyspace(ks); err != nil {
-		return err
+		return PlacementResult{}, err
 	}
 	m.mu.Lock()
-	if _, err := m.fenceLocked(ks, epoch, placementRevoked); err != nil {
+	p, err := m.fenceLocked(ks, epoch, placementRevoked)
+	if err != nil {
 		m.mu.Unlock()
-		return err
+		return PlacementResult{}, err
 	}
 	e := m.entries[ks]
+	result := p.result(e != nil && e.activeConns != 0)
 	if e == nil || e.activeConns != 0 {
 		m.mu.Unlock()
-		return nil
+		return result, nil
 	}
 	done := m.beginEvictionLocked(ks)
 	m.mu.Unlock()
 	m.closeEvicted(e, "revoke", done)
-	return nil
+	return result, nil
 }

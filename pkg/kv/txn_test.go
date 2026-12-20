@@ -69,17 +69,9 @@ func TestRetryExceedCountError(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
-type txnBoxStore struct {
-	Storage
-	box any
-}
-
-func (s *txnBoxStore) GetOption(any) (any, bool) { return s.box, s.box != nil }
-func (s *txnBoxStore) SetOption(_, value any)    { s.box = value }
-
 func TestInnerTxnStartTsBox(t *testing.T) {
-	store := &txnBoxStore{}
-	box := innerTxnBox(store)
+	store := &mockStorage{}
+	box := store.InnerTxns()
 	// case1: store and delete
 	box.storeInnerTxnTS(5)
 	_, ok := box.innerTxnStartTsMap[5]
@@ -109,7 +101,7 @@ func TestInnerTxnStartTsBox(t *testing.T) {
 
 	newMinStartTS := GetMinInnerTxnStartTS(store, tm4, lowLimit, minStartTS)
 	require.Equal(t, ts1, newMinStartTS)
-	require.Equal(t, minStartTS, GetMinInnerTxnStartTS(&txnBoxStore{}, tm4, lowLimit, minStartTS))
+	require.Equal(t, minStartTS, GetMinInnerTxnStartTS(&mockStorage{}, tm4, lowLimit, minStartTS))
 
 	box.deleteInnerTxnTS(ts0)
 	box.deleteInnerTxnTS(ts1)

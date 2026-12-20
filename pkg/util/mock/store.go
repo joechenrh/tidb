@@ -25,6 +25,8 @@ import (
 
 // Store implements kv.Storage interface.
 type Store struct {
+	kv.InnerTxnRegistry
+
 	Client kv.Client
 }
 

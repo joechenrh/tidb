@@ -670,7 +670,8 @@ func TestManagerConnectionCap(t *testing.T) {
 		winner = h
 	}
 	require.NotNil(t, winner)
-	require.NoError(t, m.Reserve(ctx, CloudTenantContext{KeyspaceName: "a"}, false, true))
+	_, err := m.Reserve(ctx, CloudTenantContext{KeyspaceName: "a"}, false, true)
+	require.NoError(t, err)
 	other, err := m.Acquire(ctx, "b")
 	require.NoError(t, err)
 	other.Release()

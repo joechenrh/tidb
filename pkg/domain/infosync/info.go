@@ -1385,16 +1385,14 @@ func ConfigureTiFlashPDForPartitions(accel bool, definitions *[]model.PartitionD
 	return nil
 }
 
+type sessionManagerProvider interface {
+	GetSessionManager() sessmgr.Manager
+}
+
 func resolveSessionManager(se any) sessmgr.Manager {
-	if session, ok := se.(interface{ GetDomain() any }); ok {
-		if dom, ok := session.GetDomain().(interface {
-			IsThinMode() bool
-			InfoSyncer() *InfoSyncer
-		}); ok && dom.IsThinMode() {
-			if is := dom.InfoSyncer(); is != nil {
-				return is.GetSessionManager()
-			}
-			return nil
+	if session, ok := se.(sessionManagerProvider); ok {
+		if sm := session.GetSessionManager(); sm != nil {
+			return sm
 		}
 	}
 	if is, err := getGlobalInfoSyncer(); err == nil {

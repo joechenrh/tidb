@@ -97,6 +97,7 @@ func (m *Manager) PlacementHandler() http.HandlerFunc {
 		dec.DisallowUnknownFields()
 		valid := func(body any) bool { return dec.Decode(body) == nil && dec.Decode(new(any)) == io.EOF }
 		ctx := r.Context()
+		var result PlacementResult
 		var err error
 		switch action {
 		case "reserve":
@@ -112,7 +113,7 @@ func (m *Manager) PlacementHandler() http.HandlerFunc {
 			}
 			body.KeyspaceName = ks
 			body.PlacementEpoch = *body.Epoch
-			err = m.Reserve(ctx, body.CloudTenantContext, body.Pin, body.Warm)
+			result, err = m.Reserve(ctx, body.CloudTenantContext, body.Pin, body.Warm)
 		case "drain", "revoke":
 			var body struct {
 				Epoch   *uint64 `json:"epoch"`
@@ -123,7 +124,7 @@ func (m *Manager) PlacementHandler() http.HandlerFunc {
 				return
 			}
 			if action == "revoke" {
-				err = m.Revoke(ks, *body.Epoch)
+				result, err = m.Revoke(ks, *body.Epoch)
 				break
 			}
 			if body.Timeout != "" {
@@ -136,20 +137,15 @@ func (m *Manager) PlacementHandler() http.HandlerFunc {
 				ctx, cancel = context.WithTimeout(ctx, d)
 				defer cancel()
 			}
-			err = m.Drain(ctx, ks, *body.Epoch)
+			result, err = m.Drain(ctx, ks, *body.Epoch)
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		switch {
 		case err == nil:
-			m.mu.Lock()
-			p := m.placements[ks]
-			state := [...]string{"authorized", "draining", "revoked"}[p.state]
-			epoch, pinned, warmed := p.ctx.PlacementEpoch, p.pinned, m.entries[ks] != nil
-			m.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(map[string]any{"keyspace": ks, "state": state, "placement_epoch": epoch, "pinned": pinned, "warmed": warmed}); err != nil {
+			if err := json.NewEncoder(w).Encode(result); err != nil {
 				logutil.BgLogger().Warn("failed to encode placement response", zap.Error(err))
 			}
 		case errors.Is(err, ErrStalePlacementEpoch):

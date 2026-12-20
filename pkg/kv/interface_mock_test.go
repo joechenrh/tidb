@@ -190,7 +190,9 @@ func newMockTxn() Transaction {
 }
 
 // mockStorage is used to start a must commit-failed txn.
-type mockStorage struct{}
+type mockStorage struct {
+	InnerTxnRegistry
+}
 
 func (s *mockStorage) GetOption(k any) (any, bool) {
 	return nil, false

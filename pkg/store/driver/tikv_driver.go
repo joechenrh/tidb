@@ -370,6 +370,8 @@ func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 }
 
 type tikvStore struct {
+	kv.InnerTxnRegistry
+
 	*tikv.KVStore
 	tlsConfig *tls.Config
 	memCache  kv.MemManager // this is used to query from memory

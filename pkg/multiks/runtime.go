@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/util/collate"
-	"github.com/tikv/client-go/v2/tikv"
 )
 
 // PodRuntime owns the multi-keyspace Manager and tears down process-wide
@@ -40,10 +39,8 @@ var initPodCollation = sync.OnceFunc(func() {
 // NewPodRuntime creates a PodRuntime and its multi-keyspace Manager.
 func NewPodRuntime(cfg Config, opts ...Option) *PodRuntime {
 	initPodCollation()
-	dispatcher := NewMultiKeyspaceRUDispatcher()
-	opts = append(opts, func(m *Manager) { m.ruDispatcher = dispatcher })
+	opts = append(opts, func(m *Manager) { m.ruDispatcher = &ruDispatcher{byID: make(map[uint32]*ruClient)} })
 	p := &PodRuntime{mgr: NewManager(cfg, opts...)}
-	tikv.SetResourceControlInterceptor(dispatcher)
 	security := config.GetGlobalConfig().Security
 	if security.SessionTokenSigningCert != "" && security.SessionTokenSigningKey != "" {
 		sessionstates.SetCertPath(security.SessionTokenSigningCert)
@@ -67,9 +64,6 @@ func (p *PodRuntime) loadSigningCertLoop() {
 	}
 }
 
-// RUDispatcher returns the pod-wide KV interceptor.
-func (p *PodRuntime) RUDispatcher() *MultiKeyspaceRUDispatcher { return p.mgr.ruDispatcher }
-
 // Manager returns the multi-keyspace Manager owned by this PodRuntime.
 func (p *PodRuntime) Manager() *Manager {
 	return p.mgr
@@ -80,7 +74,6 @@ func (p *PodRuntime) Manager() *Manager {
 func (p *PodRuntime) Close() {
 	p.closeOnce.Do(func() {
 		p.mgr.Close()
-		tikv.UnsetResourceControlInterceptor()
 		copr.CloseSharedCoprCache()
 	})
 }

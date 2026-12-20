@@ -151,10 +151,8 @@ type StatusSnapshot struct {
 }
 
 type runtimeEntry struct {
-	ruDispatcher    *MultiKeyspaceRUDispatcher
+	ruDispatcher    *ruDispatcher
 	ruClient        *ruClient
-	ruGroup         string
-	ruInterceptor   rmclient.ResourceGroupKVInterceptor
 	ruCleanup       func()
 	tenantCtx       CloudTenantContext
 	keyspace        string
@@ -189,6 +187,7 @@ func (m *Manager) initRUInterceptor(ctx context.Context, e *runtimeEntry) error 
 		return nil
 	}
 	e.ruDispatcher = m.ruDispatcher
+	var controller rmclient.ResourceGroupKVInterceptor
 	if m.ruFactory != nil {
 		// Reserve may change the group while the factory runs. Recheck at publication.
 		m.mu.Lock()
@@ -197,17 +196,17 @@ func (m *Manager) initRUInterceptor(ctx context.Context, e *runtimeEntry) error 
 		}
 		m.mu.Unlock()
 		var err error
-		e.ruInterceptor, e.ruCleanup, err = m.ruFactory(ctx, e.store, e.dom, e.tenantCtx)
+		controller, e.ruCleanup, err = m.ruFactory(ctx, e.store, e.dom, e.tenantCtx)
 		if err != nil {
 			return err
 		}
 	} else if e.dom != nil {
 		if ctrl := e.dom.ResourceGroupsController(); ctrl != nil {
-			e.ruInterceptor = ctrl
+			controller = ctrl
 		}
 	}
 	if store, ok := e.store.(ruStore); ok {
-		route := ruRoute{group: e.tenantCtx.EffectiveResourceGroup(), controller: e.ruInterceptor, total: tikvutil.NewRUDetails()}
+		route := ruRoute{group: e.tenantCtx.EffectiveResourceGroup(), controller: controller, total: tikvutil.NewRUDetails()}
 		var err error
 		e.ruClient, err = m.ruDispatcher.bind(store, e.keyspaceID, route)
 		return err
@@ -240,8 +239,6 @@ func (e *runtimeEntry) close(closeFn CloseRuntimeFunc) {
 	}
 	if e.ruClient != nil {
 		e.ruDispatcher.unbind(e.keyspaceID)
-	} else if e.ruGroup != "" {
-		e.ruDispatcher.Unregister(e.ruGroup, e.ruInterceptor)
 	}
 	if e.ruCleanup != nil {
 		e.ruCleanup()
@@ -311,7 +308,7 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
 // co-hosted keyspace runtimes.
 type Manager struct {
-	ruDispatcher      *MultiKeyspaceRUDispatcher
+	ruDispatcher      *ruDispatcher
 	ruFactory         ruInterceptorFactory
 	cfg               Config
 	hydrateSem        chan struct{}
@@ -639,7 +636,6 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			if rec != nil {
 				entry.setTenantContext(rec.ctx)
 			}
-			entry.registerRU()
 			m.entries[keyspaceName] = entry
 			m.totalHydrations.Add(1)
 			close(call.done)

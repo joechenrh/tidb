@@ -268,6 +268,14 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	require.NotNil(t, smAlpha)
 	require.NotNil(t, smBeta)
 
+	pool := hAlpha.Domain().SysSessionPool()
+	internal, err := pool.Get()
+	require.NoError(t, err)
+	require.True(t, smAlpha.ContainsInternalSession(internal))
+	require.False(t, smBeta.ContainsInternalSession(internal))
+	pool.Put(internal)
+	require.False(t, smAlpha.ContainsInternalSession(internal))
+
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(2)
@@ -459,7 +467,8 @@ func TestMultiKeyspaceSessionResourceGroup(t *testing.T) {
 		if group == "export" {
 			tenant.ExportID = group
 		}
-		require.NoError(t, m.Reserve(t.Context(), tenant, false, false))
+		_, err := m.Reserve(t.Context(), tenant, false, false)
+		require.NoError(t, err)
 		tc, err := driver.OpenCtx(t.Context(), 1, 0, 45, "", "ks", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, group, tc.GetSessionVars().ResourceGroupName)

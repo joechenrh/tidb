@@ -892,6 +892,9 @@ type Storage interface {
 	ShowStatus(ctx context.Context, key string) (any, error)
 	// GetMemCache return memory manager of the storage.
 	GetMemCache() MemManager
+	// InnerTxns tracks active internal transactions for this store’s GC limit.
+	InnerTxns() *InnerTxnRegistry
+
 	// GetMinSafeTS return the minimal SafeTS of the storage with given txnScope.
 	GetMinSafeTS(txnScope string) uint64
 	// GetLockWaits return all lock wait information

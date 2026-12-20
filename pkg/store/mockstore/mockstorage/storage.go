@@ -34,6 +34,8 @@ var _ helper.Storage = &mockStorage{}
 
 // Wraps tikv.KVStore and make it compatible with kv.Storage.
 type mockStorage struct {
+	kv.InnerTxnRegistry
+
 	*tikv.KVStore
 	*copr.Store
 	opts      sync.Map

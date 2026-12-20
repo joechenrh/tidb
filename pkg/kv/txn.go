@@ -40,37 +40,26 @@ const (
 	TimeToPrintLongTimeInternalTxn = time.Minute * 5
 )
 
-type innerTxnBoxKey struct{}
-
-var innerTxnBoxMu sync.Mutex
-
-func innerTxnBox(store Storage) *innerTxnStartTsBox {
-	if box, ok := store.GetOption(innerTxnBoxKey{}); ok {
-		return box.(*innerTxnStartTsBox)
-	}
-	// Concurrent first transactions must publish the same box for GC.
-	innerTxnBoxMu.Lock()
-	defer innerTxnBoxMu.Unlock()
-	if box, ok := store.GetOption(innerTxnBoxKey{}); ok {
-		return box.(*innerTxnStartTsBox)
-	}
-	box := &innerTxnStartTsBox{innerTxnStartTsMap: make(map[uint64]struct{})}
-	store.SetOption(innerTxnBoxKey{}, box)
-	return box
-}
-
-type innerTxnStartTsBox struct {
+// InnerTxnRegistry tracks internal transaction start timestamps for one store.
+// Its zero value is ready to use.
+type InnerTxnRegistry struct {
 	innerTSLock        sync.Mutex
 	innerTxnStartTsMap map[uint64]struct{}
 }
 
-func (ib *innerTxnStartTsBox) storeInnerTxnTS(startTS uint64) {
+// InnerTxns implements Storage for stores embedding InnerTxnRegistry.
+func (ib *InnerTxnRegistry) InnerTxns() *InnerTxnRegistry { return ib }
+
+func (ib *InnerTxnRegistry) storeInnerTxnTS(startTS uint64) {
 	ib.innerTSLock.Lock()
+	if ib.innerTxnStartTsMap == nil {
+		ib.innerTxnStartTsMap = make(map[uint64]struct{})
+	}
 	ib.innerTxnStartTsMap[startTS] = struct{}{}
 	ib.innerTSLock.Unlock()
 }
 
-func (ib *innerTxnStartTsBox) deleteInnerTxnTS(startTS uint64) {
+func (ib *InnerTxnRegistry) deleteInnerTxnTS(startTS uint64) {
 	ib.innerTSLock.Lock()
 	delete(ib.innerTxnStartTsMap, startTS)
 	ib.innerTSLock.Unlock()
@@ -78,10 +67,10 @@ func (ib *innerTxnStartTsBox) deleteInnerTxnTS(startTS uint64) {
 
 // GetMinInnerTxnStartTS includes only transactions on the store reporting its GC limit.
 func GetMinInnerTxnStartTS(store Storage, now time.Time, startTSLowerLimit, curMinStartTS uint64) uint64 {
-	return innerTxnBox(store).getMinStartTS(now, startTSLowerLimit, curMinStartTS)
+	return store.InnerTxns().getMinStartTS(now, startTSLowerLimit, curMinStartTS)
 }
 
-func (ib *innerTxnStartTsBox) getMinStartTS(now time.Time, startTSLowerLimit uint64,
+func (ib *InnerTxnRegistry) getMinStartTS(now time.Time, startTSLowerLimit uint64,
 	curMinStartTS uint64) uint64 {
 	minStartTS := curMinStartTS
 	ib.innerTSLock.Lock()
@@ -135,7 +124,7 @@ func RunInNewTxn(ctx context.Context, store Storage, retryable bool, f func(ctx 
 		// originalTxnTS is used to trace the original transaction when the function is retryable.
 		if i == 0 {
 			originalTxnTS = txn.StartTS()
-			box := innerTxnBox(store)
+			box := store.InnerTxns()
 			box.storeInnerTxnTS(originalTxnTS)
 			defer box.deleteInnerTxnTS(originalTxnTS)
 		}

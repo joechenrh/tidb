@@ -48,7 +48,9 @@ func TestPlacementReserve(t *testing.T) {
 			KeyspaceName: "ks", KeyspaceID: 42, TenantID: "t", ProjectID: "p", ClusterID: "c",
 			ExportID: "export", ResourceGroup: "group", PlacementEpoch: 1, MaxIdleTimeout: time.Second,
 		}
-		require.NoError(t, m.Reserve(ctx, tenant, true, true))
+		result, err := m.Reserve(ctx, tenant, true, true)
+		require.NoError(t, err)
+		require.Equal(t, PlacementResult{Keyspace: "ks", State: "authorized", PlacementEpoch: 1, Pinned: true, Warmed: true}, result)
 		h, err := m.Acquire(ctx, "ks")
 		require.NoError(t, err)
 		require.Equal(t, tenant, h.TenantContext())
@@ -58,7 +60,8 @@ func TestPlacementReserve(t *testing.T) {
 		tenant.ResourceGroup = ""
 		require.Equal(t, "42", tenant.EffectiveResourceGroup())
 		tenant.KeyspaceID = 0
-		require.NoError(t, m.Reserve(ctx, tenant, true, false))
+		_, err = m.Reserve(ctx, tenant, true, false)
+		require.NoError(t, err)
 		require.Equal(t, "export", h.TenantContext().ExportID)
 		rpc, ok := m.AcquireHydratedForRPC("ks", 0)
 		require.True(t, ok)
@@ -73,7 +76,8 @@ func TestPlacementReserve(t *testing.T) {
 		st := m.SnapshotStatus().Runtimes[0]
 		require.True(t, st.Pinned)
 		require.Equal(t, uint64(1), st.PlacementEpoch)
-		require.NoError(t, m.Reserve(ctx, tenant, false, false))
+		_, err = m.Reserve(ctx, tenant, false, false)
+		require.NoError(t, err)
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.Zero(t, m.SnapshotStatus().TotalHydrated)
@@ -86,11 +90,12 @@ func TestPlacementDrain(t *testing.T) {
 		defer m.Close()
 		ctx := t.Context()
 		tenant := CloudTenantContext{KeyspaceName: "ks", PlacementEpoch: 1}
-		require.NoError(t, m.Reserve(ctx, tenant, true, false))
+		_, err := m.Reserve(ctx, tenant, true, false)
+		require.NoError(t, err)
 		h, err := m.Acquire(ctx, "ks")
 		require.NoError(t, err)
 		done := make(chan error, 1)
-		go func() { done <- m.Drain(ctx, "ks", 1) }()
+		go func() { _, err := m.Drain(ctx, "ks", 1); done <- err }()
 		synctest.Wait()
 		_, err = m.Acquire(ctx, "ks")
 		require.ErrorIs(t, err, ErrKeyspaceDraining)
@@ -99,24 +104,32 @@ func TestPlacementDrain(t *testing.T) {
 		require.Equal(t, "draining", snap.Runtimes[0].State)
 		h.Release()
 		require.NoError(t, <-done)
-		require.NoError(t, m.Drain(ctx, "ks", 1))
+		result, err := m.Drain(ctx, "ks", 1)
+		require.NoError(t, err)
+		require.Equal(t, PlacementResult{Keyspace: "ks", State: "revoked", PlacementEpoch: 1}, result)
 		_, err = m.Acquire(ctx, "ks")
 		require.ErrorIs(t, err, ErrKeyspaceRevoked)
 		require.Zero(t, m.SnapshotStatus().TotalHydrated)
 		require.Equal(t, int64(1), m.SnapshotStatus().TotalHydrations)
-		require.NoError(t, m.Revoke("ks", 1))
-		require.ErrorIs(t, m.Reserve(ctx, tenant, false, false), ErrStalePlacementEpoch)
+		_, err = m.Revoke("ks", 1)
+		require.NoError(t, err)
+		_, err = m.Reserve(ctx, tenant, false, false)
+		require.ErrorIs(t, err, ErrStalePlacementEpoch)
 		tenant.PlacementEpoch++
-		require.NoError(t, m.Reserve(ctx, tenant, false, false))
+		_, err = m.Reserve(ctx, tenant, false, false)
+		require.NoError(t, err)
 		h, err = m.Acquire(ctx, "ks")
 		require.NoError(t, err)
-		go func() { done <- m.Drain(ctx, "ks", 2) }()
+		go func() { _, err := m.Drain(ctx, "ks", 2); done <- err }()
 		synctest.Wait()
 		tenant.PlacementEpoch++
-		require.NoError(t, m.Reserve(ctx, tenant, false, false))
+		_, err = m.Reserve(ctx, tenant, false, false)
+		require.NoError(t, err)
 		require.ErrorIs(t, <-done, ErrStalePlacementEpoch)
-		require.NoError(t, m.Revoke("ks", 3))
-		go func() { done <- m.Drain(ctx, "ks", 3) }()
+		result, err = m.Revoke("ks", 3)
+		require.NoError(t, err)
+		require.Equal(t, PlacementResult{Keyspace: "ks", State: "revoked", PlacementEpoch: 3, Warmed: true}, result)
+		go func() { _, err := m.Drain(ctx, "ks", 3); done <- err }()
 		synctest.Wait()
 		_, ok := m.AcquireHydratedForRPC("ks", 0)
 		require.False(t, ok)
@@ -148,7 +161,7 @@ func TestPlacementColdDrain(t *testing.T) {
 			result, done := make(chan error, 1), make(chan error, 1)
 			go func() { _, err := m.Acquire(t.Context(), "ks"); result <- err }()
 			synctest.Wait()
-			go func() { done <- m.Drain(t.Context(), "ks", 1) }()
+			go func() { _, err := m.Drain(t.Context(), "ks", 1); done <- err }()
 			synctest.Wait()
 			close(resume)
 			<-closing
@@ -158,7 +171,8 @@ func TestPlacementColdDrain(t *testing.T) {
 			warmed := make(chan error, 1)
 			if supersede {
 				go func() {
-					warmed <- m.Reserve(t.Context(), CloudTenantContext{KeyspaceName: "ks", PlacementEpoch: 2}, false, true)
+					_, err := m.Reserve(t.Context(), CloudTenantContext{KeyspaceName: "ks", PlacementEpoch: 2}, false, true)
+					warmed <- err
 				}()
 				synctest.Wait()
 			}
@@ -246,15 +260,19 @@ func TestPlacementWarmRollback(t *testing.T) {
 	m := newPlacementManager()
 	defer m.Close()
 	old := CloudTenantContext{KeyspaceName: "ks", PlacementEpoch: 1}
-	require.NoError(t, m.Reserve(t.Context(), old, true, true))
+	_, err := m.Reserve(t.Context(), old, true, true)
+	require.NoError(t, err)
 	require.False(t, m.EvictKeyspace("ks"))
 	next := CloudTenantContext{KeyspaceName: "other", PlacementEpoch: 2}
-	require.ErrorIs(t, m.Reserve(t.Context(), next, true, true), errMaxActiveKeyspacesReached)
+	_, err = m.Reserve(t.Context(), next, true, true)
+	require.ErrorIs(t, err, errMaxActiveKeyspacesReached)
 	require.Nil(t, m.placements["other"])
 	next.PlacementEpoch = 1
-	require.NoError(t, m.Reserve(t.Context(), next, false, false))
+	_, err = m.Reserve(t.Context(), next, false, false)
+	require.NoError(t, err)
 	next.PlacementEpoch++
-	require.ErrorIs(t, m.Reserve(t.Context(), next, true, true), errMaxActiveKeyspacesReached)
+	_, err = m.Reserve(t.Context(), next, true, true)
+	require.ErrorIs(t, err, errMaxActiveKeyspacesReached)
 	require.False(t, m.placements["other"].pinned)
 	require.EqualValues(t, 1, m.placements["other"].ctx.PlacementEpoch)
 }
@@ -269,7 +287,8 @@ func TestPlacementRequired(t *testing.T) {
 	defer m.Close()
 	_, err := m.Acquire(t.Context(), "ks")
 	require.ErrorContains(t, err, "placement required")
-	require.ErrorIs(t, m.Reserve(t.Context(), CloudTenantContext{KeyspaceName: "ks"}, true, true), context.Canceled)
+	_, err = m.Reserve(t.Context(), CloudTenantContext{KeyspaceName: "ks"}, true, true)
+	require.ErrorIs(t, err, context.Canceled)
 	_, err = m.Acquire(t.Context(), "ks")
 	require.ErrorContains(t, err, "placement required")
 }

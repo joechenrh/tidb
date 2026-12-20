@@ -69,6 +69,7 @@ type Storage interface {
 	Describe() string
 	ShowStatus(ctx context.Context, key string) (any, error)
 	GetMemCache() kv.MemManager
+	InnerTxns() *kv.InnerTxnRegistry
 	GetRegionCache() *tikv.RegionCache
 	SendReq(bo *tikv.Backoffer, req *tikvrpc.Request, regionID tikv.RegionVerID, timeout time.Duration) (*tikvrpc.Response, error)
 	GetLockResolver() *txnlock.LockResolver

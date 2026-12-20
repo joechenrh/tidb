@@ -462,7 +462,14 @@ func (s *session) SetSessionManager(sm sessmgr.Manager) {
 }
 
 func (s *session) GetSessionManager() sessmgr.Manager {
-	return s.sessionManager
+	// Pooled sessions can predate installation of the domain's manager.
+	if s.sessionManager != nil {
+		return s.sessionManager
+	}
+	if dom := domain.GetDomain(s); dom != nil && dom.InfoSyncer() != nil {
+		return dom.InfoSyncer().GetSessionManager()
+	}
+	return nil
 }
 
 func (s *session) UpdateColStatsUsage(colStatsUsage iter.Seq[model.TableItemID]) {
