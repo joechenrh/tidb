@@ -196,7 +196,10 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 
 	// Verify active refcount in manager status.
 	snap := mgr.SnapshotStatus()
-	require.Equal(t, 2, snap.ActiveKeyspaces)
+	require.Len(t, snap.Runtimes, 2)
+	for _, runtime := range snap.Runtimes {
+		require.EqualValues(t, 1, runtime.ActiveConns)
+	}
 	require.Equal(t, int64(2), snap.TotalHydrations)
 
 	// Verify strict per-keyspace SHOW PROCESSLIST / INFORMATION_SCHEMA.PROCESSLIST
@@ -229,7 +232,7 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	require.NoError(t, dbAlpha.Close())
 	require.NoError(t, dbBeta.Close())
 	require.Eventually(t, func() bool {
-		return mgr.SnapshotStatus().ActiveKeyspaces == 0
+		return mgr.SnapshotStatus().WarmIdleKeyspaces == 2
 	}, 3*time.Second, 20*time.Millisecond)
 
 	require.Equal(t, 2, mgr.EvictIdleNow())

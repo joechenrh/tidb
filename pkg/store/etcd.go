@@ -209,36 +209,41 @@ func (d *sharedEtcdWatchDemux) dispatch(resp clientv3.WatchResponse) {
 
 func (d *sharedEtcdWatchDemux) run() {
 	defer close(d.doneCh)
-	for {
-		if d.ctx.Err() != nil {
+	defer func() {
+		d.mu.Lock()
+		d.closeAllSubsLocked()
+		d.mu.Unlock()
+	}()
+	var lastRev int64
+	var resync bool
+	for d.ctx.Err() == nil {
+		opts := []clientv3.OpOption{clientv3.WithPrefix()}
+		if lastRev > 0 {
+			opts = append(opts, clientv3.WithRev(lastRev+1))
+		}
+		wch := d.baseWatcher.Watch(d.ctx, keyspaceEtcdWatchPrefix, opts...)
+		// Install the replacement watch before subscribers reload their caches.
+		if resync {
 			d.mu.Lock()
 			d.closeAllSubsLocked()
 			d.mu.Unlock()
-			return
+			resync = false
 		}
-		wch := d.baseWatcher.Watch(d.ctx, keyspaceEtcdWatchPrefix, clientv3.WithPrefix())
 		for {
 			select {
 			case <-d.ctx.Done():
-				d.mu.Lock()
-				d.closeAllSubsLocked()
-				d.mu.Unlock()
 				return
 			case resp, ok := <-wch:
-				if !ok {
-					// Underlying stream closed; notify all subscribers so they can re-sync.
-					d.mu.Lock()
-					d.closeAllSubsLocked()
-					d.mu.Unlock()
-					goto reconnect
-				}
-				if resp.Canceled {
-					d.mu.Lock()
-					d.closeAllSubsLocked()
-					d.mu.Unlock()
+				if !ok || resp.Canceled || resp.CompactRevision > 0 {
+					// Without a replay point every subscriber must reload its cache.
+					if resp.CompactRevision > 0 || lastRev == 0 {
+						lastRev = 0
+						resync = true
+					}
 					goto reconnect
 				}
 				d.dispatch(resp)
+				lastRev = max(lastRev, resp.Header.Revision)
 			}
 		}
 	reconnect:

@@ -134,6 +134,7 @@ func (s *rpcServer) CoprocessorStream(in *coprocessor.Request, stream tikvpb.Tik
 		return stream.Send(resp)
 	}
 	defer func() {
+		se.GetSessionVars().StmtCtx.MemTracker.Detach()
 		se.Close()
 		if release != nil {
 			release()
@@ -262,18 +263,32 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 	// TODO: remove this.
 	vars.SetHashAggPartialConcurrency(1)
 	vars.SetHashAggFinalConcurrency(1)
-	vars.StmtCtx.InitMemTracker(memory.LabelForSQLText, -1)
-	vars.StmtCtx.MemTracker.AttachTo(vars.MemTracker)
-	if vardef.OOMAction.Load() == vardef.OOMActionCancel {
-		action := &memory.PanicOnExceed{Killer: &vars.SQLKiller}
-		vars.MemTracker.SetActionOnExceed(action)
-	}
 	if err = vars.SetSystemVar(vardef.MaxAllowedPacket, strconv.FormatUint(config.GetMaxAllowedPacket(), 10)); err != nil {
 		se.Close()
 		if release != nil {
 			release()
 		}
 		return nil, nil, err
+	}
+	parent := vars.MemTracker
+	limit := int64(-1)
+	if dom.IsThinMode() {
+		if mb := config.GetGlobalConfig().MultiKeyspace.PerQueryMemQuotaMB; mb > 0 {
+			limit = mb << 20
+		}
+		if tracker := dom.KeyspaceMemTracker(); tracker != nil {
+			parent = tracker
+		}
+	}
+	vars.StmtCtx.InitMemTracker(memory.LabelForSQLText, limit)
+	vars.StmtCtx.MemTracker.AttachTo(parent)
+	if vardef.OOMAction.Load() == vardef.OOMActionCancel {
+		action := &memory.PanicOnExceed{Killer: &vars.SQLKiller}
+		if limit > 0 {
+			vars.StmtCtx.MemTracker.SetActionOnExceed(action)
+		} else {
+			vars.MemTracker.SetActionOnExceed(action)
+		}
 	}
 	se.SetExtensions(extensions.NewSessionExtensions())
 	if dom.InfoSyncer() != nil && dom.InfoSyncer().GetSessionManager() != nil {

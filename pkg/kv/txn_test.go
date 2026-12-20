@@ -69,14 +69,24 @@ func TestRetryExceedCountError(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+type txnBoxStore struct {
+	Storage
+	box any
+}
+
+func (s *txnBoxStore) GetOption(any) (any, bool) { return s.box, s.box != nil }
+func (s *txnBoxStore) SetOption(_, value any)    { s.box = value }
+
 func TestInnerTxnStartTsBox(t *testing.T) {
+	store := &txnBoxStore{}
+	box := innerTxnBox(store)
 	// case1: store and delete
-	globalInnerTxnTsBox.storeInnerTxnTS(5)
-	_, ok := globalInnerTxnTsBox.innerTxnStartTsMap[5]
+	box.storeInnerTxnTS(5)
+	_, ok := box.innerTxnStartTsMap[5]
 	assert.Equal(t, true, ok)
 
-	globalInnerTxnTsBox.deleteInnerTxnTS(5)
-	_, ok = globalInnerTxnTsBox.innerTxnStartTsMap[5]
+	box.deleteInnerTxnTS(5)
+	_, ok = box.innerTxnStartTsMap[5]
 	assert.Equal(t, false, ok)
 
 	// case2: test for GetMinInnerTxnStartTS
@@ -92,16 +102,17 @@ func TestInnerTxnStartTsBox(t *testing.T) {
 	lowLimit := oracle.GoTimeToLowerLimitStartTS(tm4, 24*60*60*1000)
 	minStartTS := oracle.GoTimeToTS(tm4)
 
-	globalInnerTxnTsBox.storeInnerTxnTS(ts0)
-	globalInnerTxnTsBox.storeInnerTxnTS(ts1)
-	globalInnerTxnTsBox.storeInnerTxnTS(ts2)
-	globalInnerTxnTsBox.storeInnerTxnTS(ts3)
+	box.storeInnerTxnTS(ts0)
+	box.storeInnerTxnTS(ts1)
+	box.storeInnerTxnTS(ts2)
+	box.storeInnerTxnTS(ts3)
 
-	newMinStartTS := GetMinInnerTxnStartTS(tm4, lowLimit, minStartTS)
-	require.Equal(t, newMinStartTS, ts1)
+	newMinStartTS := GetMinInnerTxnStartTS(store, tm4, lowLimit, minStartTS)
+	require.Equal(t, ts1, newMinStartTS)
+	require.Equal(t, minStartTS, GetMinInnerTxnStartTS(&txnBoxStore{}, tm4, lowLimit, minStartTS))
 
-	globalInnerTxnTsBox.deleteInnerTxnTS(ts0)
-	globalInnerTxnTsBox.deleteInnerTxnTS(ts1)
-	globalInnerTxnTsBox.deleteInnerTxnTS(ts2)
-	globalInnerTxnTsBox.deleteInnerTxnTS(ts3)
+	box.deleteInnerTxnTS(ts0)
+	box.deleteInnerTxnTS(ts1)
+	box.deleteInnerTxnTS(ts2)
+	box.deleteInnerTxnTS(ts3)
 }

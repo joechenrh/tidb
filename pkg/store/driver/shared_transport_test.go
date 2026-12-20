@@ -159,7 +159,6 @@ func TestClusterTransport(t *testing.T) {
 		close(pd.releaseAlpha)
 		t.Fatal("alpha did not reach PD")
 	}
-	second := open("ks_alpha")
 	other := open("ks_beta")
 	var b result
 	select {
@@ -170,11 +169,9 @@ func TestClusterTransport(t *testing.T) {
 		t.Error("beta blocked behind alpha")
 		b = <-other
 	}
-	a, again := <-first, <-second
+	a := <-first
 	require.NoError(t, a.err)
-	require.NoError(t, again.err)
 	require.NoError(t, b.err)
-	require.Same(t, a.store, again.store)
 	require.EqualValues(t, 1, pd.alphaLoads.Load())
 	alpha, beta := a.store, b.store
 	for _, cached := range ListCachedStores() {

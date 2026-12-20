@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -238,4 +239,36 @@ func TestPlacementHandler(t *testing.T) {
 	check("POST", "revoke", `{"epoch":1}`, 409)
 	check("POST", "revoke", `{"epoch":2}`, 200)
 	require.Zero(t, m.SnapshotStatus().TotalHydrated)
+}
+
+func TestPlacementWarmRollback(t *testing.T) {
+	m := newPlacementManager()
+	defer m.Close()
+	old := CloudTenantContext{KeyspaceName: "ks", PlacementEpoch: 1}
+	require.NoError(t, m.Reserve(t.Context(), old, true, true))
+	require.False(t, m.EvictKeyspace("ks"))
+	next := CloudTenantContext{KeyspaceName: "other", PlacementEpoch: 2}
+	require.ErrorIs(t, m.Reserve(t.Context(), next, true, true), errMaxActiveKeyspacesReached)
+	require.Nil(t, m.placements["other"])
+	next.PlacementEpoch = 1
+	require.NoError(t, m.Reserve(t.Context(), next, false, false))
+	next.PlacementEpoch++
+	require.ErrorIs(t, m.Reserve(t.Context(), next, true, true), errMaxActiveKeyspacesReached)
+	require.False(t, m.placements["other"].pinned)
+	require.EqualValues(t, 1, m.placements["other"].ctx.PlacementEpoch)
+}
+
+func TestPlacementRequired(t *testing.T) {
+	defer config.RestoreFunc()()
+	require.False(t, config.NewConfig().MultiKeyspace.RequirePlacement)
+	config.UpdateGlobal(func(c *config.Config) { c.MultiKeyspace.RequirePlacement = true })
+	m := NewManager(ConfigFromGlobal(), WithHydrateFunc(func(context.Context, string) (kv.Storage, *domain.Domain, error) {
+		return nil, nil, context.Canceled
+	}))
+	defer m.Close()
+	_, err := m.Acquire(t.Context(), "ks")
+	require.ErrorContains(t, err, "placement required")
+	require.ErrorIs(t, m.Reserve(t.Context(), CloudTenantContext{KeyspaceName: "ks"}, true, true), context.Canceled)
+	_, err = m.Acquire(t.Context(), "ks")
+	require.ErrorContains(t, err, "placement required")
 }

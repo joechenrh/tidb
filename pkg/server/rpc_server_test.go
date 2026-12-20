@@ -20,6 +20,11 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/session/sessionapi"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,4 +54,56 @@ func TestUnsupportedTiKVRPC(t *testing.T) {
 			require.Equal(t, codes.Unimplemented, status.Code(err))
 		})
 	}
+}
+
+func TestThinRPCMemory(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) {
+		c.MultiKeyspace.Enabled = true
+		c.MultiKeyspace.PerKeyspaceMemQuotaMB = 64
+		c.MultiKeyspace.PerQueryMemQuotaMB = 8
+	})
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	defer st.Close()
+	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{})
+	require.NoError(t, err)
+	defer dom.Close()
+	se, _, err := (&rpcServer{dom: dom}).createSession(nil)
+	require.NoError(t, err)
+	defer se.Close()
+	tracker := se.GetSessionVars().StmtCtx.MemTracker
+	defer tracker.Detach()
+	require.EqualValues(t, 8<<20, tracker.GetBytesLimit())
+	before := dom.KeyspaceMemTracker().BytesConsumed()
+	tracker.Consume(123)
+	require.Equal(t, before+123, dom.KeyspaceMemTracker().BytesConsumed())
+	tracker.Consume(-123)
+}
+
+func TestInternalSessionIsolation(t *testing.T) {
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	defer st.Close()
+	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{})
+	require.NoError(t, err)
+	defer dom.Close()
+	s := &Server{}
+	a := s.newKeyspaceSessionManager("a", dom)
+	b := s.newKeyspaceSessionManager("b", nil)
+	dom.InfoSyncer().SetSessionManager(a)
+	res, err := dom.SysSessionPool().Get()
+	require.NoError(t, err)
+	defer dom.SysSessionPool().Put(res)
+	require.True(t, a.ContainsInternalSession(res))
+	require.False(t, b.ContainsInternalSession(res))
+	se := res.(sessionapi.Session)
+	ctx := kv.WithInternalSourceType(t.Context(), kv.InternalTxnOthers)
+	_, err = se.Execute(ctx, "begin")
+	require.NoError(t, err)
+	defer se.RollbackTxn(ctx)
+	txn, err := se.Txn(true)
+	require.NoError(t, err)
+	require.Contains(t, a.GetInternalSessionStartTSList(), txn.StartTS())
+	require.Empty(t, b.GetInternalSessionStartTSList())
 }

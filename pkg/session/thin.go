@@ -16,7 +16,6 @@ package session
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -40,11 +39,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
-)
-
-var (
-	thinProcessInitMu   sync.Mutex
-	thinProcessInitDone bool
 )
 
 // ThinBootstrapOptions supplies the services owned by a tenant runtime.
@@ -76,11 +70,9 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 	if err = InitDDLTables(store); err != nil {
 		return nil, err
 	}
-	if err = InitTiDBSchemaCacheSize(store); err != nil {
-		return nil, err
-	}
 	domOpts := domainCreateOptions{
 		thinMode:       true,
+		thinCtx:        ctx,
 		extWorkloadMgr: opts.ExtWorkloadMgr,
 		etcdPool:       opts.EtcdPool,
 	}
@@ -364,10 +356,7 @@ func checkAndInitThinMDL(store kv.Storage) error {
 	return err
 }
 
-// validateAndInitThinSystemDBBaseline verifies that the hydrating keyspace's
-// persisted new_collation_enabled matches the Pod baseline (Fail-Closed without
-// mutating collate.NewCollationEnabled()), and initializes process-wide
-// system_time_zone once without creating a throwaway temporary Domain.
+// Tenant hydration must never change process-wide collation or time zone.
 func validateAndInitThinSystemDBBaseline(ctx context.Context, store kv.Storage, dom *domain.Domain) error {
 	sess, err := createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
 	if err != nil {
@@ -387,27 +376,16 @@ func validateAndInitThinSystemDBBaseline(ctx context.Context, store kv.Storage, 
 		)
 	}
 
-	thinProcessInitMu.Lock()
-	needPodInit := !thinProcessInitDone
-	thinProcessInitMu.Unlock()
-	if needPodInit {
-		tz, err := sess.getTableValue(ctx, mysql.TiDBTable, tidbSystemTZ)
-		if err != nil {
-			return err
-		}
-		thinProcessInitMu.Lock()
-		if !thinProcessInitDone {
-			// Synchronize charset default collations (e.g. gbk_chinese_ci /
-			// gb18030_chinese_ci) with the Pod's new-collation baseline, matching
-			// single-tenant initGlobalVarFromSystemDB.
-			collate.SetNewCollationEnabledForTest(podNewCollation)
-			timeutil.SetSystemTZ(tz)
-			if sysTZ, tzErr := timeutil.GetSystemTZ(); tzErr == nil {
-				variable.SetSysVar(vardef.SystemTimeZone, sysTZ)
-			}
-			thinProcessInitDone = true
-		}
-		thinProcessInitMu.Unlock()
+	tz, err := sess.getTableValue(ctx, mysql.TiDBTable, tidbSystemTZ)
+	if err != nil {
+		return err
+	}
+	podTZ, err := timeutil.GetSystemTZ()
+	if err != nil {
+		podTZ = timeutil.InferSystemTZ()
+	}
+	if tz != podTZ {
+		return errors.New("persisted system_tz mismatches pod baseline")
 	}
 	return nil
 }

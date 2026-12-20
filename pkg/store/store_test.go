@@ -739,10 +739,20 @@ func TestIsolationMultiInc(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func registerBrokenStore(t *testing.T) {
+	t.Helper()
+	require.NoError(t, Register(config.StoreTypeMockTiKV, &brokenStore{}))
+	t.Cleanup(func() {
+		storeDriverLock.Lock()
+		delete(storeDrivers, config.StoreTypeMockTiKV)
+		storeDriverLock.Unlock()
+	})
+}
+
 func TestRetryOpenStore(t *testing.T) {
 	t.Run("RetryTxnRetryableError", func(t *testing.T) {
 		begin := time.Now()
-		require.NoError(t, Register(config.StoreTypeMockTiKV, &brokenStore{}))
+		registerBrokenStore(t)
 		store, err := newStoreWithRetry("mocktikv://dummy-store", 3)
 		if store != nil {
 			defer func() {
@@ -765,8 +775,7 @@ func TestRetryOpenStore(t *testing.T) {
 func TestRegister(t *testing.T) {
 	err := Register("retry", &brokenStore{})
 	require.ErrorContains(t, err, "invalid storage")
-	err = Register(config.StoreTypeMockTiKV, &brokenStore{})
-	require.NoError(t, err)
+	registerBrokenStore(t)
 	err = Register(config.StoreTypeMockTiKV, &brokenStore{})
 	require.ErrorContains(t, err, "already registered")
 }

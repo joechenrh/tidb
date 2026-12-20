@@ -40,9 +40,23 @@ const (
 	TimeToPrintLongTimeInternalTxn = time.Minute * 5
 )
 
-var globalInnerTxnTsBox = innerTxnStartTsBox{
-	innerTSLock:        sync.Mutex{},
-	innerTxnStartTsMap: make(map[uint64]struct{}, 256),
+type innerTxnBoxKey struct{}
+
+var innerTxnBoxMu sync.Mutex
+
+func innerTxnBox(store Storage) *innerTxnStartTsBox {
+	if box, ok := store.GetOption(innerTxnBoxKey{}); ok {
+		return box.(*innerTxnStartTsBox)
+	}
+	// Concurrent first transactions must publish the same box for GC.
+	innerTxnBoxMu.Lock()
+	defer innerTxnBoxMu.Unlock()
+	if box, ok := store.GetOption(innerTxnBoxKey{}); ok {
+		return box.(*innerTxnStartTsBox)
+	}
+	box := &innerTxnStartTsBox{innerTxnStartTsMap: make(map[uint64]struct{})}
+	store.SetOption(innerTxnBoxKey{}, box)
+	return box
 }
 
 type innerTxnStartTsBox struct {
@@ -62,10 +76,9 @@ func (ib *innerTxnStartTsBox) deleteInnerTxnTS(startTS uint64) {
 	ib.innerTSLock.Unlock()
 }
 
-// GetMinInnerTxnStartTS get the min StartTS between startTSLowerLimit and curMinStartTS in globalInnerTxnTsBox.
-func GetMinInnerTxnStartTS(now time.Time, startTSLowerLimit uint64,
-	curMinStartTS uint64) uint64 {
-	return globalInnerTxnTsBox.getMinStartTS(now, startTSLowerLimit, curMinStartTS)
+// GetMinInnerTxnStartTS includes only transactions on the store reporting its GC limit.
+func GetMinInnerTxnStartTS(store Storage, now time.Time, startTSLowerLimit, curMinStartTS uint64) uint64 {
+	return innerTxnBox(store).getMinStartTS(now, startTSLowerLimit, curMinStartTS)
 }
 
 func (ib *innerTxnStartTsBox) getMinStartTS(now time.Time, startTSLowerLimit uint64,
@@ -111,10 +124,6 @@ func RunInNewTxn(ctx context.Context, store Storage, retryable bool, f func(ctx 
 		txn           Transaction
 	)
 
-	defer func() {
-		globalInnerTxnTsBox.deleteInnerTxnTS(originalTxnTS)
-	}()
-
 	for i := range MaxRetryCnt {
 		txn, err = store.Begin()
 		if err != nil {
@@ -126,7 +135,9 @@ func RunInNewTxn(ctx context.Context, store Storage, retryable bool, f func(ctx 
 		// originalTxnTS is used to trace the original transaction when the function is retryable.
 		if i == 0 {
 			originalTxnTS = txn.StartTS()
-			globalInnerTxnTsBox.storeInnerTxnTS(originalTxnTS)
+			box := innerTxnBox(store)
+			box.storeInnerTxnTS(originalTxnTS)
+			defer box.deleteInnerTxnTS(originalTxnTS)
 		}
 
 		err = f(ctx, txn)

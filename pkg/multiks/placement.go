@@ -72,7 +72,10 @@ type placementRecord struct {
 	drainedCh chan struct{}
 }
 
-func (p *placementRecord) admissionError() error {
+func (p *placementRecord) admissionError(required bool) error {
+	if p == nil && required {
+		return errors.New("keyspace placement required")
+	}
 	if p != nil {
 		switch p.state {
 		case placementDraining:
@@ -110,7 +113,7 @@ func (e *runtimeEntry) registerRU() {
 	e.ruGroup = group
 }
 
-// Reserve authorizes new handles. Warming failures leave the reservation in place.
+// Reserve authorizes new handles. A failed warm restores the previous placement unless superseded.
 func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, warm bool) error {
 	ks := tenant.KeyspaceName
 	if err := validateKeyspace(ks); err != nil {
@@ -121,14 +124,16 @@ func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, w
 		m.mu.Unlock()
 		return errManagerClosed
 	}
-	if cur := m.placements[ks]; cur != nil {
+	cur := m.placements[ks]
+	if cur != nil {
 		if cur.ctx.PlacementEpoch > tenant.PlacementEpoch || (cur.state != placementAuthorized && cur.ctx.PlacementEpoch == tenant.PlacementEpoch) {
 			m.mu.Unlock()
 			return ErrStalePlacementEpoch
 		}
 		cur.wakeDrains()
 	}
-	m.placements[ks] = &placementRecord{ctx: tenant, state: placementAuthorized, pinned: pin}
+	reservation := &placementRecord{ctx: tenant, state: placementAuthorized, pinned: pin}
+	m.placements[ks] = reservation
 	if e := m.entries[ks]; e != nil {
 		e.setTenantContext(tenant)
 		e.registerRU()
@@ -137,6 +142,22 @@ func (m *Manager) Reserve(ctx context.Context, tenant CloudTenantContext, pin, w
 	if warm {
 		h, err := m.Acquire(ctx, ks)
 		if err != nil {
+			m.mu.Lock()
+			if m.placements[ks] == reservation {
+				if cur == nil {
+					delete(m.placements, ks)
+				} else {
+					m.placements[ks] = cur
+				}
+				if e := m.entries[ks]; e != nil {
+					e.tenantCtx = CloudTenantContext{KeyspaceName: ks, KeyspaceID: e.keyspaceID}
+					if cur != nil {
+						e.setTenantContext(cur.ctx)
+					}
+					e.registerRU()
+				}
+			}
+			m.mu.Unlock()
 			return err
 		}
 		h.Release()

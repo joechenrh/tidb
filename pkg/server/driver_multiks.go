@@ -101,6 +101,7 @@ func ExtractKeyspaceAndUser(user string, attrs map[string]string) (keyspaceName 
 // KILL, and MDL/flashback checks so co-hosted tenants can never observe or kill
 // sibling keyspaces' connections.
 type keyspaceSessionManager struct {
+	internalSessionRegistry
 	server              *Server
 	keyspace            string
 	dom                 *domain.Domain
@@ -114,9 +115,10 @@ var (
 
 func (s *Server) newKeyspaceSessionManager(keyspace string, dom *domain.Domain) sessmgr.Manager {
 	ksm := &keyspaceSessionManager{
-		server:   s,
-		keyspace: keyspace,
-		dom:      dom,
+		internalSessionRegistry: internalSessionRegistry{internalSessions: make(map[any]struct{})},
+		server:                  s,
+		keyspace:                keyspace,
+		dom:                     dom,
 	}
 	ksm.lastPrintMDLLogNano.Store(time.Now().UnixNano())
 	return ksm
@@ -185,26 +187,6 @@ func (m *keyspaceSessionManager) ServerID() uint64 {
 		return m.dom.ServerID()
 	}
 	return m.server.ServerID()
-}
-
-func (m *keyspaceSessionManager) StoreInternalSession(se any) {
-	m.server.StoreInternalSession(se)
-}
-
-func (m *keyspaceSessionManager) DeleteInternalSession(se any) {
-	m.server.DeleteInternalSession(se)
-}
-
-func (m *keyspaceSessionManager) ContainsInternalSession(se any) bool {
-	return m.server.ContainsInternalSession(se)
-}
-
-func (m *keyspaceSessionManager) InternalSessionCount() int {
-	return m.server.InternalSessionCount()
-}
-
-func (m *keyspaceSessionManager) GetInternalSessionStartTSList() []uint64 {
-	return m.server.GetInternalSessionStartTSList()
 }
 
 func (m *keyspaceSessionManager) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {

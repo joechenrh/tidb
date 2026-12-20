@@ -70,6 +70,7 @@ type domainCreateOptions struct {
 	extWorkloadMgr          extworkload.Manager
 	serverInfoSyncerOptions []serverinfo.SyncerOption
 	thinMode                bool
+	thinCtx                 context.Context
 	etcdPool                *kvstore.EtcdPool
 }
 
@@ -92,6 +93,7 @@ func (dm *domainMap) getDomainForGlobalVarInit(store kv.Storage) (d *domain.Doma
 	opts := domainCreateOptions{serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()}}
 	if config.GetGlobalConfig().MultiKeyspace.Enabled {
 		opts.thinMode = true
+		opts.thinCtx = context.Background()
 		return newDomain(store, nil, systemDBFilter{}, opts)
 	}
 	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, opts)
@@ -138,7 +140,7 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 	ddlLease := vardef.GetSchemaLease()
 	statisticLease := vardef.GetStatsLease()
 	planReplayerGCLease := vardef.GetPlanReplayerGCLease()
-	err := util.RunWithRetry(util.DefaultMaxRetries, util.RetryInterval, func() (retry bool, err1 error) {
+	initDomain := func() (retry bool, err1 error) {
 		logutil.BgLogger().Info("new domain",
 			zap.String("store", store.UUID()),
 			zap.Stringer("ddl lease", ddlLease),
@@ -174,7 +176,26 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 		}
 		result = d
 		return true, err1
-	})
+	}
+	var err error
+	if opts.thinMode {
+		for attempt := range 3 {
+			if err = opts.thinCtx.Err(); err != nil {
+				return nil, err
+			}
+			_, err = initDomain()
+			if err == nil || attempt == 2 {
+				break
+			}
+			select {
+			case <-opts.thinCtx.Done():
+				return nil, opts.thinCtx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	} else {
+		err = util.RunWithRetry(util.DefaultMaxRetries, util.RetryInterval, initDomain)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -338,3 +338,58 @@ func TestSharedEtcdWatchDemuxMultiplexesAndIsolates(t *testing.T) {
 	require.Equal(t, int32(1), w.watchCalls.Load())
 	_ = view2.Close()
 }
+
+type reconnectWatcher struct {
+	clientv3.Watcher
+	starts  chan int64
+	streams chan clientv3.WatchChan
+}
+
+func (w *reconnectWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+	select {
+	case w.starts <- clientv3.OpGet(key, opts...).Rev():
+	case <-ctx.Done():
+		return nil
+	}
+	select {
+	case ch := <-w.streams:
+		return ch
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func TestSharedEtcdWatchReconnect(t *testing.T) {
+	w := &reconnectWatcher{starts: make(chan int64), streams: make(chan clientv3.WatchChan)}
+	d := newSharedEtcdWatchDemux(t.Context(), w)
+	defer d.close()
+	sub := d.subscribe(t.Context(), keyspaceEtcdWatchPrefix, "k")
+	start := func(rev int64) chan clientv3.WatchResponse {
+		t.Helper()
+		select {
+		case got := <-w.starts:
+			require.Equal(t, rev, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing watch")
+		}
+		ch := make(chan clientv3.WatchResponse, 2)
+		w.streams <- ch
+		return ch
+	}
+	event := func(rev int64) clientv3.WatchResponse {
+		r := clientv3.WatchResponse{Events: []*clientv3.Event{{Kv: &mvccpb.KeyValue{Key: []byte(keyspaceEtcdWatchPrefix + "k"), ModRevision: rev}}}}
+		r.Header.Revision = rev
+		return r
+	}
+	first := start(0)
+	first <- event(10)
+	close(first)
+	require.EqualValues(t, 10, (<-sub).Header.Revision)
+	replay := start(11)
+	replay <- event(11)
+	require.EqualValues(t, 11, (<-sub).Header.Revision)
+	replay <- clientv3.WatchResponse{Canceled: true, CompactRevision: 15}
+	start(0)
+	_, ok := <-sub
+	require.False(t, ok)
+}

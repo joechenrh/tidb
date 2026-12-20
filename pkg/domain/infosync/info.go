@@ -854,7 +854,7 @@ func (is *InfoSyncer) ReportMinStartTS(store kv.Storage, session *concurrency.Se
 		}
 	}
 
-	is.minStartTS = kv.GetMinInnerTxnStartTS(now, startTSLowerLimit, minStartTS)
+	is.minStartTS = kv.GetMinInnerTxnStartTS(store, now, startTSLowerLimit, minStartTS)
 
 	err = is.storeMinStartTS(context.Background(), session)
 	if err != nil {
@@ -1385,7 +1385,18 @@ func ConfigureTiFlashPDForPartitions(accel bool, definitions *[]model.PartitionD
 	return nil
 }
 
-func resolveSessionManager() sessmgr.Manager {
+func resolveSessionManager(se any) sessmgr.Manager {
+	if session, ok := se.(interface{ GetDomain() any }); ok {
+		if dom, ok := session.GetDomain().(interface {
+			IsThinMode() bool
+			InfoSyncer() *InfoSyncer
+		}); ok && dom.IsThinMode() {
+			if is := dom.InfoSyncer(); is != nil {
+				return is.GetSessionManager()
+			}
+			return nil
+		}
+	}
 	if is, err := getGlobalInfoSyncer(); err == nil {
 		if sm := is.GetSessionManager(); sm != nil {
 			return sm
@@ -1397,7 +1408,7 @@ func resolveSessionManager() sessmgr.Manager {
 // StoreInternalSession is the entry function for store an internal session to Manager.
 // return whether the session is stored successfully.
 func StoreInternalSession(se any) bool {
-	sm := resolveSessionManager()
+	sm := resolveSessionManager(se)
 	if sm == nil {
 		return false
 	}
@@ -1407,7 +1418,7 @@ func StoreInternalSession(se any) bool {
 
 // DeleteInternalSession is the entry function for delete an internal session from Manager.
 func DeleteInternalSession(se any) {
-	sm := resolveSessionManager()
+	sm := resolveSessionManager(se)
 	if sm == nil {
 		return
 	}
@@ -1417,7 +1428,7 @@ func DeleteInternalSession(se any) {
 // ContainsInternalSession is the entry function for check whether an internal session is in Manager.
 // It is only used for test.
 func ContainsInternalSession(se any) bool {
-	sm := resolveSessionManager()
+	sm := resolveSessionManager(se)
 	if sm == nil {
 		return false
 	}

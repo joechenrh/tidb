@@ -241,9 +241,14 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "active", dom.ThinDDLState())
 
-	// Put idle DDL runtime to sleep.
-	time.Sleep(5 * time.Millisecond)
-	require.True(t, dom.SleepThinDDLIfIdle(time.Millisecond))
+	// A negative ID keeps the fixture outside the scheduler's job range.
+	_, err = se.Execute(t.Context(), "insert into mysql.tidb_ddl_job(job_id) values (-1)")
+	require.NoError(t, err)
+	require.False(t, dom.SleepThinDDLIfIdle(time.Nanosecond))
+	require.Equal(t, "active", dom.ThinDDLState())
+	_, err = se.Execute(t.Context(), "delete from mysql.tidb_ddl_job where job_id=-1")
+	require.NoError(t, err)
+	require.True(t, dom.SleepThinDDLIfIdle(time.Nanosecond))
 	require.Equal(t, "sleeping", dom.ThinDDLState())
 
 	// DML while DDL is sleeping works and keeps DDL sleeping.

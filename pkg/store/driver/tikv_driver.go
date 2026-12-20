@@ -477,7 +477,9 @@ func (s *tikvStore) GetMPPClient() kv.MPPClient {
 func (s *tikvStore) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.onClose()
+		if s.onClose != nil {
+			s.onClose()
+		}
 		if s.gcWorker != nil {
 			s.gcWorker.Close()
 		}

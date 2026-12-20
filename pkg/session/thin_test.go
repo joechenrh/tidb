@@ -22,11 +22,13 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -185,4 +187,25 @@ func TestClassifyThinQuery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestThinRejectsIncompatibleSystemTZ(t *testing.T) {
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	defer st.Close()
+	before, _ := timeutil.GetSystemTZ()
+	sysTZ := variable.GetSysVar(vardef.SystemTimeZone).Value
+	cacheSize := vardef.SchemaCacheSize.Load()
+	dom, err := BootstrapThinKeyspaceSession(t.Context(), st, ThinBootstrapOptions{})
+	require.NoError(t, err)
+	defer dom.Close()
+	after, _ := timeutil.GetSystemTZ()
+	require.Equal(t, before, after)
+	require.Equal(t, sysTZ, variable.GetSysVar(vardef.SystemTimeZone).Value)
+	require.Equal(t, cacheSize, vardef.SchemaCacheSize.Load())
+	se, err := CreateSessionWithDomain(st, dom)
+	require.NoError(t, err)
+	defer se.Close()
+	MustExec(t, se, "update mysql.tidb set variable_value=if(variable_value='UTC','Asia/Tokyo','UTC') where variable_name='system_tz'")
+	require.ErrorContains(t, validateAndInitThinSystemDBBaseline(t.Context(), st, dom), "system_tz")
 }

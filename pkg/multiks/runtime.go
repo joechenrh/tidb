@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/store/copr"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
@@ -31,8 +32,14 @@ type PodRuntime struct {
 	closeOnce sync.Once
 }
 
+// GBK and GB18030 defaults must match the pod before any tenant reads them.
+var initPodCollation = sync.OnceFunc(func() {
+	collate.SetNewCollationEnabledForTest(collate.NewCollationEnabled())
+})
+
 // NewPodRuntime creates a PodRuntime and its multi-keyspace Manager.
 func NewPodRuntime(cfg Config, opts ...Option) *PodRuntime {
+	initPodCollation()
 	dispatcher := NewMultiKeyspaceRUDispatcher()
 	opts = append(opts, func(m *Manager) { m.ruDispatcher = dispatcher })
 	p := &PodRuntime{mgr: NewManager(cfg, opts...)}

@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -379,6 +380,15 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 	if lastUsed = do.thin.ddlLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
 		return false
 	}
+	// Submitted jobs can outlive the client holding the DDL reference.
+	pending, err := do.hasPendingDDLJobs()
+	if err != nil || pending {
+		do.thin.ddlLastUsed.Store(time.Now().UnixNano())
+		if err != nil {
+			logutil.BgLogger().Warn("cannot check pending jobs before thin DDL sleep", zap.Error(err))
+		}
+		return false
+	}
 	if om := do.ddl.OwnerManager(); om != nil {
 		om.CampaignCancel()
 	}
@@ -387,6 +397,17 @@ func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
 	return true
+}
+
+func (do *Domain) hasPendingDDLJobs() (bool, error) {
+	res, err := do.sysSessionPool.Get()
+	if err != nil {
+		return false, err
+	}
+	defer do.sysSessionPool.Put(res)
+	ctx := kv.WithInternalSourceType(do.ctx, kv.InternalTxnDDL)
+	rows, _, err := res.(sessionctx.Context).GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, "SELECT 1 FROM mysql.tidb_ddl_job LIMIT 1")
+	return len(rows) != 0, err
 }
 
 // ThinDDLState returns a human-readable lifecycle state for this keyspace's DDL
@@ -642,7 +663,11 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					logutil.BgLogger().Error("load privilege failed", zap.Error(err))
 				}
 				if privErrCnt > 10 {
-					time.Sleep(time.Duration(privErrCnt) * time.Second)
+					select {
+					case <-time.After(time.Duration(privErrCnt) * time.Second):
+					case <-do.exit:
+						return
+					}
 				}
 			case _, ok := <-sysVarWatchCh:
 				if !ok {
@@ -661,7 +686,11 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
 				}
 				if sysVarErrCnt > 10 {
-					time.Sleep(time.Duration(sysVarErrCnt) * time.Second)
+					select {
+					case <-time.After(time.Duration(sysVarErrCnt) * time.Second):
+					case <-do.exit:
+						return
+					}
 				}
 			case <-ticker.C:
 				if loadPriv {

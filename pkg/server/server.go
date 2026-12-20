@@ -161,8 +161,7 @@ type Server struct {
 	health         *uatomic.Bool
 	forceShutdown  *uatomic.Bool
 
-	sessionMapMutex     sync.Mutex
-	internalSessions    map[any]struct{}
+	internalSessionRegistry
 	autoIDService       *autoid.Service
 	authTokenCancelFunc context.CancelFunc
 	wg                  sync.WaitGroup
@@ -339,24 +338,26 @@ func NewMultiKeyspaceServer(cfg *config.Config, mkDriver *MultiKeyspaceDriver) (
 // NewServer creates a new Server.
 func NewServer(cfg *config.Config, driver IDriver) (*Server, error) {
 	s := &Server{
-		cfg:                cfg,
-		driver:             driver,
-		concurrentLimiter:  util.NewTokenLimiter(cfg.TokenLimit),
-		clients:            make(map[uint64]*clientConn),
-		normalClosedConns:  kvcache.NewSimpleLRUCache(normalClosedConnsCapacity, 0, 0),
-		userResource:       make(map[string]*userResourceLimits),
-		internalSessions:   make(map[any]struct{}, 100),
-		health:             uatomic.NewBool(false),
-		inShutdownMode:     uatomic.NewBool(false),
-		forceShutdown:      uatomic.NewBool(false),
-		needRequestMgrFree: uatomic.NewBool(false),
+		cfg:                     cfg,
+		driver:                  driver,
+		concurrentLimiter:       util.NewTokenLimiter(cfg.TokenLimit),
+		clients:                 make(map[uint64]*clientConn),
+		normalClosedConns:       kvcache.NewSimpleLRUCache(normalClosedConnsCapacity, 0, 0),
+		userResource:            make(map[string]*userResourceLimits),
+		internalSessionRegistry: internalSessionRegistry{internalSessions: make(map[any]struct{}, 100)},
+		health:                  uatomic.NewBool(false),
+		inShutdownMode:          uatomic.NewBool(false),
+		forceShutdown:           uatomic.NewBool(false),
+		needRequestMgrFree:      uatomic.NewBool(false),
 	}
 	s.printMDLLogNano.Store(time.Now().UnixNano())
 	s.gracefulShutdownCond = sync.NewCond(&s.rwlock)
 	s.capability = defaultCapability
-	if !cfg.MultiKeyspace.Enabled {
-		setSystemTimeZoneVariable()
+	if cfg.MultiKeyspace.Enabled {
+		// Fix the pod baseline before accepting the first tenant.
+		timeutil.SetSystemTZ(timeutil.InferSystemTZ())
 	}
+	setSystemTimeZoneVariable()
 
 	tlsConfig, autoReload, err := util.LoadTLSCertificates(
 		s.cfg.Security.SSLCA, s.cfg.Security.SSLKey, s.cfg.Security.SSLCert,
@@ -1312,17 +1313,24 @@ func (s *Server) ServerID() uint64 {
 	return s.dom.ServerID()
 }
 
+type internalSessionRegistry struct {
+	sessionMapMutex  sync.Mutex
+	internalSessions map[any]struct{}
+}
+
 // StoreInternalSession implements SessionManager interface.
 // @param addr	The address of a session.session struct variable
-func (s *Server) StoreInternalSession(se any) {
+func (s *internalSessionRegistry) StoreInternalSession(se any) {
 	s.sessionMapMutex.Lock()
-	s.internalSessions[se] = struct{}{}
-	metrics.InternalSessions.Set(float64(len(s.internalSessions)))
+	if _, exists := s.internalSessions[se]; !exists {
+		s.internalSessions[se] = struct{}{}
+		metrics.InternalSessions.Inc()
+	}
 	s.sessionMapMutex.Unlock()
 }
 
 // ContainsInternalSession implements SessionManager interface.
-func (s *Server) ContainsInternalSession(se any) bool {
+func (s *internalSessionRegistry) ContainsInternalSession(se any) bool {
 	s.sessionMapMutex.Lock()
 	defer s.sessionMapMutex.Unlock()
 	_, ok := s.internalSessions[se]
@@ -1330,7 +1338,7 @@ func (s *Server) ContainsInternalSession(se any) bool {
 }
 
 // InternalSessionCount implements sessionmgr.InfoSchemaCoordinator interface.
-func (s *Server) InternalSessionCount() int {
+func (s *internalSessionRegistry) InternalSessionCount() int {
 	s.sessionMapMutex.Lock()
 	defer s.sessionMapMutex.Unlock()
 	return len(s.internalSessions)
@@ -1338,15 +1346,17 @@ func (s *Server) InternalSessionCount() int {
 
 // DeleteInternalSession implements SessionManager interface.
 // @param addr	The address of a session.session struct variable
-func (s *Server) DeleteInternalSession(se any) {
+func (s *internalSessionRegistry) DeleteInternalSession(se any) {
 	s.sessionMapMutex.Lock()
-	delete(s.internalSessions, se)
-	metrics.InternalSessions.Set(float64(len(s.internalSessions)))
+	if _, exists := s.internalSessions[se]; exists {
+		delete(s.internalSessions, se)
+		metrics.InternalSessions.Dec()
+	}
 	s.sessionMapMutex.Unlock()
 }
 
 // GetInternalSessionStartTSList implements SessionManager interface.
-func (s *Server) GetInternalSessionStartTSList() []uint64 {
+func (s *internalSessionRegistry) GetInternalSessionStartTSList() []uint64 {
 	s.sessionMapMutex.Lock()
 	defer s.sessionMapMutex.Unlock()
 	tsList := make([]uint64, 0, len(s.internalSessions))

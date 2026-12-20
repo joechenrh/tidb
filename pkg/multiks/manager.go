@@ -60,13 +60,14 @@ const (
 
 // Config configures a multi-keyspace Manager.
 type Config struct {
-	IdleTimeout     time.Duration
-	DDLIdleTimeout  time.Duration
-	SweepInterval   time.Duration
-	MaxActive       int
-	SharedTransport bool
-	RunDDL          bool
-	LazyDDL         bool
+	RequirePlacement bool
+	IdleTimeout      time.Duration
+	DDLIdleTimeout   time.Duration
+	SweepInterval    time.Duration
+	MaxActive        int
+	SharedTransport  bool
+	RunDDL           bool
+	LazyDDL          bool
 }
 
 // ConfigFromGlobal builds a Config from global TiDB configuration.
@@ -85,12 +86,13 @@ func ConfigFromGlobal() Config {
 		}
 	}
 	return Config{
-		IdleTimeout:     idleTimeout,
-		DDLIdleTimeout:  ddlIdleTimeout,
-		MaxActive:       mk.MaxActiveKeyspaces,
-		SharedTransport: mk.SharedTransport,
-		RunDDL:          mk.RunDDL,
-		LazyDDL:         mk.LazyDDL,
+		RequirePlacement: mk.RequirePlacement,
+		IdleTimeout:      idleTimeout,
+		DDLIdleTimeout:   ddlIdleTimeout,
+		MaxActive:        mk.MaxActiveKeyspaces,
+		SharedTransport:  mk.SharedTransport,
+		RunDDL:           mk.RunDDL,
+		LazyDDL:          mk.LazyDDL,
 	}
 }
 
@@ -494,7 +496,7 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			return nil, errManagerClosed
 		}
 
-		if err := m.placements[keyspaceName].admissionError(); err != nil {
+		if err := m.placements[keyspaceName].admissionError(m.cfg.RequirePlacement); err != nil {
 			m.mu.Unlock()
 			return nil, err
 		}
@@ -587,7 +589,7 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			m.mu.Lock()
 			delete(m.hydrating, keyspaceName)
 			rec := m.placements[keyspaceName]
-			call.err = rec.admissionError()
+			call.err = rec.admissionError(m.cfg.RequirePlacement)
 			if call.err == nil {
 				call.err = err
 			}
@@ -713,7 +715,7 @@ func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) {
 func (m *Manager) EvictKeyspace(keyspaceName string) bool {
 	m.mu.Lock()
 	entry, ok := m.entries[keyspaceName]
-	if !ok || entry.activeConns != 0 {
+	if !ok || !m.isEvictableLocked(entry) {
 		m.mu.Unlock()
 		return false
 	}
@@ -925,7 +927,7 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	if chosen == nil {
 		return nil, false
 	}
-	if rec := m.placements[chosen.keyspace]; rec != nil && rec.state == placementRevoked {
+	if rec := m.placements[chosen.keyspace]; (rec == nil && m.cfg.RequirePlacement) || (rec != nil && rec.state == placementRevoked) {
 		return nil, false
 	}
 	chosen.activeConns++

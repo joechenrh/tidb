@@ -1114,6 +1114,8 @@ type Standby struct {
 // where a single tidb-server process serves client connections for multiple TiKV
 // API v2 keyspaces with lazy hydration, idle eviction, and shared PD/TiKV/etcd transport.
 type MultiKeyspace struct {
+	// RequirePlacement rejects unreserved keyspaces after a pod restart.
+	RequirePlacement bool `toml:"require-placement" json:"require-placement"`
 	// Enabled enables native multi-keyspace thin-runtime pool mode.
 	Enabled bool `toml:"enabled" json:"enabled"`
 	// IdleTimeout specifies how long an idle keyspace runtime (with zero active
