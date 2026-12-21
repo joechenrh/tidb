@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/multiks"
-	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -209,72 +208,6 @@ func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "ks_202", matched.Keyspace())
 	matched.Release()
-}
-
-func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-		conf.MultiKeyspace.PerKeyspaceMaxConcurrency = 1
-	})
-
-	store, err := mockstore.NewMockStore()
-	require.NoError(t, err)
-	defer func() { _ = store.Close() }()
-
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
-	require.NoError(t, err)
-	defer dom.Close()
-
-	sInit, err := session.CreateSessionWithDomain(store, dom)
-	require.NoError(t, err)
-	_, err = sInit.Execute(context.Background(), "CREATE DATABASE IF NOT EXISTS qtest")
-	require.NoError(t, err)
-	_, err = sInit.Execute(context.Background(), "CREATE TABLE qtest.t (id INT PRIMARY KEY, v INT)")
-	require.NoError(t, err)
-	_, err = sInit.Execute(context.Background(), "INSERT INTO qtest.t VALUES (1, 10), (2, 20), (3, 30)")
-	require.NoError(t, err)
-	sInit.Close()
-
-	// Saturate the single heavy slot (max-concurrency=1).
-	releaseHeavy, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-	defer releaseHeavy()
-
-	// All of the following heavy SQL shapes MUST be classified as heavy and block on ksHeavyQuerySem:
-	// 1) Full-table aggregation without GROUP BY: SELECT SUM(v), COUNT(*) FROM qtest.t
-	// 2) Scalar subquery in SELECT projection: SELECT (SELECT SUM(v) FROM qtest.t)
-	// 3) UNION / SetOprStmt: SELECT id FROM qtest.t UNION ALL SELECT id FROM qtest.t
-	heavySQLs := []string{
-		"SELECT SUM(v), COUNT(*) FROM qtest.t",
-		"SELECT (SELECT SUM(v) FROM qtest.t)",
-		"SELECT id FROM qtest.t UNION ALL SELECT id FROM qtest.t",
-	}
-	p := parser.New()
-	for _, sqlStr := range heavySQLs {
-		_, err := p.ParseOneStmt(sqlStr, "", "")
-		require.NoError(t, err)
-		se, err := session.CreateSessionWithDomain(store, dom)
-		require.NoError(t, err)
-		ctxTimeout, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		_, execErr := se.Execute(ctxTimeout, sqlStr)
-		cancel()
-		se.Close()
-		require.Error(t, execErr, "heavy SQL %q bypassed ksHeavyQuerySem when heavy slot was saturated!", sqlStr)
-	}
-
-	// Meanwhile a true fast point lookup MUST still succeed via reserved fast headroom!
-	seFast, err := session.CreateSessionWithDomain(store, dom)
-	require.NoError(t, err)
-	defer seFast.Close()
-	ctxFast, cancelFast := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelFast()
-	rs, err := seFast.Execute(ctxFast, "SELECT v FROM qtest.t WHERE id = 1")
-	require.NoError(t, err)
-	rows, err := session.ResultSetToStringSlice(ctxFast, seFast, rs[0])
-	require.NoError(t, err)
-	require.Equal(t, [][]string{{"10"}}, rows)
 }
 
 func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {

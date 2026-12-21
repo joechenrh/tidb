@@ -21,10 +21,14 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -56,17 +60,27 @@ func TestUnsupportedTiKVRPC(t *testing.T) {
 	}
 }
 
-func TestThinRPCMemory(t *testing.T) {
+type rpcMemoryGuard struct {
+	tracker *memory.Tracker
+}
+
+func (g rpcMemoryGuard) MemTracker() *memory.Tracker { return g.tracker }
+
+func (rpcMemoryGuard) Admit(context.Context, ast.StmtNode, *variable.SessionVars) (domain.QuerySlot, error) {
+	return nil, nil
+}
+
+func TestRPCServerThinMemory(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) {
 		c.MultiKeyspace.Enabled = true
-		c.MultiKeyspace.PerKeyspaceMemQuotaMB = 64
 		c.MultiKeyspace.PerQueryMemQuotaMB = 8
 	})
 	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	defer st.Close()
-	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{})
+	guard := rpcMemoryGuard{tracker: memory.NewTracker(memory.LabelForSession, 64<<20)}
+	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{QueryGuard: guard})
 	require.NoError(t, err)
 	defer dom.Close()
 	se, _, err := (&rpcServer{dom: dom}).createSession(nil)
@@ -75,9 +89,9 @@ func TestThinRPCMemory(t *testing.T) {
 	tracker := se.GetSessionVars().StmtCtx.MemTracker
 	defer tracker.Detach()
 	require.EqualValues(t, 8<<20, tracker.GetBytesLimit())
-	before := dom.KeyspaceMemTracker().BytesConsumed()
+	before := guard.MemTracker().BytesConsumed()
 	tracker.Consume(123)
-	require.Equal(t, before+123, dom.KeyspaceMemTracker().BytesConsumed())
+	require.Equal(t, before+123, guard.MemTracker().BytesConsumed())
 	tracker.Consume(-123)
 }
 

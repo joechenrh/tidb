@@ -272,11 +272,11 @@ func (s *rpcServer) createSession(req *coprocessor.Request) (sessionapi.Session,
 	}
 	parent := vars.MemTracker
 	limit := int64(-1)
-	if dom.IsThinMode() {
+	if guard := dom.QueryGuard(); guard != nil {
 		if mb := config.GetGlobalConfig().MultiKeyspace.PerQueryMemQuotaMB; mb > 0 {
 			limit = mb << 20
 		}
-		if tracker := dom.KeyspaceMemTracker(); tracker != nil {
+		if tracker := guard.MemTracker(); tracker != nil {
 			parent = tracker
 		}
 	}

@@ -93,10 +93,7 @@ func (txn *LazyTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 }
 
 func (txn *LazyTxn) init(dom *domain.Domain) {
-	txn.recorder = &txninfo.Recorder
-	if dom != nil && dom.TrxHistoryRecorder() != nil {
-		txn.recorder = dom.TrxHistoryRecorder()
-	}
+	txn.recorder = dom.TrxHistoryRecorder()
 }
 
 // call this under lock!

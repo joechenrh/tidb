@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
@@ -37,10 +38,10 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
@@ -78,14 +79,7 @@ type thinRuntime struct {
 	ddlActiveOps    atomic.Int64
 	ddlLastUsed     atomic.Int64
 
-	ksMemTracker        *memory.Tracker
-	ksQuerySem          chan struct{}
-	ksHeavyQuerySem     chan struct{}
-	globalHeavyQuerySem chan struct{}
-	ksTotalQueries      atomic.Int64
-	ksHeavyQueries      atomic.Int64
-	ksActiveQueries     atomic.Int64
-	ksRejectedQueries   atomic.Int64
+	queryGuard QueryGuard
 
 	statsMu          sync.Mutex
 	statsAttempted   map[int64]time.Time
@@ -110,26 +104,26 @@ func (do *Domain) initThinDiagnostics() {
 		time.Duration(cfg.TrxSummary.TransactionIDDigestMinDuration)*time.Millisecond)
 }
 
-// StmtSummary returns the tenant's in-memory summary, or nil for a regular domain.
+// StmtSummary returns the tenant's in-memory summary, or the process global for a regular domain.
 func (do *Domain) StmtSummary() *stmtsummary.StmtSummaryMap {
 	if !do.IsThinMode() {
-		return nil
+		return stmtsummary.StmtSummaryByDigestMap
 	}
 	return do.thin.stmtSummary
 }
 
-// DeadlockHistory returns the tenant's deadlocks, or nil for a regular domain.
+// DeadlockHistory returns the tenant's deadlocks, or the process global for a regular domain.
 func (do *Domain) DeadlockHistory() *deadlockhistory.DeadlockHistory {
 	if !do.IsThinMode() {
-		return nil
+		return deadlockhistory.GlobalDeadlockHistory
 	}
 	return do.thin.deadlockHistory
 }
 
-// TrxHistoryRecorder returns the tenant's transaction recorder, or nil for a regular domain.
+// TrxHistoryRecorder returns the tenant's transaction recorder, or the process global for a regular domain.
 func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder {
 	if !do.IsThinMode() {
-		return nil
+		return &txninfo.Recorder
 	}
 	return do.thin.trxHistoryRecorder
 }
@@ -143,10 +137,8 @@ func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder {
 // Every pod serving the keyspace must acknowledge schema changes and maintain
 // its server registration. Lazy DDL defers only workers and owner election
 // until the first AcquireThinDDL.
-func (do *Domain) StartThin(runDDL, lazyDDL bool, globalHeavyQuerySem chan struct{}) error {
-	do.thin.globalHeavyQuerySem = globalHeavyQuerySem
-	do.initThinGuardrails()
-
+func (do *Domain) StartThin(runDDL, lazyDDL bool, guard QueryGuard) error {
+	do.thin.queryGuard = guard
 	do.thin.ddlRunEnabled = runDDL
 	if runDDL && !lazyDDL {
 		release, err := do.AcquireThinDDL()
@@ -171,24 +163,6 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool, globalHeavyQuerySem chan struc
 	return nil
 }
 
-func (do *Domain) initThinGuardrails() {
-	mk := config.GetGlobalConfig().MultiKeyspace
-	if mk.PerKeyspaceMemQuotaMB > 0 {
-		quotaBytes := mk.PerKeyspaceMemQuotaMB << 20
-		tracker := memory.NewTracker(memory.LabelForSession, quotaBytes)
-		tracker.SetActionOnExceed(&keyspaceMemExceedAction{keyspace: do.store.GetKeyspace()})
-		do.thin.ksMemTracker = tracker
-	}
-	if mk.PerKeyspaceMaxConcurrency > 0 {
-		// Reserve dedicated fast-query headroom above the heavy-query cap so
-		// analytical JOINs/aggregations within a tenant cannot starve that same
-		// tenant's fast primary-key point lookups or SHOW statements.
-		fastReserve := max(2, mk.PerKeyspaceMaxConcurrency)
-		do.thin.ksHeavyQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency)
-		do.thin.ksQuerySem = make(chan struct{}, mk.PerKeyspaceMaxConcurrency+fastReserve)
-	}
-}
-
 // IsThinMode reports whether this Domain is running as a lightweight co-hosted
 // keyspace runtime inside a multi-keyspace TiDB pool.
 func (do *Domain) IsThinMode() bool {
@@ -204,66 +178,34 @@ func (do *Domain) KeyspaceVars() *vardef.KeyspaceVars {
 	return vardef.DefaultKeyspaceVars()
 }
 
-// KeyspaceMemTracker returns the aggregate per-keyspace root memory tracker in
-// thin multi-keyspace mode, or nil when per-keyspace memory limiting is disabled.
-func (do *Domain) KeyspaceMemTracker() *memory.Tracker {
+// QueryGuard provides optional tenant memory tracking and query admission.
+type QueryGuard interface {
+	MemTracker() *memory.Tracker
+	Admit(context.Context, ast.StmtNode, *variable.SessionVars) (QuerySlot, error)
+}
+
+// QuerySlot holds admission until release. Release must be idempotent.
+// Detached cursors acquire capacity separately for each fetch.
+type QuerySlot interface {
+	Release()
+	WrapDetached(sqlexec.RecordSet) sqlexec.RecordSet
+	WrapPointGet(PointGetResult) PointGetResult
+}
+
+// PointGetResult preserves the executor hooks used on the point-get fast path.
+type PointGetResult interface {
+	sqlexec.DetachableRecordSet
+	Finish() error
+	OnFetchReturned()
+	GetExecutor4Test() any
+}
+
+// QueryGuard returns nil when the domain has no tenant admission policy.
+func (do *Domain) QueryGuard() QueryGuard {
 	if !do.IsThinMode() {
 		return nil
 	}
-	return do.thin.ksMemTracker
-}
-
-// AcquireThinQuerySlot limits heavy queries per keyspace and across the pool.
-// Fast queries only compete for the keyspace's total query slots.
-func (do *Domain) AcquireThinQuerySlot(ctx context.Context, heavy bool) (func(), error) {
-	if !do.IsThinMode() {
-		return nil, nil
-	}
-	do.thin.ksTotalQueries.Add(1)
-	if heavy {
-		do.thin.ksHeavyQueries.Add(1)
-	}
-	if do.thin.ksQuerySem == nil && (!heavy || do.thin.globalHeavyQuerySem == nil) {
-		return nil, nil
-	}
-
-	// Wait for heavy capacity before consuming any fast-query headroom.
-	sems := [3]chan struct{}{do.thin.ksQuerySem}
-	if heavy {
-		sems = [3]chan struct{}{do.thin.ksHeavyQuerySem, do.thin.globalHeavyQuerySem, do.thin.ksQuerySem}
-	}
-	release := func(n int) {
-		for i := n - 1; i >= 0; i-- {
-			if sems[i] != nil {
-				<-sems[i]
-			}
-		}
-	}
-	for i, sem := range sems {
-		if sem == nil {
-			continue
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			release(i)
-			do.thin.ksRejectedQueries.Add(1)
-			return nil, ctx.Err()
-		}
-	}
-	do.thin.ksActiveQueries.Add(1)
-	return sync.OnceFunc(func() {
-		do.thin.ksActiveQueries.Add(-1)
-		release(len(sems))
-	}), nil
-}
-
-// ThinQueryTotals counts query attempts, including rejected queries.
-func (do *Domain) ThinQueryTotals() (totalQueries, heavyQueries int64) {
-	if !do.IsThinMode() {
-		return 0, 0
-	}
-	return do.thin.ksTotalQueries.Load(), do.thin.ksHeavyQueries.Load()
+	return do.thin.queryGuard
 }
 
 // ThinISV2Stats reports ISv2 cache usage and indexed table versions.
@@ -272,20 +214,6 @@ func (do *Domain) ThinISV2Stats() (bytes uint64, cachedTables, totalTables int) 
 		return 0, 0, 0
 	}
 	return do.infoCache.Data.CacheStats()
-}
-
-// ThinMetrics returns lightweight per-keyspace observability counters for
-// /multi-keyspace/status.
-func (do *Domain) ThinMetrics() (activeQueries, rejectedQueries, memConsumed int64) {
-	if !do.IsThinMode() {
-		return 0, 0, 0
-	}
-	activeQueries = do.thin.ksActiveQueries.Load()
-	rejectedQueries = do.thin.ksRejectedQueries.Load()
-	if do.thin.ksMemTracker != nil {
-		memConsumed = do.thin.ksMemTracker.BytesConsumed()
-	}
-	return activeQueries, rejectedQueries, memConsumed
 }
 
 // AcquireThinDDL lazily activates (or wakes from idle sleep) the keyspace's DDL
@@ -733,26 +661,6 @@ func (do *Domain) LoadStatsThin(ctx context.Context) error {
 		do.ddl.RegisterStatsHandle(statsHandle)
 	}
 	return nil
-}
-
-// keyspaceMemExceedAction cancels only the allocating query goroutine when a
-// tenant's aggregate memory across concurrent queries exceeds
-// multi-keyspace.per-keyspace-mem-quota-mb.
-type keyspaceMemExceedAction struct {
-	memory.BaseOOMAction
-	keyspace string
-}
-
-func (a *keyspaceMemExceedAction) Action(t *memory.Tracker) {
-	logutil.BgLogger().Warn("keyspace aggregate memory quota exceeded",
-		zap.String("keyspace", a.keyspace),
-		zap.Int64("consumed", t.BytesConsumed()),
-		zap.Int64("limit", t.GetBytesLimit()))
-	panic(exeerrors.ErrMemoryExceedForInstance.GenWithStackByArgs(t.SessionID.Load()))
-}
-
-func (*keyspaceMemExceedAction) GetPriority() int64 {
-	return memory.DefPanicPriority
 }
 
 // thinGlobalVarAccessor serves read-only global sysvar lookups for

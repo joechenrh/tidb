@@ -352,7 +352,7 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 	}
 
 	ksBytes := kv.KeyspaceBytes(sctx.GetStore())
-	history := deadlockHistory(sctx)
+	history := domain.GetDomain(sctx).DeadlockHistory()
 	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
 		if req == nil {
 			return nil
@@ -385,13 +385,6 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 		lockCtx.InitCheckExistence(numKeys)
 	}
 	return lockCtx, nil
-}
-
-func deadlockHistory(sctx sessionctx.Context) *deadlockhistory.DeadlockHistory {
-	if dom := domain.GetDomain(sctx); dom != nil && dom.DeadlockHistory() != nil {
-		return dom.DeadlockHistory()
-	}
-	return deadlockhistory.GlobalDeadlockHistory
 }
 
 // doLockKeys is the main entry for pessimistic lock keys
@@ -1050,8 +1043,8 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc.InitMemTracker(memory.LabelForSQLText, -1)
 	}
 	sessDom := domain.GetDomain(ctx)
-	if !isAnalyze && !vars.InRestrictedSQL && sessDom != nil {
-		if ksTracker := sessDom.KeyspaceMemTracker(); ksTracker != nil {
+	if guard := sessDom.QueryGuard(); !isAnalyze && !vars.InRestrictedSQL && guard != nil {
+		if ksTracker := guard.MemTracker(); ksTracker != nil {
 			vars.MemTracker.AttachTo(ksTracker)
 		}
 	}

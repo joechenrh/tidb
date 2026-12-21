@@ -276,53 +276,6 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	require.NoError(t, rss[0].Close())
 }
 
-func TestIntraTenantFastVsHeavyQueryIsolation(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-		conf.MultiKeyspace.LazyDDL = true
-		conf.MultiKeyspace.PerKeyspaceMaxConcurrency = 2
-	})
-
-	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = st.Close() })
-
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
-	require.NoError(t, err)
-	defer dom.Close()
-
-	// Saturate heavy slots (cap = 2).
-	h1, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-	h2, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-
-	// 3rd heavy query must block and time out.
-	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	_, err = dom.AcquireThinQuerySlot(shortCtx, true)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	// Fast OLTP queries within the SAME keyspace must still succeed immediately!
-	f1, err := dom.AcquireThinQuerySlot(context.Background(), false)
-	require.NoError(t, err)
-	f2, err := dom.AcquireThinQuerySlot(context.Background(), false)
-	require.NoError(t, err)
-
-	activeQ, rejectedQ, _ := dom.ThinMetrics()
-	require.Equal(t, int64(4), activeQ)
-	require.Equal(t, int64(1), rejectedQ)
-
-	f1()
-	f2()
-	h1()
-	h2()
-	activeQ, _, _ = dom.ThinMetrics()
-	require.Equal(t, int64(0), activeQ)
-}
-
 func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()

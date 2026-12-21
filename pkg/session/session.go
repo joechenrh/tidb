@@ -2530,19 +2530,12 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	var (
 		stmt                                    *executor.ExecStmt
 		publishStatementRUOutcomeOnNormalReturn bool
-		querySlot                               *thinQuerySlot
+		querySlot                               domain.QuerySlot
 	)
-	if !s.sessionVars.InRestrictedSQL {
-		if dom := domain.GetDomain(s); dom != nil && dom.IsThinMode() {
-			if guard, heavy := classifyThinQuery(stmtNode, s.sessionVars); guard {
-				release, err := dom.AcquireThinQuerySlot(ctx, heavy)
-				if err != nil {
-					return nil, err
-				}
-				if release != nil {
-					querySlot = &thinQuerySlot{dom: dom, heavy: heavy, releaseFn: release}
-				}
-			}
+	if guard := domain.GetDomain(s).QueryGuard(); guard != nil {
+		querySlot, err = guard.Admit(ctx, stmtNode, s.sessionVars)
+		if err != nil {
+			return nil, err
 		}
 	}
 	// This is deliberately the first defer: once Compile publishes a nonnil
@@ -2551,8 +2544,8 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	// published here, after all of those paths have completed normally.
 	defer func() {
 		r := recover()
-		if r != nil || err != nil || recordSet == nil {
-			querySlot.release()
+		if querySlot != nil && (r != nil || err != nil || recordSet == nil) {
+			querySlot.Release()
 		}
 		if stmt == nil {
 			if r != nil {
@@ -2564,7 +2557,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 			stmt.RecordStatementRUFinalOutcome(false)
 			// Finish the unclaimed PointGet executor without reporting a successful Close.
 			if stmt.PsStmt != nil && recordSet != nil {
-				terror.Log(recordSet.(pointGetResult).Finish())
+				terror.Log(recordSet.(domain.PointGetResult).Finish())
 			}
 			panic(r)
 		}
@@ -2848,7 +2841,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		if pointErr != nil {
 			recordSet, err = nil, pointErr
 		} else if querySlot != nil {
-			recordSet = &thinPointGetResult{pointGetResult: rs, slot: querySlot}
+			recordSet = querySlot.WrapPointGet(rs)
 		} else {
 			recordSet = rs
 		}
@@ -3104,7 +3097,7 @@ func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte
 }
 
 // runStmt executes the sqlexec.Statement and commit or rollback the current transaction.
-func runStmt(ctx context.Context, se *session, s sqlexec.Statement, querySlot *thinQuerySlot) (rs sqlexec.RecordSet, err error) {
+func runStmt(ctx context.Context, se *session, s sqlexec.Statement, querySlot domain.QuerySlot) (rs sqlexec.RecordSet, err error) {
 	failpoint.Inject("assertTxnManagerInRunStmt", func() {
 		sessiontxn.RecordAssert(se, "assertTxnManagerInRunStmt", true)
 		if stmt, ok := s.(*executor.ExecStmt); ok {
@@ -3276,7 +3269,7 @@ const ExecStmtVarKey ExecStmtVarKeyType = 0
 // RecordSet, so this struct exists and RecordSet.Close() is overridden to handle that.
 type execStmtResult struct {
 	sqlexec.RecordSet
-	querySlot *thinQuerySlot
+	querySlot domain.QuerySlot
 	se        *session
 	sql       sqlexec.Statement
 	once      sync.Once
@@ -3307,7 +3300,9 @@ func (rs *execStmtResult) Close() error {
 	if rs.closed {
 		return nil
 	}
-	defer rs.querySlot.release()
+	if rs.querySlot != nil {
+		defer rs.querySlot.Release()
+	}
 	err1 := rs.Finish()
 	err2 := rs.RecordSet.Close()
 	rs.closed = true
@@ -3338,7 +3333,9 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 		return nil, ok, err
 	}
 	// Once detached, the server no longer closes the original result, even on error.
-	defer rs.querySlot.release()
+	if rs.querySlot != nil {
+		defer rs.querySlot.Release()
+	}
 	cursorHandle := rs.se.GetCursorTracker().NewCursor(
 		cursor.State{StartTS: rs.se.GetSessionVars().TxnCtx.StartTS},
 	)
@@ -3356,7 +3353,10 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 		return nil, true, err
 	}
 
-	return rs.querySlot.wrapDetached(crs), true, nil
+	if rs.querySlot != nil {
+		return rs.querySlot.WrapDetached(crs), true, nil
+	}
+	return crs, true, nil
 }
 
 // GetExecutor4Test exports the internal executor for test purpose.

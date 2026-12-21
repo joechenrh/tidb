@@ -232,6 +232,7 @@ go_test(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/intest",
+        "//pkg/util/memory",
         "//pkg/util/metricsutil",
         "//pkg/util/plancodec",
         "//pkg/util/replayer",

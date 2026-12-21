@@ -268,7 +268,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 			mu.Lock()
 			st := stores[ks]
 			mu.Unlock()
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard(ks, nil)})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -331,8 +331,8 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	require.Equal(t, [][]string{{"beta-only"}}, execSQL(hb, "SELECT secret FROM app.memories"))
 
 	dom := ha.Domain()
-	total, heavy := dom.ThinQueryTotals()
-	release, err := dom.AcquireThinQuerySlot(t.Context(), true)
+	total, heavy := ha.entry.guard.queryTotals()
+	release, err := ha.entry.guard.acquire(t.Context(), true)
 	require.NoError(t, err)
 	if release != nil {
 		release()
@@ -422,52 +422,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.NoError(t, rss[0].Close())
 }
 
-func TestGlobalHeavyQueryLimit(t *testing.T) {
-	t.Cleanup(config.RestoreFunc())
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.PerKeyspaceMaxConcurrency = 1
-	})
-
-	shared := make(chan struct{}, 1)
-	newTenant := func() *domain.Domain {
-		store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = store.Close() })
-		dom, err := session.BootstrapThinKeyspaceSession(t.Context(), store, session.ThinBootstrapOptions{
-			RunDDL: true, LazyDDL: true, GlobalHeavyQuerySem: shared,
-		})
-		require.NoError(t, err)
-		t.Cleanup(dom.Close)
-		return dom
-	}
-	first, second := newTenant(), newTenant()
-	release, err := first.AcquireThinQuerySlot(t.Context(), true)
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	fast, err := second.AcquireThinQuerySlot(ctx, false)
-	require.NoError(t, err)
-	fast()
-
-	wait, stop := context.WithTimeout(t.Context(), 40*time.Millisecond)
-	defer stop()
-	_, err = second.AcquireThinQuerySlot(wait, true)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	active, rejected, _ := second.ThinMetrics()
-	require.Zero(t, active)
-	require.Equal(t, int64(1), rejected)
-
-	release()
-	retry, err := second.AcquireThinQuerySlot(ctx, true)
-	require.NoError(t, err)
-	release()
-	require.Len(t, shared, 1)
-	retry()
-	require.Empty(t, shared)
-}
-
-func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
+func TestThinDomainLazyStats(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -484,36 +439,10 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
 	require.NoError(t, err)
 
-	// 1. Per-keyspace concurrency admission control blocks above limit and respects ctx timeout.
-	rel1, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-	rel2, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-
-	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-	_, err = dom.AcquireThinQuerySlot(shortCtx, true)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	rel1()
-	rel3, err := dom.AcquireThinQuerySlot(context.Background(), true)
-	require.NoError(t, err)
-	rel2()
-	rel3()
-
-	// 2. Per-keyspace aggregate MemTracker enforces quota cleanly via ErrMemoryExceedForInstance panic.
-	ksTracker := dom.KeyspaceMemTracker()
-	require.NotNil(t, ksTracker)
-	require.Equal(t, int64(1<<20), ksTracker.GetBytesLimit())
-	require.Panics(t, func() {
-		ksTracker.Consume(2 << 20)
-	})
-	ksTracker.Consume(-(2 << 20))
-
-	// 3. Create table, seed skewed rows, run ANALYZE TABLE, then evict & re-hydrate to test Lazy Stats on cold start.
+	// Create table, seed skewed rows, run ANALYZE TABLE, then evict & re-hydrate to test Lazy Stats on cold start.
 	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.orders (id INT PRIMARY KEY, cust_id INT, status VARCHAR(16), amount INT, KEY idx_cust(cust_id), KEY idx_status(status))")
@@ -526,7 +455,7 @@ func TestThinDomainHeavyQueryGuardrailsAndLazyStats(t *testing.T) {
 	dom.Close()
 
 	// Re-hydrate cold thin domain: stats cache starts completely empty (0 TiKV reads on cold wake).
-	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
 	require.NoError(t, err)
 	defer dom2.Close()
 

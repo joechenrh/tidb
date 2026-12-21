@@ -79,13 +79,6 @@ func (*dummyRetriever) retrieve(_ context.Context, _ sessionctx.Context) ([][]ty
 	return nil, nil
 }
 
-func stmtSummaryMap(sctx sessionctx.Context) *stmtsummary.StmtSummaryMap {
-	if dom := domain.GetDomain(sctx); dom != nil && dom.StmtSummary() != nil {
-		return dom.StmtSummary()
-	}
-	return stmtsummary.StmtSummaryByDigestMap
-}
-
 // stmtSummaryRetriever is used to retrieve statements summary.
 type stmtSummaryRetriever struct {
 	table   *model.TableInfo
@@ -134,7 +127,7 @@ func (e *stmtSummaryRetriever) initEvictedRowsReader(sctx sessionctx.Context) (*
 		return nil, err
 	}
 
-	rows := stmtSummaryMap(sctx).ToEvictedCountDatum()
+	rows := domain.GetDomain(sctx).StmtSummary().ToEvictedCountDatum()
 	if !isClusterTable(e.table.Name.O) {
 		// rows are full-columned, so we need to adjust them to the required columns.
 		return newSimpleRowsReader(adjustColumns(rows, e.columns, e.table)), nil
@@ -160,7 +153,7 @@ func (e *stmtSummaryRetriever) initSummaryRowsReader(sctx sessionctx.Context) (*
 		return nil, err
 	}
 
-	reader := stmtsummary.NewStmtSummaryReaderForMap(stmtSummaryMap(sctx), user, priv, columns, instanceAddr, tz)
+	reader := stmtsummary.NewStmtSummaryReaderForMap(domain.GetDomain(sctx).StmtSummary(), user, priv, columns, instanceAddr, tz)
 	if e.digests != nil {
 		// set checker to filter out statements not matching the given digests
 		checker := stmtsummary.NewStmtSummaryChecker(e.digests)

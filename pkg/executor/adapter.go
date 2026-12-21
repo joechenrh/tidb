@@ -2381,7 +2381,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 		enabled = summary.Enabled() && (!isInternalSQL || summary.EnableInternalQuery())
 		addStatement = summary.Add
 	} else {
-		summary := stmtSummaryMap(a.Ctx)
+		summary := domain.GetDomain(a.Ctx).StmtSummary()
 		enabled = summary.Enabled() && (!isInternalSQL || summary.EnabledInternal())
 		addStatement = summary.AddStatement
 	}

@@ -25,16 +25,13 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	pd "github.com/tikv/pd/client"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -43,10 +40,10 @@ import (
 
 // ThinBootstrapOptions supplies the services owned by a tenant runtime.
 type ThinBootstrapOptions struct {
-	GlobalHeavyQuerySem chan struct{}
-	RunDDL              bool
-	LazyDDL             bool
-	ExtWorkloadMgr      extworkload.Manager
+	QueryGuard     domain.QueryGuard
+	RunDDL         bool
+	LazyDDL        bool
+	ExtWorkloadMgr extworkload.Manager
 	// NewEtcdClients supplies a fresh namespaced and unprefixed pair for each
 	// bootstrap or runtime domain, including retries after a failed Init.
 	NewEtcdClients    func(kv.Storage) (*clientv3.Client, *clientv3.Client, error)
@@ -113,7 +110,7 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		return nil, err
 	}
 
-	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL, opts.GlobalHeavyQuerySem); err != nil {
+	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL, opts.QueryGuard); err != nil {
 		return nil, err
 	}
 
@@ -180,185 +177,6 @@ func detachExternalWorkloadManager(dom *domain.Domain, mgr extworkload.Manager) 
 	if err := mgr.Close(); err != nil {
 		logutil.BgLogger().Warn("failed to close detached external workload manager", zap.Error(err))
 	}
-}
-
-// classifyThinQuery classifies a user SQL statement for per-keyspace
-// concurrency admission:
-//   - guard=false: transaction/session lifecycle statements and DDL bypass limiting.
-//     DDL can wait for MDL held by a transaction that needs another query slot.
-//   - guard=true, heavy=false: fast single-table OLTP lookups, SHOW, EXPLAIN,
-//     and simple DML use reserved fast slots so heavy analytical queries within
-//     the same tenant cannot starve its own online point queries.
-//   - guard=true, heavy=true: joins, aggregations, sorting, unions, subqueries,
-//     and batch operations compete for the bounded heavy-query semaphore.
-func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard bool, heavy bool) {
-	if exec, ok := stmtNode.(*ast.ExecuteStmt); ok {
-		// Binary execution carries the prepared statement directly. SQL EXECUTE may only have its name.
-		prepared := exec.PrepStmt
-		if prepared == nil && exec.Name != "" && vars != nil {
-			var err error
-			prepared, err = vars.GetPreparedStmtByName(exec.Name)
-			if err != nil {
-				return true, true
-			}
-		}
-		if plan, ok := prepared.(*plannercore.PlanCacheStmt); ok && plan != nil && plan.PreparedAst != nil && plan.PreparedAst.Stmt != nil {
-			stmtNode = plan.PreparedAst.Stmt
-		}
-	}
-	switch st := stmtNode.(type) {
-	case ast.DDLNode, *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SetStmt, *ast.UseStmt, *ast.DeallocateStmt, *ast.KillStmt, *ast.PrepareStmt:
-		return false, false
-	case *ast.ShowStmt, *ast.ExplainStmt:
-		return true, false
-	case *ast.SelectStmt:
-		if st.Limit != nil {
-			count, ok := st.Limit.Count.(ast.ValueExpr)
-			if !ok {
-				return true, true
-			}
-			n, ok := count.GetValue().(uint64)
-			if !ok || n > 1000 {
-				return true, true
-			}
-		}
-		if st.With != nil || containsSubqueryOrAgg(st) {
-			return true, true
-		}
-		if st.From == nil || st.From.TableRefs == nil {
-			return true, false
-		}
-		if st.From.TableRefs.Right != nil || st.GroupBy != nil || st.Having != nil || st.OrderBy != nil || st.Distinct || len(st.WindowSpecs) > 0 {
-			return true, true
-		}
-		if st.Where == nil && st.Limit == nil {
-			return true, true
-		}
-		if ts, ok := st.From.TableRefs.Left.(*ast.TableSource); ok {
-			tn, isTable := ts.Source.(*ast.TableName)
-			if !isTable || tn.TableSample != nil {
-				return true, true
-			}
-		}
-		return true, false
-	case *ast.InsertStmt:
-		return true, st.Select != nil || len(st.Lists) > 100
-	case *ast.UpdateStmt:
-		if st.MultipleTable || st.Order != nil {
-			return true, true
-		}
-		if st.Where == nil || containsSubquery(st.Where) {
-			return true, true
-		}
-		return true, false
-	case *ast.DeleteStmt:
-		if st.IsMultiTable || st.Order != nil {
-			return true, true
-		}
-		if st.Where == nil || containsSubquery(st.Where) {
-			return true, true
-		}
-		return true, false
-	default:
-		return true, true
-	}
-}
-
-type subqueryFinder struct {
-	found    bool
-	checkAgg bool
-}
-
-func (f *subqueryFinder) Enter(n ast.Node) (ast.Node, bool) {
-	switch n.(type) {
-	case *ast.SubqueryExpr:
-		f.found = true
-		return n, true
-	case *ast.AggregateFuncExpr, *ast.WindowFuncExpr:
-		if f.checkAgg {
-			f.found = true
-			return n, true
-		}
-	}
-	return n, f.found
-}
-
-func (f *subqueryFinder) Leave(n ast.Node) (ast.Node, bool) {
-	return n, !f.found
-}
-
-func containsSubquery(expr ast.ExprNode) bool {
-	var f subqueryFinder
-	expr.Accept(&f)
-	return f.found
-}
-
-func containsSubqueryOrAgg(node ast.Node) bool {
-	f := subqueryFinder{checkAgg: true}
-	node.Accept(&f)
-	return f.found
-}
-
-// A detached cursor retains the admission policy but owns no slot between fetches.
-type thinQuerySlot struct {
-	dom       *domain.Domain
-	heavy     bool
-	releaseFn func()
-}
-
-func (s *thinQuerySlot) release() {
-	if s != nil {
-		s.releaseFn()
-	}
-}
-
-func (s *thinQuerySlot) wrapDetached(rs sqlexec.RecordSet) sqlexec.RecordSet {
-	if s == nil {
-		return rs
-	}
-	return &admittedCursorRecordSet{RecordSet: rs, dom: s.dom, heavy: s.heavy}
-}
-
-type admittedCursorRecordSet struct {
-	sqlexec.RecordSet
-	dom   *domain.Domain
-	heavy bool
-}
-
-func (r *admittedCursorRecordSet) Next(ctx context.Context, req *chunk.Chunk) error {
-	release, err := r.dom.AcquireThinQuerySlot(ctx, r.heavy)
-	if err != nil {
-		return err
-	}
-	defer release()
-	return r.RecordSet.Next(ctx, req)
-}
-
-// The point-get fast path returns the executor result directly, bypassing execStmtResult.
-type pointGetResult interface {
-	sqlexec.DetachableRecordSet
-	Finish() error
-	OnFetchReturned()
-	GetExecutor4Test() any
-}
-
-type thinPointGetResult struct {
-	pointGetResult
-	slot *thinQuerySlot
-}
-
-func (r *thinPointGetResult) Close() error {
-	defer r.slot.release()
-	return r.pointGetResult.Close()
-}
-
-func (r *thinPointGetResult) TryDetach() (sqlexec.RecordSet, bool, error) {
-	detached, ok, err := r.pointGetResult.TryDetach()
-	if !ok || err != nil {
-		return detached, ok, err
-	}
-	r.slot.release()
-	return r.slot.wrapDetached(detached), true, nil
 }
 
 // checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted

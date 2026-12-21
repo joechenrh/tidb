@@ -165,6 +165,7 @@ type runtimeEntry struct {
 	mu    sync.RWMutex
 	store kv.Storage
 	dom   *domain.Domain
+	guard *tenantGuard
 }
 
 func newRuntimeEntry(keyspace string, store kv.Storage, dom *domain.Domain) *runtimeEntry {
@@ -418,7 +419,7 @@ func (m *Manager) startOwnerManager(store kv.Storage) error {
 	return ddl.StartOwnerManagerWithEtcdClient(m.ctx, store, cli)
 }
 
-func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*domain.Domain) sessmgr.Manager) (kv.Storage, *domain.Domain, error) {
+func (m *Manager) defaultHydrate(ctx context.Context, ks string, guard *tenantGuard, factory func(*domain.Domain) sessmgr.Manager) (kv.Storage, *domain.Domain, error) {
 	cfg := config.GetGlobalConfig()
 	store, err := m.openStore(cfg, ks)
 	if err != nil {
@@ -433,9 +434,9 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*d
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	opts := session.ThinBootstrapOptions{
 		RunDDL: m.cfg.RunDDL, LazyDDL: m.cfg.LazyDDL,
-		GlobalHeavyQuerySem: m.heavyQuerySem,
-		ExtWorkloadMgr:      extMgr,
-		SessionMgrFactory:   factory,
+		QueryGuard:        guard,
+		ExtWorkloadMgr:    extMgr,
+		SessionMgrFactory: factory,
 	}
 	if m.etcdPool != nil {
 		opts.NewEtcdClients = m.etcdPool.acquire
@@ -602,21 +603,25 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			start := time.Now()
 			var store kv.Storage
 			var dom *domain.Domain
+			var guard *tenantGuard
 			var err error
 			if m.ctx.Err() != nil {
 				err = errManagerClosed
 			} else if m.hydrateFn != nil {
 				store, dom, err = m.hydrateFn(hydrateCtx, keyspaceName)
+				guard, _ = dom.QueryGuard().(*tenantGuard)
 			} else {
 				var factory func(*domain.Domain) sessmgr.Manager
 				if sessionFactory != nil {
 					factory = func(dom *domain.Domain) sessmgr.Manager { return sessionFactory(keyspaceName, dom) }
 				}
-				store, dom, err = m.defaultHydrate(hydrateCtx, keyspaceName, factory)
+				guard = newTenantGuard(keyspaceName, m.heavyQuerySem)
+				store, dom, err = m.defaultHydrate(hydrateCtx, keyspaceName, guard, factory)
 			}
 			var entry *runtimeEntry
 			if err == nil {
 				entry = newRuntimeEntry(keyspaceName, store, dom)
+				entry.guard = guard
 				err = m.initRUInterceptor(hydrateCtx, entry)
 			}
 			cancelHydrate()
@@ -861,8 +866,10 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		dom := e.domain()
 		if dom != nil {
 			st.DDLState = dom.ThinDDLState()
-			st.ActiveQueries, st.RejectedQueries, st.MemConsumedBytes = dom.ThinMetrics()
-			st.TotalQueries, st.HeavyQueries = dom.ThinQueryTotals()
+			if e.guard != nil {
+				st.ActiveQueries, st.RejectedQueries, st.MemConsumedBytes = e.guard.metrics()
+				st.TotalQueries, st.HeavyQueries = e.guard.queryTotals()
+			}
 			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables = dom.ThinISV2Stats()
 		}
 		if rec := m.placements[e.keyspace]; rec != nil {

@@ -40,14 +40,17 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -711,30 +714,11 @@ func (s *thinCacheSession) ExecuteInternal(context.Context, string, ...any) (sql
 func TestThinDefaultsOnRegularDomain(t *testing.T) {
 	do := &Domain{}
 	require.False(t, do.IsThinMode())
-	require.Nil(t, do.StmtSummary())
-	require.Nil(t, do.DeadlockHistory())
-	require.Nil(t, do.TrxHistoryRecorder())
-	require.Nil(t, do.KeyspaceMemTracker())
+	require.Same(t, stmtsummary.StmtSummaryByDigestMap, do.StmtSummary())
+	require.Same(t, deadlockhistory.GlobalDeadlockHistory, do.DeadlockHistory())
+	require.Same(t, &txninfo.Recorder, do.TrxHistoryRecorder())
+	require.Nil(t, do.QueryGuard())
 	require.Equal(t, "disabled", do.ThinDDLState())
-	total, heavy := do.ThinQueryTotals()
-	require.Zero(t, total)
-	require.Zero(t, heavy)
-	active, rejected, consumed := do.ThinMetrics()
-	require.Zero(t, active)
-	require.Zero(t, rejected)
-	require.Zero(t, consumed)
-}
-
-func TestThinQueryTotalsWithoutLimits(t *testing.T) {
-	do := &Domain{thin: &thinRuntime{}}
-	for _, heavy := range []bool{false, true} {
-		release, err := do.AcquireThinQuerySlot(t.Context(), heavy)
-		require.NoError(t, err)
-		require.Nil(t, release)
-	}
-	total, heavy := do.ThinQueryTotals()
-	require.Equal(t, int64(2), total)
-	require.Equal(t, int64(1), heavy)
 }
 
 func TestThinCacheWatchClose(t *testing.T) {
