@@ -1019,7 +1019,7 @@ func TestThinSQLRegressionBugFixes(t *testing.T) {
 	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_uk"))
 	require.Equal(t, "42", mustQuerySingleString(ctx, t, seA, "EXECUTE s_uk"))
 
-	// 5. ANALYZE TABLE preserves allLoaded histograms without EnsureThinTableStatsLoaded clobbering them to allEvicted.
+	// 5. ANALYZE TABLE preserves allLoaded histograms without EnsureTableStatsLoaded clobbering them to allEvicted.
 	mustExecSQL(ctx, t, seA, "CREATE TABLE reg_db.t_int (id INT PRIMARY KEY, v INT)")
 	mustExecSQL(ctx, t, seA, "CREATE TABLE reg_db.t_varchar (id VARCHAR(20) PRIMARY KEY, v INT)")
 	mustExecSQL(ctx, t, seA, "INSERT INTO reg_db.t_int VALUES (1,10),(2,20),(3,30),(100,100),(0,0)")

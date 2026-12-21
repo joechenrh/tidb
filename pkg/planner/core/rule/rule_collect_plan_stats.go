@@ -73,11 +73,11 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 		}
 		tblID2TblInfo[int64(physicalTblID)] = tblInfo
 	})
-	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.IsThinMode() && !plan.SCtx().GetSessionVars().InRestrictedSQL {
+	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.HasOnDemandStatsLoader() && !plan.SCtx().GetSessionVars().InRestrictedSQL {
 		visitedPhysTblIDs.ForEach(func(physicalTblID int) {
-			dom.EnsureThinTableStatsLoaded(context.Background(), int64(physicalTblID))
+			dom.EnsureTableStatsLoaded(context.Background(), int64(physicalTblID))
 			for _, pid := range tid2pids[int64(physicalTblID)] {
-				dom.EnsureThinTableStatsLoaded(context.Background(), pid)
+				dom.EnsureTableStatsLoaded(context.Background(), pid)
 			}
 		})
 	}
@@ -105,11 +105,7 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 	if len(histNeededItems) == 0 {
 		return plan, planChanged, nil
 	}
-	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.IsThinMode() {
-		// Thin domains run no background stats workers, so load missing column and index histograms inline.
-		if !plan.SCtx().GetSessionVars().InRestrictedSQL {
-			dom.EnsureThinStatsItemsLoaded(context.Background(), histNeededItems)
-		}
+	if dom := domain.GetDomain(plan.SCtx()); dom != nil && dom.LoadStatsNeededItems(context.Background(), plan.SCtx().GetSessionVars().InRestrictedSQL, histNeededItems) {
 		return plan, planChanged, nil
 	}
 	if syncLoadEnabled {

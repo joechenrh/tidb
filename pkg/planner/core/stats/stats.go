@@ -76,9 +76,9 @@ func GetStatsTable(ctx base.PlanContext, tblInfo *model.TableInfo, pid int64) *s
 		targetID = tblInfo.ID
 	}
 	statsTbl = statsHandle.GetPhysicalTableStats(targetID, tblInfo)
-	if dom != nil && dom.IsThinMode() && !ctx.GetSessionVars().InRestrictedSQL && targetID > 0 && !tblInfo.IsView() && !tblInfo.IsSequence() &&
-		(statsTbl == nil || statsTbl.Pseudo || !statsTbl.IsInitialized()) {
-		dom.EnsureThinTableStatsLoaded(context.Background(), targetID)
+	if dom != nil && !ctx.GetSessionVars().InRestrictedSQL && !tblInfo.IsView() && !tblInfo.IsSequence() &&
+		(statsTbl == nil || statsTbl.Pseudo || !statsTbl.IsInitialized()) &&
+		dom.EnsureTableStatsLoaded(context.Background(), targetID) {
 		statsTbl = statsHandle.GetPhysicalTableStats(targetID, tblInfo)
 	}
 	intest.Assert(statsTbl.ColAndIdxExistenceMap != nil, "The existence checking map must not be nil.")

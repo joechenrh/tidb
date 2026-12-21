@@ -80,7 +80,7 @@ import (
 )
 
 var (
-	// PreparedStmtCount is exported for test.
+	// PreparedStmtCount tracks prepared statements across all keyspaces for PreparedStmtGauge.
 	PreparedStmtCount int64
 	// enableAdaptiveReplicaRead indicates whether closest adaptive replica read
 	// can be enabled. We forces disable replica read when tidb server in missing
@@ -3048,18 +3048,12 @@ func (s *SessionVars) AddPreparedStmt(stmtID uint32, stmt any) error {
 	if _, exists := s.PreparedStmts[stmtID]; !exists {
 		ksVars := s.GetKeyspaceVars()
 		maxPreparedStmtCount := ksVars.MaxPreparedStmtCountValue.Load()
-		if s.InMultiKSThinMode {
-			ksCount := ksVars.PreparedStmtCount.Add(1)
-			if maxPreparedStmtCount >= 0 && ksCount > maxPreparedStmtCount {
-				ksVars.PreparedStmtCount.Add(-1)
-				return ErrMaxPreparedStmtCountReached.GenWithStackByArgs(maxPreparedStmtCount)
-			}
-		}
-		newPreparedStmtCount := atomic.AddInt64(&PreparedStmtCount, 1)
-		if !s.InMultiKSThinMode && maxPreparedStmtCount >= 0 && newPreparedStmtCount > maxPreparedStmtCount {
-			atomic.AddInt64(&PreparedStmtCount, -1)
+		ksCount := ksVars.PreparedStmtCount.Add(1)
+		if maxPreparedStmtCount >= 0 && ksCount > maxPreparedStmtCount {
+			ksVars.PreparedStmtCount.Add(-1)
 			return ErrMaxPreparedStmtCountReached.GenWithStackByArgs(maxPreparedStmtCount)
 		}
+		newPreparedStmtCount := atomic.AddInt64(&PreparedStmtCount, 1)
 		metrics.PreparedStmtGauge.Set(float64(newPreparedStmtCount))
 	}
 	s.PreparedStmts[stmtID] = stmt
@@ -3073,9 +3067,7 @@ func (s *SessionVars) RemovePreparedStmt(stmtID uint32) {
 		return
 	}
 	delete(s.PreparedStmts, stmtID)
-	if s.InMultiKSThinMode {
-		s.GetKeyspaceVars().PreparedStmtCount.Add(-1)
-	}
+	s.GetKeyspaceVars().PreparedStmtCount.Add(-1)
 	afterMinus := atomic.AddInt64(&PreparedStmtCount, -1)
 	metrics.PreparedStmtGauge.Set(float64(afterMinus))
 }
@@ -3086,9 +3078,7 @@ func (s *SessionVars) WithdrawAllPreparedStmt() {
 	if psCount == 0 {
 		return
 	}
-	if s.InMultiKSThinMode {
-		s.GetKeyspaceVars().PreparedStmtCount.Add(-int64(psCount))
-	}
+	s.GetKeyspaceVars().PreparedStmtCount.Add(-int64(psCount))
 	afterMinus := atomic.AddInt64(&PreparedStmtCount, -int64(psCount))
 	metrics.PreparedStmtGauge.Set(float64(afterMinus))
 }

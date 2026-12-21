@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -208,11 +209,13 @@ func TestPrepareStmtAfterIsolationReadChange(t *testing.T) {
 }
 
 func TestMaxPreparedStmtCount(t *testing.T) {
-	oldVal := atomic.LoadInt64(&variable.PreparedStmtCount)
-	atomic.StoreInt64(&variable.PreparedStmtCount, 0)
-	defer func() {
+	ksVars := vardef.DefaultKeyspaceVars()
+	oldKSCount := ksVars.PreparedStmtCount.Swap(0)
+	oldVal := atomic.SwapInt64(&variable.PreparedStmtCount, 0)
+	t.Cleanup(func() {
+		ksVars.PreparedStmtCount.Store(oldKSCount)
 		atomic.StoreInt64(&variable.PreparedStmtCount, oldVal)
-	}()
+	})
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@global.max_prepared_stmt_count = 2")

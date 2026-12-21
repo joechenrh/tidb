@@ -361,21 +361,23 @@ func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, c
 	}
 }
 
-// EnsureThinTableStatsLoaded performs singleflight on-demand loading of a
-// single table's statistics from mysql.stats_* into the thin keyspace's
-// mapcache when CBO compiles a non-PointGet query against an uncached table.
-// Un-analyzed tables are negatively cached for thinStatsRetryInterval so
-// subsequent queries incur zero TiKV round-trips.
-func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int64) {
-	if !do.IsThinMode() || physicalID <= 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
-		return
+// HasOnDemandStatsLoader reports whether planning can trigger table stats loads.
+func (do *Domain) HasOnDemandStatsLoader() bool {
+	return do.IsThinMode() && config.GetGlobalConfig().MultiKeyspace.LazyStats
+}
+
+// EnsureTableStatsLoaded reports whether the caller ran or waited for a load
+// and should re-read the table stats.
+func (do *Domain) EnsureTableStatsLoaded(ctx context.Context, physicalID int64) bool {
+	if physicalID <= 0 || !do.HasOnDemandStatsLoader() {
+		return false
 	}
 	sh := do.StatsHandle()
 	if sh == nil {
-		return
+		return false
 	}
 	if tbl, ok := sh.Get(physicalID); ok && tbl != nil && !tbl.Pseudo && tbl.IsInitialized() {
-		return
+		return false
 	}
 
 	now := time.Now()
@@ -386,7 +388,7 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 	}
 	if ts, ok := do.thin.statsAttempted[physicalID]; ok && now.Sub(ts) < thinStatsRetryInterval {
 		do.thin.statsMu.Unlock()
-		return
+		return false
 	}
 	if waitCh, inFlight := do.thin.statsLoading[physicalID]; inFlight {
 		do.thin.statsMu.Unlock()
@@ -394,7 +396,7 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 		case <-waitCh:
 		case <-ctx.Done():
 		}
-		return
+		return true
 	}
 	doneCh := make(chan struct{})
 	do.thin.statsLoading[physicalID] = doneCh
@@ -409,7 +411,7 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 	}()
 
 	if tbl, ok := sh.Get(physicalID); ok && tbl != nil && !tbl.Pseudo && tbl.IsInitialized() {
-		return
+		return false
 	}
 
 	loadCtx, cancel := context.WithTimeout(do.ctx, 5*time.Second)
@@ -420,22 +422,24 @@ func (do *Domain) EnsureThinTableStatsLoaded(ctx context.Context, physicalID int
 			zap.Int64("tableID", physicalID),
 			zap.Error(err))
 	}
+	return true
 }
 
-// EnsureThinStatsItemsLoaded synchronously loads missing non-indexed column (or
-// index) histograms on demand without running background SubLoadWorker
-// goroutines. Failed or un-analyzed items are negatively cached for
-// thinStatsRetryInterval so repeated queries incur zero extra TiKV round-trips.
-func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.StatsLoadItem) {
-	if !do.IsThinMode() || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
-		return
+// LoadStatsNeededItems reports whether the planner should skip its usual stats
+// queues. Thin domains have no background workers, even when inline loading is disabled.
+func (do *Domain) LoadStatsNeededItems(ctx context.Context, inRestrictedSQL bool, items []model.StatsLoadItem) bool {
+	if !do.IsThinMode() {
+		return false
+	}
+	if inRestrictedSQL || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
+		return true
 	}
 	if ctx.Err() != nil {
-		return
+		return true
 	}
 	sh := do.StatsHandle()
 	if sh == nil || sh.StatsSyncLoad == nil {
-		return
+		return true
 	}
 
 	// CollectPredicateColumnsPoint runs before DataSource.initStats, so ensure
@@ -448,7 +452,7 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 		}
 		if _, ok := seenTables[item.TableID]; !ok {
 			seenTables[item.TableID] = struct{}{}
-			do.EnsureThinTableStatsLoaded(ctx, item.TableID)
+			do.EnsureTableStatsLoaded(ctx, item.TableID)
 		}
 	}
 
@@ -497,7 +501,7 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 	}
 
 	if len(toLoad) == 0 {
-		return
+		return true
 	}
 	if err := sh.LoadItemsInline(toLoad); err != nil {
 		logutil.BgLogger().Warn("lazy thin column stats load failed",
@@ -513,6 +517,7 @@ func (do *Domain) EnsureThinStatsItemsLoaded(ctx context.Context, items []model.
 		}
 		do.thin.statsMu.Unlock()
 	}
+	return true
 }
 
 // LoadPrivilegeAndSysVarThin initializes privilege handling (when loadPriv is
