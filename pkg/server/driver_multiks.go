@@ -15,85 +15,29 @@
 package server
 
 import (
-	"context"
 	"crypto/tls"
-	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/pingcap/tidb/pkg/domain"
-	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/parser/auth"
-	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
 
-const keyspaceConnectAttr = "keyspace"
-
-// MultiKeyspaceDriver implements IDriver by lazily acquiring a thin keyspace
-// runtime from multiks.Manager for each incoming MySQL connection and releasing
-// it automatically when TiDBContext.Close runs.
-type MultiKeyspaceDriver struct {
-	mgr *multiks.Manager
-}
-
-var _ IDriver = (*MultiKeyspaceDriver)(nil)
-
-// NewMultiKeyspaceDriver creates a new MultiKeyspaceDriver backed by mgr.
-func NewMultiKeyspaceDriver(mgr *multiks.Manager) *MultiKeyspaceDriver {
-	return &MultiKeyspaceDriver{mgr: mgr}
-}
-
-// OpenCtx pins the selected tenant until the connection closes.
-func (d *MultiKeyspaceDriver) OpenCtx(ctx context.Context, connID uint64, capability uint32, collation uint8, _ string, keyspaceName string, tlsState *tls.ConnectionState,
-	extensions *extension.SessionExtensions,
-) (*TiDBContext, error) {
-	handle, err := d.mgr.Acquire(ctx, keyspaceName)
-	if err != nil {
-		return nil, err
-	}
-	se, err := session.CreateSessionWithDomain(handle.Store(), handle.Domain())
-	if err != nil {
-		handle.Release()
-		return nil, err
-	}
-	se.SetSessionManager(handle.Domain().InfoSyncer().GetSessionManager())
-	tc, err := initDriverSessionCtx(se, connID, capability, collation, tlsState, extensions, handle.Release)
-	if err != nil {
-		handle.Release()
-		return nil, err
-	}
-	if tenant := handle.TenantContext(); tenant.ExportID != "" || tenant.ResourceGroup != "" {
-		vars := se.GetSessionVars()
-		vars.PlacementResourceGroup = tenant.EffectiveResourceGroup()
-		vars.SetResourceGroupName(vars.PlacementResourceGroup)
-		vars.StmtCtx.ResourceGroupName = vars.ResourceGroupName
-	}
-	return tc, nil
-}
-
-// ExtractKeyspaceAndUser extracts the target keyspace name and bare username
-// from a MySQL handshake. Explicit connection attribute "keyspace" takes
-// precedence; otherwise the Starter convention "<keyspace>.<user>" is parsed.
-func ExtractKeyspaceAndUser(user string, attrs map[string]string) (keyspaceName string, bareUser string) {
-	if attrs != nil {
-		if ks := strings.TrimSpace(attrs[keyspaceConnectAttr]); ks != "" {
-			if prefix := ks + "."; strings.HasPrefix(user, prefix) && len(user) > len(prefix) {
-				return ks, user[len(prefix):]
-			}
-			return ks, user
-		}
-	}
-	if idx := strings.IndexByte(user, '.'); idx > 0 && idx < len(user)-1 {
-		return user[:idx], user[idx+1:]
-	}
-	return "", user
+// MultiKeyspaceDriver routes MySQL and status traffic to co-hosted keyspaces.
+type MultiKeyspaceDriver interface {
+	IDriver
+	ResolveKeyspace(user string, attrs map[string]string, bound string) (keyspace, bareUser string, err error)
+	RegisterHTTPHandlers(*mux.Router)
+	// ResolveRPCDomain pins an already hydrated domain until release, or returns nil, nil.
+	ResolveRPCDomain(name string, id uint32) (dom *domain.Domain, release func())
+	SetSessionManagerFactory(func(string, *domain.Domain) sessmgr.Manager)
 }
 
 // keyspaceSessionManager wraps *Server to enforce strict per-keyspace isolation

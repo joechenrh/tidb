@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package server_test
+package multiks_test
 
 import (
 	"bytes"
@@ -42,21 +42,37 @@ import (
 )
 
 func TestExtractKeyspaceAndUser(t *testing.T) {
-	ks, user := server.ExtractKeyspaceAndUser("ks_001.root", nil)
+	ks, user := multiks.ExtractKeyspaceAndUser("ks_001.root", nil)
 	require.Equal(t, "ks_001", ks)
 	require.Equal(t, "root", user)
 
-	ks, user = server.ExtractKeyspaceAndUser("root", map[string]string{"keyspace": "ks_002"})
+	ks, user = multiks.ExtractKeyspaceAndUser("root", map[string]string{"keyspace": "ks_002"})
 	require.Equal(t, "ks_002", ks)
 	require.Equal(t, "root", user)
 
-	ks, user = server.ExtractKeyspaceAndUser("ks_002.alice", map[string]string{"keyspace": "ks_002"})
+	ks, user = multiks.ExtractKeyspaceAndUser("ks_002.alice", map[string]string{"keyspace": "ks_002"})
 	require.Equal(t, "ks_002", ks)
 	require.Equal(t, "alice", user)
 
-	ks, user = server.ExtractKeyspaceAndUser("root", nil)
+	ks, user = multiks.ExtractKeyspaceAndUser("root", nil)
 	require.Equal(t, "", ks)
 	require.Equal(t, "root", user)
+}
+
+func TestMultiKeyspaceChangeUser(t *testing.T) {
+	mgr := multiks.NewManager(multiks.Config{MaxActive: 1})
+	t.Cleanup(mgr.Close)
+	driver := multiks.NewDriver(mgr)
+	_, _, err := driver.ResolveKeyspace("root", nil, "")
+	require.ErrorContains(t, err, "keyspace is required")
+	ks, user, err := driver.ResolveKeyspace("alice", nil, "ks")
+	require.NoError(t, err)
+	require.Equal(t, "ks", ks)
+	require.Equal(t, "alice", user)
+	_, _, err = driver.ResolveKeyspace("other.alice", nil, "ks")
+	require.ErrorContains(t, err, "cannot switch keyspace")
+	_, _, err = driver.ResolveKeyspace("ks.alice", map[string]string{"keyspace": "other"}, "ks")
+	require.ErrorContains(t, err, "cannot switch keyspace")
 }
 
 func FuzzExtractKeyspaceAndUser(f *testing.F) {
@@ -74,7 +90,7 @@ func FuzzExtractKeyspaceAndUser(f *testing.F) {
 		if attrKS != "" {
 			attrs = map[string]string{"keyspace": attrKS}
 		}
-		ks, bareUser := server.ExtractKeyspaceAndUser(user, attrs)
+		ks, bareUser := multiks.ExtractKeyspaceAndUser(user, attrs)
 		trimmedAttr := strings.TrimSpace(attrKS)
 		if trimmedAttr != "" {
 			require.Equal(t, trimmedAttr, ks)
@@ -153,7 +169,7 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 
 	server.RunInGoTest = true
 	server.RunInGoTestChan = make(chan struct{})
-	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
+	svr, err := server.NewMultiKeyspaceServer(cfg, multiks.NewDriver(mgr))
 	require.NoError(t, err)
 	go func() {
 		_ = svr.Run(nil)
@@ -308,7 +324,7 @@ func TestMultiKeyspaceSetNormalClosedConnIsolation(t *testing.T) {
 	cfg.Status.ReportStatus = false
 	cfg.MultiKeyspace.Enabled = true
 
-	svr, err := server.NewMultiKeyspaceServer(cfg, server.NewMultiKeyspaceDriver(mgr))
+	svr, err := server.NewMultiKeyspaceServer(cfg, multiks.NewDriver(mgr))
 	require.NoError(t, err)
 	defer svr.Close()
 
@@ -458,7 +474,7 @@ func mysqlHandshakeWithKeyspaceAttr(addr, user, ksAttr string) error {
 
 func TestMultiKeyspaceSessionResourceGroup(t *testing.T) {
 	m, addr := startTestMultiKSServer(t, map[string]uint32{"ks": 0})
-	driver := server.NewMultiKeyspaceDriver(m)
+	driver := multiks.NewDriver(m)
 	tenant := multiks.CloudTenantContext{KeyspaceName: "ks", KeyspaceID: 42}
 	for _, group := range []string{"default", "rg", "export"} {
 		if group == "rg" {

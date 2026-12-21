@@ -294,7 +294,9 @@ func (ts *TiDBStatement) GetRowContainer() *chunk.RowContainer {
 	return ts.rowContainer
 }
 
-func initDriverSessionCtx(
+// NewTiDBContext initializes a driver session and closes it on error.
+// On success, closing the context also runs onClose when provided.
+func NewTiDBContext(
 	se sessionapi.Session,
 	connID uint64,
 	capability uint32,
@@ -333,7 +335,7 @@ func (qd *TiDBDriver) OpenCtx(_ context.Context, connID uint64, capability uint3
 	if err != nil {
 		return nil, err
 	}
-	return initDriverSessionCtx(se, connID, capability, collation, tlsState, extensions, nil)
+	return NewTiDBContext(se, connID, capability, collation, tlsState, extensions, nil)
 }
 
 // GetWarnings implements QueryCtx GetWarnings method.
