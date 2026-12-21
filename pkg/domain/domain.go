@@ -1774,7 +1774,7 @@ func (do *Domain) BindingHandle() bindinfo.BindingHandle {
 // InitBindingHandle create a goroutine loads BindInfo in a loop, it should
 // be called only once in BootstrapSession.
 func (do *Domain) InitBindingHandle() error {
-	err := do.LoadBindingHandle()
+	err := do.LoadBindingHandle(nil)
 	if err != nil || bindinfo.Lease == 0 {
 		return err
 	}
@@ -1790,8 +1790,8 @@ func (do *Domain) InitBindingHandle() error {
 }
 
 // LoadBindingHandle loads existing bindings without starting binding maintenance.
-func (do *Domain) LoadBindingHandle() error {
-	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.IsThinMode())
+func (do *Domain) LoadBindingHandle(cache bindinfo.BindingCache) error {
+	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.IsThinMode(), cache)
 	do.bindHandle.Store(bh)
 	if do.IsThinMode() {
 		do.addCloseHook(bh.Close)
@@ -1822,7 +1822,7 @@ func (do *Domain) ThinStatistics() []variable.Statistics {
 // starts the LoadFromStorageToCache path; unlike InitBindingHandle, it does not
 // start binding ownership, GC, or usage persistence.
 func (do *Domain) LoadBindingLoop() error {
-	if err := do.LoadBindingHandle(); err != nil {
+	if err := do.LoadBindingHandle(nil); err != nil {
 		return err
 	}
 	if bindinfo.Lease == 0 {

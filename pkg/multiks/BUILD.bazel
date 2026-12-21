@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "multiks",
     srcs = [
+        "caches.go",
         "cluster_transport.go",
         "doc.go",
         "driver.go",
@@ -17,6 +18,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/multiks",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/bindinfo",
         "//pkg/config",
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
@@ -28,12 +30,14 @@ go_library(
         "//pkg/kv",
         "//pkg/metaservice",
         "//pkg/metrics",
+        "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/planner/core",
         "//pkg/server",
         "//pkg/session",
         "//pkg/session/sessmgr",
+        "//pkg/sessionctx",
         "//pkg/sessionctx/sessionstates",
         "//pkg/sessionctx/variable",
         "//pkg/store",
@@ -70,6 +74,7 @@ go_test(
     name = "multiks_test",
     timeout = "short",
     srcs = [
+        "caches_test.go",
         "cluster_transport_test.go",
         "driver_test.go",
         "etcd_pool_test.go",
@@ -85,6 +90,7 @@ go_test(
     flaky = True,
     shard_count = 50,
     deps = [
+        "//pkg/bindinfo",
         "//pkg/config",
         "//pkg/config/deploymode",
         "//pkg/config/kerneltype",

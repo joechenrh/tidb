@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -28,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/collate"
@@ -40,6 +42,8 @@ import (
 
 // ThinBootstrapOptions supplies the services owned by a tenant runtime.
 type ThinBootstrapOptions struct {
+	PlanCache      sessionctx.InstancePlanCache
+	BindingCache   bindinfo.BindingCache
 	QueryGuard     domain.QueryGuard
 	RunDDL         bool
 	LazyDDL        bool
@@ -118,17 +122,15 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 	if err = dom.LoadPrivilegeAndSysVarThin(!cfg.Security.SkipGrantTable); err != nil {
 		return nil, err
 	}
-	if err = dom.LoadBindingHandle(); err != nil {
+	if err = dom.LoadBindingHandle(opts.BindingCache); err != nil {
 		return nil, err
 	}
 	if err = dom.LoadStatsThin(ctx); err != nil {
 		return nil, err
 	}
-	if cfg.MultiKeyspace.SharedPlanCacheMB > 0 {
-		hardLimit := cfg.MultiKeyspace.SharedPlanCacheMB << 20
-		softLimit := int64(float64(hardLimit) * 0.8)
-		cache, cleanup := plannercore.NewScopedInstancePlanCache(dom.ThinPlanCachePrefix(), softLimit, hardLimit)
-		dom.SetInstancePlanCacheThin(cache, cleanup)
+	if opts.PlanCache != nil {
+		cache := opts.PlanCache
+		dom.SetInstancePlanCacheThin(cache, func() { cache.Evict(true) })
 	} else {
 		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
 	}

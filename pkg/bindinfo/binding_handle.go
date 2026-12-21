@@ -65,14 +65,14 @@ type bindingHandle struct {
 
 // NewBindingHandle creates a new BindingHandle.
 func NewBindingHandle(sPool util.DestroyableSessionPool) BindingHandle {
-	return NewBindingHandleWithVars(sPool, nil, true)
+	return NewBindingHandleWithVars(sPool, nil, true, nil)
 }
 
 // NewBindingHandleWithVars creates a BindingHandle bound to explicit tenant
 // KeyspaceVars, optionally skipping process-wide Statistics registration in
 // multi-keyspace thin mode.
-func NewBindingHandleWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars, registerGlobalStats bool) BindingHandle {
-	cache := newBindingCacheUpdaterWithVars(sPool, ksVars)
+func NewBindingHandleWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars, registerGlobalStats bool, bindingCache BindingCache) BindingHandle {
+	cache := newBindingCacheUpdaterWithVars(sPool, ksVars, bindingCache)
 	op := newBindingOperator(sPool, cache)
 	auto := newBindingAuto(sPool)
 	h := &bindingHandle{BindingOperator: op, BindingCacheUpdater: cache, BindingPlanEvolution: auto}

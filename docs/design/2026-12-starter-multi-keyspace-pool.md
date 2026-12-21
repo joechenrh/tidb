@@ -200,7 +200,7 @@ Key architectural trade-offs:
 * **LazyStats (`pkg/domain/thin.go`, `pkg/planner/core/stats/`)**: On first CBO compilation of an uncached user table, `EnsureThinTableStatsLoaded` performs singleflight table-stats loading (`sh.InitStats` with a 5 s timeout) and `EnsureThinStatsItemsLoaded` synchronously loads missing column/index histograms inline (`LoadItemsInline`), bypassing global `AsyncLoadHistogramNeededItems`. Un-analyzed tables/items are negatively cached for `thinStatsRetryInterval` (5 m) to avoid repeated TiKV round-trips.
 * **Shared Isolated `CoprCache` and `InstancePlanCache`**:
   * `pkg/store/copr/store.go` and `coprocessor_cache.go`: A single process-wide `coprCache` (`sharedCoprCacheRef`, sized by `SharedCoprCacheMB`) namespaces keys via `coprCacheBuildKeyWithKeyspace(keyspaceID, copReq)` using a 5-byte `[0xFF, keyspaceID_le32]` tag.
-  * `pkg/planner/core/plan_cache_instance.go`: `NewScopedInstancePlanCache` shares a single `sharedMultiKSPlanCache` (`SharedPlanCacheMB`, 1 eviction goroutine when >= 1 keyspace is hydrated, 0 at idle) and tags every entry with `ThinPlanCachePrefix()` (`storeUUID\0keyspaceID\0keyspace\0`) so deleted-and-recreated keyspaces never collide and eviction removes only that keyspace's entries.
+  * In `pkg/multiks/caches.go`, each manager with a positive `SharedPlanCacheMB` owns one plan cache and one eviction worker until shutdown. Each domain uses a `storeUUID\0keyspaceID\0keyspace\0` prefix to isolate keyspace incarnations and evicts its own entries on close.
 
 ### Noisy-Neighbor Guardrails and Intra-Tenant Admission
 
@@ -268,7 +268,7 @@ Code introduced or modified for the multi-keyspace pool follows TiDB's `AGENTS.m
 
 ### Compatibility Checklist
 
-* **SQL Features & Optimizer**: Compatible with partitioned tables, clustered indexes, foreign keys, check constraints, async commit / 1PC, plan cache (`NewScopedInstancePlanCache`), Coprocessor cache, and per-keyspace optimizer bindings (`thinBindingCache`).
+* **SQL Features & Optimizer**: Compatible with partitioned tables, clustered indexes, foreign keys, check constraints, async commit / 1PC, plan cache (`scopedInstancePlanCache`), Coprocessor cache, and per-keyspace optimizer bindings (`thinBindingCache`).
 * **DDL & Metadata**: Full online DDL (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `ADD INDEX`, TTL tables) runs inside hydrated keyspaces with DDL enabled across all switches and lazy worker activation by default.
 * **External Components**: Requires TiKV/PD API v2 (`api-version = 2`), PD `GetGCState` API support, and a shared TSO keyspace group across co-hosted keyspaces; integrates with TiProxy (`connect_attrs["keyspace"]` + `AuthTiDBSessionToken`) and Starter's `extworkload` controller.
 * **Upgrade / Downgrade**: All metadata persists inside each keyspace's standard `mysql.*` system tables and TiKV keyspace meta. Any tenant keyspace can move between Tier-1 pool Pods and Tier-2 single-tenant Starter Pods without schema or storage conversion; legacy keyspaces with `MDL=OFF` or mismatched `new_collation_enabled` are gated to Tier-2 Pods.

@@ -182,13 +182,14 @@ func newTestPodRuntime(
 	extraOpts ...multiks.Option,
 ) *multiks.PodRuntime {
 	t.Helper()
+	var pod *multiks.PodRuntime
 	opts := make([]multiks.Option, 0, 1+len(extraOpts))
 	opts = append(opts, multiks.WithHydrateFunc(func(hCtx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
 		st, err := openStore(ks)
 		if err != nil {
 			return nil, nil, err
 		}
-		dom, err := session.BootstrapThinKeyspaceSession(hCtx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		dom, err := session.BootstrapThinKeyspaceSession(hCtx, st, pod.Manager().BootstrapOptionsForTest(st))
 		if err != nil {
 			_ = st.Close()
 			return nil, nil, err
@@ -196,12 +197,13 @@ func newTestPodRuntime(
 		return st, dom, nil
 	}))
 	opts = append(opts, extraOpts...)
-	pod := multiks.NewPodRuntime(
+	pod = multiks.NewPodRuntime(
 		multiks.Config{
-			IdleTimeout: time.Hour,
-			MaxActive:   16,
-			RunDDL:      true,
-			LazyDDL:     true,
+			SharedPlanCacheMB: config.GetGlobalConfig().MultiKeyspace.SharedPlanCacheMB,
+			IdleTimeout:       time.Hour,
+			MaxActive:         16,
+			RunDDL:            true,
+			LazyDDL:           true,
 		},
 		opts...,
 	)

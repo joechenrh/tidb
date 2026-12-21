@@ -17,19 +17,16 @@ package multiks_test
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/multiks"
 	"github.com/pingcap/tidb/pkg/session"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -208,107 +205,4 @@ func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "ks_202", matched.Keyspace())
 	matched.Release()
-}
-
-func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-	})
-
-	// Create a thin binding cache via Domain or bindinfo with a small 4 KB budget.
-	store, err := mockstore.NewMockStore()
-	require.NoError(t, err)
-	defer func() { _ = store.Close() }()
-
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
-	require.NoError(t, err)
-	defer dom.Close()
-
-	se, err := session.CreateSessionWithDomain(store, dom)
-	require.NoError(t, err)
-	defer se.Close()
-	_, err = se.Execute(context.Background(), "CREATE DATABASE IF NOT EXISTS btest")
-	require.NoError(t, err)
-	_, err = se.Execute(context.Background(), "CREATE TABLE btest.t (id INT PRIMARY KEY, v INT, INDEX idx_v(v))")
-	require.NoError(t, err)
-
-	_, err = se.Execute(context.Background(), "USE btest")
-	require.NoError(t, err)
-
-	prevQuota := vardef.MemQuotaBindingCache.Load()
-	vardef.MemQuotaBindingCache.Store(2048) // 2 KB cap
-	defer vardef.MemQuotaBindingCache.Store(prevQuota)
-
-	bh := dom.BindingHandle()
-	require.NotNil(t, bh)
-	bh.SetMemCapacity(2048)
-
-	for i := 0; i < 40; i++ {
-		extra := strings.Repeat(" + 1", i+1)
-		orig := fmt.Sprintf("SELECT * FROM btest.t WHERE v = 1 AND id > 0%s", extra)
-		bound := fmt.Sprintf("SELECT /*+ USE_INDEX(t, idx_v) */ * FROM btest.t WHERE v = 1 AND id > 0%s", extra)
-		_, err := se.Execute(context.Background(), fmt.Sprintf("CREATE GLOBAL BINDING FOR %s USING %s", orig, bound))
-		require.NoError(t, err)
-	}
-	require.LessOrEqual(t, bh.GetMemUsage(), int64(2048), "thinBindingCache must enforce maxCost memory cap")
-
-	// Shrinking capacity dynamically must also evict existing cached bindings down to the new cap.
-	bh.SetMemCapacity(600)
-	require.LessOrEqual(t, bh.GetMemUsage(), int64(600), "SetMemCapacity must evict cached bindings down to new maxCost")
-}
-
-func TestAuditScopedInstancePlanCacheLimitsAndKeyspaceIncarnations(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-		conf.MultiKeyspace.SharedPlanCacheMB = 16
-	})
-
-	// Incarnation 1 of "sandbox_ks" (KeyspaceID=10) vs Incarnation 2 of "sandbox_ks" (KeyspaceID=11)
-	st1, err := mockstore.NewMockStore(
-		mockstore.WithStoreType(mockstore.MockTiKV),
-		mockstore.WithPath(t.TempDir()),
-		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 10},
-			Name:     "sandbox_ks",
-			State:    keyspacepb.KeyspaceState_ENABLED,
-		}),
-	)
-	require.NoError(t, err)
-	defer func() { _ = st1.Close() }()
-	st2, err := mockstore.NewMockStore(
-		mockstore.WithStoreType(mockstore.MockTiKV),
-		mockstore.WithPath(t.TempDir()),
-		mockstore.WithCurrentKeyspaceMeta(&keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 11},
-			Name:     "sandbox_ks",
-			State:    keyspacepb.KeyspaceState_ENABLED,
-		}),
-	)
-	require.NoError(t, err)
-	defer func() { _ = st2.Close() }()
-
-	dom1, err := session.BootstrapThinKeyspaceSession(context.Background(), st1, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
-	require.NoError(t, err)
-	defer dom1.Close()
-
-	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st2, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
-	require.NoError(t, err)
-	defer dom2.Close()
-
-	pc1 := dom1.GetInstancePlanCache()
-	pc2 := dom2.GetInstancePlanCache()
-	require.NotNil(t, pc1)
-	require.NotNil(t, pc2)
-
-	// Calling SetLimits on one tenant's scoped view must NOT clobber the global shared cache budget!
-	origSoft, origHard := pc2.GetLimits()
-	require.Equal(t, int64(16<<20), origHard)
-	pc1.SetLimits(123, 456)
-	afterSoft, afterHard := pc2.GetLimits()
-	require.Equal(t, origSoft, afterSoft)
-	require.Equal(t, origHard, afterHard, "tenant SetLimits must not overwrite shared plan cache budget")
 }

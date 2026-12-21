@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	kvstore "github.com/pingcap/tidb/pkg/store"
@@ -68,6 +69,7 @@ type Config struct {
 	PerKeyspaceMaxConnections int
 	MaxActive                 int
 	SharedTransport           bool
+	SharedPlanCacheMB         int64
 	RunDDL                    bool
 	LazyDDL                   bool
 }
@@ -94,6 +96,7 @@ func ConfigFromGlobal() Config {
 		PerKeyspaceMaxConnections: mk.PerKeyspaceMaxConnections,
 		MaxActive:                 mk.MaxActiveKeyspaces,
 		SharedTransport:           mk.SharedTransport,
+		SharedPlanCacheMB:         mk.SharedPlanCacheMB,
 		RunDDL:                    mk.RunDDL,
 		LazyDDL:                   mk.LazyDDL,
 	}
@@ -308,6 +311,7 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
 // co-hosted keyspace runtimes.
 type Manager struct {
+	planCache         plannercore.PrefixPlanCache
 	ruDispatcher      *ruDispatcher
 	ruFactory         ruInterceptorFactory
 	cfg               Config
@@ -358,6 +362,9 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 		evicting:      make(map[string]chan struct{}),
 		ctx:           ctx,
 		cancel:        cancel,
+	}
+	if cfg.SharedPlanCacheMB > 0 {
+		m.startPlanCache(cfg.SharedPlanCacheMB << 20)
 	}
 	if cfg.SharedTransport {
 		m.etcdPool = newEtcdPool()
@@ -433,7 +440,10 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, guard *tenantGu
 	}
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	opts := session.ThinBootstrapOptions{
-		RunDDL: m.cfg.RunDDL, LazyDDL: m.cfg.LazyDDL,
+		PlanCache:         m.scopedPlanCache(store),
+		BindingCache:      &thinBindingCache{},
+		RunDDL:            m.cfg.RunDDL,
+		LazyDDL:           m.cfg.LazyDDL,
 		QueryGuard:        guard,
 		ExtWorkloadMgr:    extMgr,
 		SessionMgrFactory: factory,
@@ -1010,6 +1020,9 @@ func (m *Manager) Close() {
 
 	for _, e := range toClose {
 		e.close(m.closeRuntimeFn)
+	}
+	if m.planCache != nil {
+		m.planCache.Evict(true)
 	}
 	if m.etcdPool != nil {
 		m.etcdPool.Close()

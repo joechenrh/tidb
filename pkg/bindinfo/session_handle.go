@@ -114,7 +114,7 @@ func (h *sessionBindingHandle) MatchSessionBinding(sctx sessionctx.Context, noDB
 		}
 		possibleBindings = append(possibleBindings, binding)
 	}
-	matchedBinding, isMatched = crossDBMatchBindings(sctx, tableNames, possibleBindings)
+	matchedBinding, isMatched = CrossDBMatchBindings(sctx, tableNames, possibleBindings)
 	return
 }
 

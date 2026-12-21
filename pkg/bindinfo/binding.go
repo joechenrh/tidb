@@ -92,8 +92,8 @@ func (b *Binding) IsBindingEnabled() bool {
 	return b.Status == StatusEnabled || b.Status == StatusUsing
 }
 
-// size calculates the memory size of a bind info.
-func (b *Binding) size() float64 {
+// Size calculates the memory size of a bind info.
+func (b *Binding) Size() float64 {
 	res := len(b.OriginalSQL) + len(b.Db) + len(b.BindSQL) + len(b.Status) + 2*int(unsafe.Sizeof(b.CreateTime)) + len(b.Charset) + len(b.Collation) + len(b.ID)
 	return float64(res)
 }
@@ -282,7 +282,8 @@ func noDBDigestFromBinding(binding *Binding) (string, error) {
 	return bindingNoDBDigest, nil
 }
 
-func crossDBMatchBindings(sctx sessionctx.Context, tableNames []*ast.TableName, bindings []*Binding) (matchedBinding *Binding, isMatched bool) {
+// CrossDBMatchBindings selects the enabled match with the fewest wildcard schemas.
+func CrossDBMatchBindings(sctx sessionctx.Context, tableNames []*ast.TableName, bindings []*Binding) (matchedBinding *Binding, isMatched bool) {
 	leastWildcards := len(tableNames) + 1
 	enableCrossDBBinding := sctx.GetSessionVars().EnableFuzzyBinding
 	for _, binding := range bindings {

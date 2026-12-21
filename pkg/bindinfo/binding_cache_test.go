@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -105,7 +104,7 @@ func TestDuplicatedBinding(t *testing.T) {
 
 func TestBindCache(t *testing.T) {
 	binding := &Binding{BindSQL: "SELECT * FROM t1"}
-	kvSize := int(binding.size())
+	kvSize := int(binding.Size())
 	bindCache := newBindingCache(context.Background(), int64(kvSize*3)-1).(*bindingCache)
 	defer bindCache.Close()
 
@@ -139,7 +138,7 @@ func TestBindingCacheEvictLog(t *testing.T) {
 
 	largeBinding := &Binding{BindSQL: fmt.Sprintf("SELECT * FROM t1 WHERE c = '%v'", strings.Repeat("a", 200))}
 	binding := &Binding{BindSQL: "SELECT * FROM t1"}
-	bindingCache := newBindingCache(ctx, int64(binding.size())*3-1).(*bindingCache)
+	bindingCache := newBindingCache(ctx, int64(binding.Size())*3-1).(*bindingCache)
 	defer bindingCache.Close()
 
 	bindingCache.SetBinding("0", largeBinding)
@@ -153,7 +152,7 @@ func TestBindingCacheEvictLog(t *testing.T) {
 	bindingCache.SetBinding("1", binding)
 	bindingCache.SetBinding("1", binding)
 	require.Equal(t, bindingCache.Size(), 1)
-	require.Equal(t, bindingCache.GetMemUsage(), int64(binding.size()))
+	require.Equal(t, bindingCache.GetMemUsage(), int64(binding.Size()))
 	require.Equal(t, callbackCnt, 0) // duplicated binding should not trigger eviction
 
 	bindingCache.SetBinding("2", binding) // insert the second binding
@@ -279,32 +278,6 @@ func TestMatchSQLBindingSkipsInsertValues(t *testing.T) {
 		require.Nil(t, info.TableNames, sql)
 	}
 	require.Zero(t, getBindingHandleCalls)
-}
-
-func TestThinBindingCacheBasicOperations(t *testing.T) {
-	t.Cleanup(config.RestoreFunc())
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.MultiKeyspace.Enabled = true
-	})
-
-	c := newBindingCache(context.Background(), 1<<20)
-	defer c.Close()
-
-	require.Equal(t, 0, c.Size())
-	require.Nil(t, c.GetBinding("d1"))
-	require.Nil(t, c.GetAllBindings())
-
-	b1 := &Binding{SQLDigest: "d1", BindSQL: "SELECT /*+ use_index(t, idx) */ * FROM t"}
-	b2 := &Binding{SQLDigest: "d2", BindSQL: "SELECT * FROM t2"}
-	require.NoError(t, c.SetBinding("d1", b1))
-	require.NoError(t, c.SetBinding("d2", b2))
-	require.Equal(t, 2, c.Size())
-	require.Equal(t, b1, c.GetBinding("d1"))
-	require.Len(t, c.GetAllBindings(), 2)
-
-	c.RemoveBinding("d1")
-	require.Nil(t, c.GetBinding("d1"))
-	require.Equal(t, 1, c.Size())
 }
 
 func getTableName(n []*ast.TableName) ([]string, error) {

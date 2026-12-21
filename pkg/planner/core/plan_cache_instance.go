@@ -32,35 +32,19 @@ func init() {
 	}
 }
 
-func newInstancePlanCache(softMemLimit, hardMemLimit int64) *instancePlanCache {
+// PrefixPlanCache supports listing and evicting groups of keys.
+type PrefixPlanCache interface {
+	sessionctx.InstancePlanCache
+	AllWithPrefix(prefix string) []any
+	EvictByPrefix(prefix string) int
+}
+
+// NewInstancePlanCache creates a new instance level plan cache.
+func NewInstancePlanCache(softMemLimit, hardMemLimit int64) PrefixPlanCache {
 	planCache := new(instancePlanCache)
 	planCache.softMemLimit.Store(softMemLimit)
 	planCache.hardMemLimit.Store(hardMemLimit)
 	return planCache
-}
-
-// NewInstancePlanCache creates a new instance level plan cache.
-func NewInstancePlanCache(softMemLimit, hardMemLimit int64) sessionctx.InstancePlanCache {
-	return newInstancePlanCache(softMemLimit, hardMemLimit)
-}
-
-// NewScopedInstancePlanCache creates a keyspace-scoped view over a single
-// process-wide shared InstancePlanCache, returning the view and a cleanup
-// function to purge the keyspace's cached plans upon eviction.
-func NewScopedInstancePlanCache(prefix string, softMemLimit, hardMemLimit int64) (sessionctx.InstancePlanCache, func()) {
-	shared := acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit)
-	scoped := &scopedInstancePlanCache{
-		prefix: prefix,
-		shared: shared,
-	}
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			shared.evictByPrefix(prefix)
-			releaseSharedMultiKSPlanCache()
-		})
-	}
-	return scoped, cleanup
 }
 
 type instancePCNode struct {
@@ -292,8 +276,8 @@ func (pc *instancePlanCache) SetLimits(softLimit, hardLimit int64) {
 	pc.hardMemLimit.Store(hardLimit)
 }
 
-// allWithPrefix returns cached values whose keys start with prefix.
-func (pc *instancePlanCache) allWithPrefix(prefix string) (values []any) {
+// AllWithPrefix returns cached values whose keys start with prefix.
+func (pc *instancePlanCache) AllWithPrefix(prefix string) (values []any) {
 	keys, headNodes := pc.headNodes()
 	for i, headNode := range headNodes {
 		if !strings.HasPrefix(keys[i], prefix) {
@@ -306,8 +290,8 @@ func (pc *instancePlanCache) allWithPrefix(prefix string) (values []any) {
 	return values
 }
 
-// evictByPrefix removes all cached entries whose keys start with prefix.
-func (pc *instancePlanCache) evictByPrefix(prefix string) (numEvicted int) {
+// EvictByPrefix removes all cached entries whose keys start with prefix.
+func (pc *instancePlanCache) EvictByPrefix(prefix string) (numEvicted int) {
 	pc.evictMutex.Lock()
 	defer pc.evictMutex.Unlock()
 	pc.inEvict.Store(true)
@@ -333,106 +317,4 @@ func (pc *instancePlanCache) evictByPrefix(prefix string) (numEvicted int) {
 		}
 	}
 	return numEvicted
-}
-
-var (
-	sharedMultiKSPlanCacheMu   sync.Mutex
-	sharedMultiKSPlanCache     *instancePlanCache
-	sharedMultiKSPlanCacheRefs int
-	sharedMultiKSPlanCacheStop chan struct{}
-	sharedMultiKSPlanCacheDone chan struct{}
-)
-
-func acquireSharedMultiKSPlanCache(softMemLimit, hardMemLimit int64) *instancePlanCache {
-	sharedMultiKSPlanCacheMu.Lock()
-	defer sharedMultiKSPlanCacheMu.Unlock()
-	if sharedMultiKSPlanCache == nil {
-		sharedMultiKSPlanCache = newInstancePlanCache(softMemLimit, hardMemLimit)
-		stopCh := make(chan struct{})
-		doneCh := make(chan struct{})
-		sharedMultiKSPlanCacheStop = stopCh
-		sharedMultiKSPlanCacheDone = doneCh
-		go func(pc *instancePlanCache, stop, done chan struct{}) {
-			defer close(done)
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-ticker.C:
-					if pc.MemUsage() > pc.softMemLimit.Load() {
-						pc.Evict(false)
-					}
-				}
-			}
-		}(sharedMultiKSPlanCache, stopCh, doneCh)
-	}
-	sharedMultiKSPlanCacheRefs++
-	return sharedMultiKSPlanCache
-}
-
-func releaseSharedMultiKSPlanCache() {
-	sharedMultiKSPlanCacheMu.Lock()
-	if sharedMultiKSPlanCacheRefs > 0 {
-		sharedMultiKSPlanCacheRefs--
-	}
-	var stopCh, doneCh chan struct{}
-	if sharedMultiKSPlanCacheRefs == 0 && sharedMultiKSPlanCache != nil {
-		stopCh = sharedMultiKSPlanCacheStop
-		doneCh = sharedMultiKSPlanCacheDone
-		sharedMultiKSPlanCache = nil
-		sharedMultiKSPlanCacheStop = nil
-		sharedMultiKSPlanCacheDone = nil
-	}
-	sharedMultiKSPlanCacheMu.Unlock()
-	if stopCh != nil {
-		close(stopCh)
-		<-doneCh
-	}
-}
-
-// scopedInstancePlanCache isolates one keyspace's plans inside a single
-// process-wide shared instancePlanCache via key prefixing.
-type scopedInstancePlanCache struct {
-	prefix string
-	shared *instancePlanCache
-}
-
-func (s *scopedInstancePlanCache) Get(key string, paramTypes any) (any, bool) {
-	return s.shared.Get(s.prefix+key, paramTypes)
-}
-
-func (s *scopedInstancePlanCache) Put(key string, value, paramTypes any) bool {
-	return s.shared.Put(s.prefix+key, value, paramTypes)
-}
-
-func (s *scopedInstancePlanCache) All() []any {
-	return s.shared.allWithPrefix(s.prefix)
-}
-
-func (s *scopedInstancePlanCache) Evict(evictAll bool) (string, int) {
-	if evictAll {
-		n := s.shared.evictByPrefix(s.prefix)
-		return fmt.Sprintf("evicted keyspace prefix %q", s.prefix), n
-	}
-	return s.shared.Evict(false)
-}
-
-func (s *scopedInstancePlanCache) Size() int64 {
-	return int64(len(s.All()))
-}
-
-func (s *scopedInstancePlanCache) MemUsage() int64 {
-	return s.shared.MemUsage()
-}
-
-func (s *scopedInstancePlanCache) GetLimits() (int64, int64) {
-	return s.shared.GetLimits()
-}
-
-func (s *scopedInstancePlanCache) SetLimits(_, _ int64) {
-	// The process-wide shared multi-keyspace plan cache budget is governed by
-	// [multi-keyspace].shared-plan-cache-mb; individual tenant views must not
-	// overwrite the global budget for co-hosted keyspaces.
 }

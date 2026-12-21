@@ -16,7 +16,6 @@ package domain
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -351,17 +350,6 @@ func (do *Domain) ThinDDLState() string {
 	default:
 		return "active"
 	}
-}
-
-// ThinPlanCachePrefix returns a unique cache key prefix binding store UUID,
-// physical KeyspaceID, and Keyspace name so deleted-and-recreated keyspaces
-// never collide in the shared multi-keyspace plan cache.
-func (do *Domain) ThinPlanCachePrefix() string {
-	var ksID uint32
-	if codec := do.store.GetCodec(); codec != nil {
-		ksID = uint32(codec.GetKeyspaceID())
-	}
-	return do.store.UUID() + "\x00" + strconv.FormatUint(uint64(ksID), 10) + "\x00" + do.store.GetKeyspace() + "\x00"
 }
 
 // SetInstancePlanCacheThin attaches an explicitly constructed keyspace-scoped
