@@ -44,11 +44,12 @@ var (
 
 // StartOwnerManager starts a global DDL owner manager.
 func StartOwnerManager(ctx context.Context, store kv.Storage) error {
-	return StartOwnerManagerWithEtcdPool(ctx, store, nil)
+	return StartOwnerManagerWithEtcdClient(ctx, store, nil)
 }
 
-// StartOwnerManagerWithEtcdPool borrows an owner client when a pool is supplied.
-func StartOwnerManagerWithEtcdPool(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
+// StartOwnerManagerWithEtcdClient takes ownership of cli, including on redundant starts.
+// A nil client selects the standard store client.
+func StartOwnerManagerWithEtcdClient(ctx context.Context, store kv.Storage, cli *clientv3.Client) error {
 	keyspace := store.GetKeyspace()
 	for {
 		globalOwnerManagersMu.Lock()
@@ -65,7 +66,7 @@ func StartOwnerManagerWithEtcdPool(ctx context.Context, store kv.Storage, etcdPo
 			mgr.mu.Unlock()
 			continue
 		}
-		err := mgr.startLocked(ctx, store, etcdPool)
+		err := mgr.startLocked(ctx, store, cli)
 		if err != nil {
 			globalOwnerManagersMu.Lock()
 			if keyspace != "" && globalOwnerManagers[keyspace] == mgr {
@@ -109,31 +110,21 @@ type ownerManager struct {
 	started  bool
 }
 
-func (om *ownerManager) startLocked(ctx context.Context, store kv.Storage, etcdPool *storepkg.EtcdPool) error {
+func (om *ownerManager) startLocked(ctx context.Context, store kv.Storage, cli *clientv3.Client) error {
 	// BR might start domain multiple times, we need to avoid it. when BR have refactored
 	// this part, we can remove this.
-	if om.started {
-		return nil
-	}
-	cfg := config.GetGlobalConfig()
-	if cfg.Store != config.StoreTypeTiKV {
-		return nil
-	}
-	var (
-		cli *clientv3.Client
-		err error
-	)
-	if etcdPool != nil {
-		var raw *clientv3.Client
-		cli, raw, err = etcdPool.Acquire(store)
-		if raw != nil {
-			_ = raw.Close()
+	if om.started || config.GetGlobalConfig().Store != config.StoreTypeTiKV {
+		if cli != nil && cli != om.etcdCli {
+			_ = cli.Close()
 		}
-	} else {
-		cli, err = storepkg.NewEtcdCli(store)
+		return nil
 	}
-	if err != nil {
-		return errors.Trace(err)
+	if cli == nil {
+		var err error
+		cli, err = storepkg.NewEtcdCli(store)
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 	if cli == nil {
 		return errors.New("etcd client is nil, maybe the server is not started with PD")

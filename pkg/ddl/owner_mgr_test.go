@@ -23,9 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/store"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestOwnerManager(t *testing.T) {
@@ -56,14 +56,12 @@ func TestOwnerManager(t *testing.T) {
 	CloseOwnerManager(store)
 }
 
-func TestStartOwnerManagerWithEtcdPoolFailure(t *testing.T) {
+func TestStartOwnerManagerWithEtcdClientFailure(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) { c.Store = config.StoreTypeTiKV })
-	pool := store.NewEtcdPool()
-	defer pool.Close()
 	backend := &mockEtcdBackend{ks: t.Name(), err: context.Canceled}
 	defer CloseOwnerManager(backend)
-	require.ErrorIs(t, StartOwnerManagerWithEtcdPool(context.Background(), backend, pool), context.Canceled)
+	require.ErrorIs(t, StartOwnerManagerWithEtcdClient(context.Background(), backend, nil), context.Canceled)
 	require.Nil(t, getOwnerManager(backend))
 }
 
@@ -93,4 +91,19 @@ func (mebd *mockEtcdBackend) GetCodec() tikv.Codec {
 
 func (mebd *mockEtcdBackend) GetKeyspace() string {
 	return mebd.ks
+}
+
+func TestStartOwnerManagerWithEtcdClient(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Store = config.StoreTypeTiKV })
+	backend := &mockEtcdBackend{ks: t.Name(), err: context.Canceled}
+	defer CloseOwnerManager(backend)
+	cli := clientv3.NewCtxClient(t.Context())
+	require.NoError(t, StartOwnerManagerWithEtcdClient(t.Context(), backend, cli))
+	unused := clientv3.NewCtxClient(t.Context())
+	require.NoError(t, StartOwnerManagerWithEtcdClient(t.Context(), backend, unused))
+	require.ErrorIs(t, unused.Ctx().Err(), context.Canceled)
+	require.NoError(t, cli.Ctx().Err())
+	CloseOwnerManager(backend)
+	require.ErrorIs(t, cli.Ctx().Err(), context.Canceled)
 }

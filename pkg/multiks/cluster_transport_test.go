@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package driver
+package multiks
 
 import (
 	"context"
-	"github.com/pingcap/kvproto/pkg/pdpb"
-	tikvcfg "github.com/tikv/client-go/v2/config"
-	"google.golang.org/grpc"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -26,10 +23,15 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/stretchr/testify/require"
+	tikvcfg "github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/util/async"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -134,21 +136,20 @@ func TestClusterTransport(t *testing.T) {
 	keyspacepb.RegisterKeyspaceServer(server, pd)
 	go server.Serve(listener)
 	defer server.Stop()
-	tr, err := NewClusterTransport([]string{addr}, tikvcfg.Security{})
+	tr, err := newClusterTransport([]string{addr}, tikvcfg.Security{})
 	require.NoError(t, err)
 	defer tr.Close()
-	_, err = tr.OpenKeyspaceStore("")
+	_, err = tr.openKeyspaceStore("")
 	require.ErrorContains(t, err, "keyspace name")
 	type result struct {
-		store *tikvStore
+		store kv.Storage
 		err   error
 	}
 	open := func(name string) <-chan result {
 		ch := make(chan result, 1)
 		go func() {
-			store, err := tr.OpenKeyspaceStore(name)
-			st, _ := store.(*tikvStore)
-			ch <- result{st, err}
+			store, err := tr.openKeyspaceStore(name)
+			ch <- result{store, err}
 		}()
 		return ch
 	}
@@ -174,22 +175,22 @@ func TestClusterTransport(t *testing.T) {
 	require.NoError(t, b.err)
 	require.EqualValues(t, 1, pd.alphaLoads.Load())
 	alpha, beta := a.store, b.store
-	for _, cached := range ListCachedStores() {
+	for _, cached := range driver.ListCachedStores() {
 		require.NotSame(t, alpha, cached)
 		require.NotSame(t, beta, cached)
 	}
 	require.NotEqual(t, alpha.GetCodec().GetKeyspaceID(), beta.GetCodec().GetKeyspaceID())
-	require.False(t, alpha.enableGC)
+	require.NoError(t, alpha.(kv.EtcdBackend).StartGCWorker())
 	require.NoError(t, alpha.Close())
 	_, err = beta.CurrentVersion("global")
 	require.NoError(t, err)
-	reopened, err := tr.OpenKeyspaceStore("ks_alpha")
+	reopened, err := tr.openKeyspaceStore("ks_alpha")
 	require.NoError(t, err)
 	require.NotSame(t, alpha, reopened)
 	require.NoError(t, reopened.Close())
 	require.NoError(t, beta.Close())
 	tr.Close()
-	_, err = tr.OpenKeyspaceStore("ks_alpha")
+	_, err = tr.openKeyspaceStore("ks_alpha")
 	require.ErrorContains(t, err, "closed")
 }
 

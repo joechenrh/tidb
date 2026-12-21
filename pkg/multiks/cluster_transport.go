@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package driver
+package multiks
 
 import (
 	"context"
@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metaservice"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/util/diagclient"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	tikvcfg "github.com/tikv/client-go/v2/config"
@@ -46,8 +47,8 @@ const (
 	sharedOracleUpdateInterval    = 2 * time.Second
 )
 
-// ClusterTransport shares physical caches and connections across the pod's keyspaces.
-type ClusterTransport struct {
+// clusterTransport shares physical caches and connections across the pod's keyspaces.
+type clusterTransport struct {
 	mu        sync.RWMutex
 	closed    bool
 	tlsConfig *tls.Config
@@ -55,16 +56,14 @@ type ClusterTransport struct {
 	clusterID uint64
 }
 
-// NewClusterTransport connects to one PD cluster.
-func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.ClientOption) (*ClusterTransport, error) {
+// newClusterTransport connects to one PD cluster.
+func newClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.ClientOption) (*clusterTransport, error) {
 	tlsConfig, err := sec.ToTLSConfig()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 
-	var d TiKVDriver
-	d.setDefaultAndOptions()
-	opts := append(d.pdClientOptions(), pdOpts...)
+	opts := append(driver.DefaultPDClientOptions(), pdOpts...)
 	if diagnosticmode.Enabled() {
 		opts = append(opts, diagclient.PDClientOption())
 	}
@@ -106,7 +105,7 @@ func NewClusterTransport(pdAddrs []string, sec tikvcfg.Security, pdOpts ...opt.C
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	tr := &ClusterTransport{
+	tr := &clusterTransport{
 		tlsConfig: tlsConfig,
 		cluster:   cluster,
 		clusterID: clusterID,
@@ -124,7 +123,7 @@ func newKeyspaceRPCClient(shared tikv.Client, codec tikv.Codec) *keyspaceCodecCl
 }
 
 // Close releases the transport after its keyspace stores have closed.
-func (tr *ClusterTransport) Close() {
+func (tr *clusterTransport) Close() {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if tr.closed {
@@ -203,8 +202,8 @@ func (*keyspaceCodecClient) SetEventListener(tikv.ClientEventListener) {
 	// to the single cluster-wide shared RegionCache.
 }
 
-// OpenKeyspaceStore opens a tenant store with GC delegated to external workers.
-func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Option) (kv.Storage, error) {
+// openKeyspaceStore opens a tenant store with GC delegated to external workers.
+func (tr *clusterTransport) openKeyspaceStore(keyspaceName string) (kv.Storage, error) {
 	if keyspaceName == "" {
 		return nil, errors.New("keyspace name must not be empty")
 	}
@@ -213,8 +212,6 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 	if tr.closed {
 		return nil, errors.New("cluster transport is closed")
 	}
-	var d TiKVDriver
-	d.setDefaultAndOptions(opts...)
 	pdClient, err := tikv.NewCodecPDClientWithKeyspace(tikv.ModeTxn, tr.cluster.PDClient(), keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -226,18 +223,5 @@ func (tr *ClusterTransport) OpenKeyspaceStore(keyspaceName string, opts ...Optio
 	}
 
 	ksRPCClient := newKeyspaceRPCClient(tr.cluster.RPCClient(), codec)
-	uuid := "tikv-" + strconv.FormatUint(tr.clusterID, 10) + "/" + keyspaceName
-	s, err := tr.cluster.OpenKeyspaceStore(uuid, pdClient, &injectTraceClient{Client: ksRPCClient})
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	if d.txnLocalLatches.Enabled {
-		s.EnableTxnLocalLatches(d.txnLocalLatches.Capacity)
-	}
-	store, err := buildTiKVStore(s, tr.tlsConfig, true, codec, tr.clusterID, keyspaceName, metaServiceInfo)
-	if err != nil {
-		return nil, err
-	}
-	return store, nil
+	return driver.OpenWithSharedCluster(tr.cluster, tr.clusterID, tr.tlsConfig, keyspaceName, pdClient, ksRPCClient, metaServiceInfo)
 }

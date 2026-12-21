@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
-	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
@@ -72,8 +71,6 @@ const (
 )
 
 type thinRuntime struct {
-	etcdPool *kvstore.EtcdPool
-
 	ddlRunEnabled   bool
 	ddlMu           sync.Mutex
 	ddlState        atomic.Int32

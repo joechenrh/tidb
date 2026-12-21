@@ -611,17 +611,19 @@ func NewDomain(store kv.Storage, schemaLease time.Duration, statsLease time.Dura
 
 // NewThinDomain creates a lightweight Domain tailored for multi-keyspace pool
 // nodes (slim session pools, slim InfoCache, shared etcd transport, no
-// per-tenant global singleton clobbering).
+// per-tenant global singleton clobbering). The domain owns both clients.
 func NewThinDomain(
 	store kv.Storage,
-	etcdPool *kvstore.EtcdPool,
+	etcdClient, unprefixedEtcdCli *clientv3.Client,
 	schemaLease time.Duration,
 	factory pools.Factory,
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
-	return newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, nil, schemaFilter, &thinRuntime{etcdPool: etcdPool}, serverInfoSyncerOptions...)
+	do := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, &thinRuntime{}, serverInfoSyncerOptions...)
+	do.unprefixedEtcdCli = unprefixedEtcdCli
+	return do
 }
 
 // NewDomainWithEtcdClient creates a new domain with etcd client. Should not create multiple domains for the same store.
@@ -756,20 +758,14 @@ func (do *Domain) Init(
 ) error {
 	do.sysExecutorFactory = sysExecutorFactory
 	perfschema.Init()
-	etcdStore, addrs, err := kvstore.GetEtcdAddrs(do.store)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if len(addrs) > 0 {
-		if do.IsThinMode() && do.thin.etcdPool != nil {
-			cli, unprefixedCli, err2 := do.thin.etcdPool.Acquire(do.store)
-			if err2 != nil {
-				return errors.Trace(err2)
-			}
-			do.etcdClient = cli
-			do.autoidClient = autoid.NewClientDiscover(cli)
-			do.unprefixedEtcdCli = unprefixedCli
-		} else {
+	if do.IsThinMode() && do.etcdClient != nil {
+		do.autoidClient = autoid.NewClientDiscover(do.etcdClient)
+	} else {
+		etcdStore, addrs, err := kvstore.GetEtcdAddrs(do.store)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if len(addrs) > 0 {
 			cli, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
 			if err2 != nil {
 				return errors.Trace(err2)
@@ -854,6 +850,7 @@ func (do *Domain) Init(
 	}
 
 	// step 1: prepare the info/schema syncer which domain reload needed.
+	var err error
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
 	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.IsThinMode()
 	if do.IsThinMode() {

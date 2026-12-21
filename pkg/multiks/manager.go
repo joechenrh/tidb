@@ -38,7 +38,6 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	kvstore "github.com/pingcap/tidb/pkg/store"
-	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
 	tikvcfg "github.com/tikv/client-go/v2/config"
@@ -316,9 +315,9 @@ type Manager struct {
 	hydrateFn         HydrateFunc
 	closeRuntimeFn    CloseRuntimeFunc
 	sessionMgrFactory func(string, *domain.Domain) sessmgr.Manager
-	etcdPool          *kvstore.EtcdPool
+	etcdPool          *etcdPool
 	transportMu       sync.Mutex
-	transport         *driver.ClusterTransport
+	transport         *clusterTransport
 
 	mu         sync.Mutex
 	closed     bool
@@ -360,7 +359,7 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 		cancel:        cancel,
 	}
 	if cfg.SharedTransport {
-		m.etcdPool = kvstore.NewEtcdPool()
+		m.etcdPool = newEtcdPool()
 	}
 	m.closeRuntimeFn = m.defaultCloseRuntime
 	for _, opt := range opts {
@@ -371,7 +370,7 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 	return m
 }
 
-func (m *Manager) clusterTransport(path string) (*driver.ClusterTransport, error) {
+func (m *Manager) clusterTransport(path string) (*clusterTransport, error) {
 	m.transportMu.Lock()
 	defer m.transportMu.Unlock()
 	if m.transport != nil {
@@ -381,7 +380,7 @@ func (m *Manager) clusterTransport(path string) (*driver.ClusterTransport, error
 	if err != nil {
 		return nil, err
 	}
-	tr, err := driver.NewClusterTransport(addrs, tikvcfg.GetGlobalConfig().Security)
+	tr, err := newClusterTransport(addrs, tikvcfg.GetGlobalConfig().Security)
 	if err != nil {
 		return nil, err
 	}
@@ -395,13 +394,28 @@ func (m *Manager) openStore(cfg *config.Config, ks string) (kv.Storage, error) {
 		if err != nil {
 			return nil, err
 		}
-		return tr.OpenKeyspaceStore(ks)
+		return tr.openKeyspaceStore(ks)
 	}
 	v := url.Values{"keyspaceName": {ks}}
 	if cfg.Store == config.StoreTypeTiKV {
 		v.Set("disableGC", "true")
 	}
 	return kvstore.New(fmt.Sprintf("%s://%s?%s", cfg.Store, cfg.Path, v.Encode()))
+}
+
+func (m *Manager) startOwnerManager(store kv.Storage) error {
+	if m.etcdPool == nil {
+		return ddl.StartOwnerManager(m.ctx, store)
+	}
+	cli, raw, err := m.etcdPool.acquire(store)
+	if err != nil {
+		return err
+	}
+	// DDL only needs the namespaced view and takes ownership of it.
+	if raw != nil {
+		_ = raw.Close()
+	}
+	return ddl.StartOwnerManagerWithEtcdClient(m.ctx, store, cli)
 }
 
 func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*domain.Domain) sessmgr.Manager) (kv.Storage, *domain.Domain, error) {
@@ -411,17 +425,22 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, factory func(*d
 		return nil, nil, errors.Trace(err)
 	}
 	if m.cfg.RunDDL {
-		if err := ddl.StartOwnerManagerWithEtcdPool(m.ctx, store, m.etcdPool); err != nil {
+		if err := m.startOwnerManager(store); err != nil {
 			_ = store.Close()
 			return nil, nil, errors.Trace(err)
 		}
 	}
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
-	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, session.ThinBootstrapOptions{
+	opts := session.ThinBootstrapOptions{
 		RunDDL: m.cfg.RunDDL, LazyDDL: m.cfg.LazyDDL,
 		GlobalHeavyQuerySem: m.heavyQuerySem,
-		ExtWorkloadMgr:      extMgr, EtcdPool: m.etcdPool, SessionMgrFactory: factory,
-	})
+		ExtWorkloadMgr:      extMgr,
+		SessionMgrFactory:   factory,
+	}
+	if m.etcdPool != nil {
+		opts.NewEtcdClients = m.etcdPool.acquire
+	}
+	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, opts)
 	if err != nil {
 		if m.cfg.RunDDL {
 			ddl.CloseOwnerManager(store)

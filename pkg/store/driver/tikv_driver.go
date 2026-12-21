@@ -349,6 +349,32 @@ func newSafePointKV(
 	}, nil
 }
 
+// DefaultPDClientOptions returns the driver's PD settings for the global configuration.
+func DefaultPDClientOptions() []opt.ClientOption {
+	var d TiKVDriver
+	d.setDefaultAndOptions()
+	return d.pdClientOptions()
+}
+
+// OpenWithSharedCluster opens an uncached keyspace store with externally managed GC.
+func OpenWithSharedCluster(cluster *tikv.SharedCluster, clusterID uint64, tlsConfig *tls.Config,
+	keyspaceName string, pdClient *tikv.CodecPDClient, client tikv.Client, info *metaservice.Info,
+) (kv.Storage, error) {
+	uuid := fmt.Sprintf("tikv-%d/%s", clusterID, keyspaceName)
+	s, err := cluster.OpenKeyspaceStore(uuid, pdClient, &injectTraceClient{Client: client})
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if latches := config.GetGlobalConfig().TxnLocalLatches; latches.Enabled {
+		s.EnableTxnLocalLatches(latches.Capacity)
+	}
+	store, err := buildTiKVStore(s, tlsConfig, true, pdClient.GetCodec(), clusterID, keyspaceName, info)
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
 func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {
 	opts := []opt.ClientOption{
 		opt.WithGRPCDialOptions(

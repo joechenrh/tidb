@@ -31,13 +31,13 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	pd "github.com/tikv/pd/client"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
@@ -47,9 +47,11 @@ type ThinBootstrapOptions struct {
 	RunDDL              bool
 	LazyDDL             bool
 	ExtWorkloadMgr      extworkload.Manager
-	EtcdPool            *kvstore.EtcdPool
-	SessionMgr          sessmgr.Manager
-	SessionMgrFactory   func(*domain.Domain) sessmgr.Manager
+	// NewEtcdClients supplies a fresh namespaced and unprefixed pair for each
+	// bootstrap or runtime domain, including retries after a failed Init.
+	NewEtcdClients    func(kv.Storage) (*clientv3.Client, *clientv3.Client, error)
+	SessionMgr        sessmgr.Manager
+	SessionMgrFactory func(*domain.Domain) sessmgr.Manager
 }
 
 // BootstrapThinKeyspaceSession starts a tenant domain outside the global domain map.
@@ -74,7 +76,7 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		thinMode:       true,
 		thinCtx:        ctx,
 		extWorkloadMgr: opts.ExtWorkloadMgr,
-		etcdPool:       opts.EtcdPool,
+		newEtcdClients: opts.NewEtcdClients,
 	}
 	if ver < currentBootstrapVersion {
 		logutil.BgLogger().Info("bootstrapping new keyspace in thin multi-keyspace mode",

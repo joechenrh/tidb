@@ -45,7 +45,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
-	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -71,7 +70,7 @@ type domainCreateOptions struct {
 	serverInfoSyncerOptions []serverinfo.SyncerOption
 	thinMode                bool
 	thinCtx                 context.Context
-	etcdPool                *kvstore.EtcdPool
+	newEtcdClients          func(kv.Storage) (*clientv3.Client, *clientv3.Client, error)
 }
 
 // Get or create the domain for store.
@@ -152,7 +151,14 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 			return getCrossKSSessionFactory(store, d, targetKS, schemaValidator)
 		}
 		if opts.thinMode {
-			d = domain.NewThinDomain(store, opts.etcdPool, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
+			var cli, raw *clientv3.Client
+			if opts.newEtcdClients != nil {
+				cli, raw, err1 = opts.newEtcdClients(store)
+				if err1 != nil {
+					return true, err1
+				}
+			}
+			d = domain.NewThinDomain(store, cli, raw, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
 		} else {
 			d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
 				crossKSGetter,
