@@ -23,9 +23,9 @@ import (
 // DefaultReaderSize is the default size of bufio.Reader.
 const DefaultReaderSize = 16 * 1024
 
-// ThinReaderSize is the smaller bufio.Reader size used for co-hosted
+// MultiKSReaderSize is the smaller bufio.Reader size used for co-hosted
 // multi-keyspace connections to minimize idle per-connection memory.
-const ThinReaderSize = 4 * 1024
+const MultiKSReaderSize = 4 * 1024
 
 // BufferedReadConn is a net.Conn compatible structure that reads from bufio.Reader.
 type BufferedReadConn struct {

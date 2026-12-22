@@ -68,8 +68,8 @@ type domainMap struct {
 type domainCreateOptions struct {
 	extWorkloadMgr          extworkload.Manager
 	serverInfoSyncerOptions []serverinfo.SyncerOption
-	thinMode                bool
-	thinCtx                 context.Context
+	multiKSMode             bool
+	multiKSCtx              context.Context
 	newEtcdClients          func(kv.Storage) (*clientv3.Client, *clientv3.Client, error)
 }
 
@@ -91,8 +91,8 @@ func (dm *domainMap) GetOrCreateWithFilter(store kv.Storage, filter issyncer.Fil
 func (dm *domainMap) getDomainForGlobalVarInit(store kv.Storage) (d *domain.Domain, err error) {
 	opts := domainCreateOptions{serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()}}
 	if config.GetGlobalConfig().MultiKeyspace.Enabled {
-		opts.thinMode = true
-		opts.thinCtx = context.Background()
+		opts.multiKSMode = true
+		opts.multiKSCtx = context.Background()
 		return newDomain(store, nil, systemDBFilter{}, opts)
 	}
 	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, opts)
@@ -150,7 +150,7 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 		crossKSGetter := func(targetKS string, schemaValidator validatorapi.Validator) pools.Factory {
 			return getCrossKSSessionFactory(store, d, targetKS, schemaValidator)
 		}
-		if opts.thinMode {
+		if opts.multiKSMode {
 			var cli, raw *clientv3.Client
 			if opts.newEtcdClients != nil {
 				cli, raw, err1 = opts.newEtcdClients(store)
@@ -158,7 +158,7 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 					return true, err1
 				}
 			}
-			d = domain.NewThinDomain(store, cli, raw, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
+			d = domain.NewMultiKSDomain(store, cli, raw, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
 		} else {
 			d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
 				crossKSGetter,
@@ -184,9 +184,9 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 		return true, err1
 	}
 	var err error
-	if opts.thinMode {
+	if opts.multiKSMode {
 		for attempt := range 3 {
-			if err = opts.thinCtx.Err(); err != nil {
+			if err = opts.multiKSCtx.Err(); err != nil {
 				return nil, err
 			}
 			_, err = initDomain()
@@ -194,8 +194,8 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 				break
 			}
 			select {
-			case <-opts.thinCtx.Done():
-				return nil, opts.thinCtx.Err()
+			case <-opts.multiKSCtx.Done():
+				return nil, opts.multiKSCtx.Err()
 			case <-time.After(100 * time.Millisecond):
 			}
 		}

@@ -213,7 +213,7 @@ func TestMultiKSManagerEvictRehydrateSerialization(t *testing.T) {
 	require.Equal(t, int32(0), overlap.Load(), "re-hydration must never overlap with eviction teardown for the same keyspace")
 }
 
-func TestThinDDLIdleSleepAndWake(t *testing.T) {
+func TestMultiKSDDLIdleSleepAndWake(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -226,11 +226,11 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
-	require.Equal(t, "dormant", dom.ThinDDLState())
+	require.Equal(t, "dormant", dom.MultiKSDDLState())
 
 	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
@@ -239,17 +239,17 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	// First DDL wakes DDL runtime -> active.
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.sleep_ddl_t (id INT PRIMARY KEY, v INT)")
 	require.NoError(t, err)
-	require.Equal(t, "active", dom.ThinDDLState())
+	require.Equal(t, "active", dom.MultiKSDDLState())
 
 	// A negative ID keeps the fixture outside the scheduler's job range.
 	_, err = se.Execute(t.Context(), "insert into mysql.tidb_ddl_job(job_id) values (-1)")
 	require.NoError(t, err)
-	require.False(t, dom.SleepThinDDLIfIdle(time.Nanosecond))
-	require.Equal(t, "active", dom.ThinDDLState())
+	require.False(t, dom.SleepMultiKSDDLIfIdle(time.Nanosecond))
+	require.Equal(t, "active", dom.MultiKSDDLState())
 	_, err = se.Execute(t.Context(), "delete from mysql.tidb_ddl_job where job_id=-1")
 	require.NoError(t, err)
-	require.True(t, dom.SleepThinDDLIfIdle(time.Nanosecond))
-	require.Equal(t, "sleeping", dom.ThinDDLState())
+	require.True(t, dom.SleepMultiKSDDLIfIdle(time.Nanosecond))
+	require.Equal(t, "sleeping", dom.MultiKSDDLState())
 
 	// DML while DDL is sleeping works and keeps DDL sleeping.
 	_, err = se.Execute(context.Background(), "INSERT INTO test.sleep_ddl_t VALUES (1, 42)")
@@ -259,12 +259,12 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	for _, rs := range rss {
 		require.NoError(t, rs.Close())
 	}
-	require.Equal(t, "sleeping", dom.ThinDDLState())
+	require.Equal(t, "sleeping", dom.MultiKSDDLState())
 
 	// Subsequent DDL transparently wakes DDL runtime and succeeds.
 	_, err = se.Execute(context.Background(), "ALTER TABLE test.sleep_ddl_t ADD COLUMN extra VARCHAR(16) DEFAULT 'hi'")
 	require.NoError(t, err)
-	require.Equal(t, "active", dom.ThinDDLState())
+	require.Equal(t, "active", dom.MultiKSDDLState())
 
 	rss, err = se.Execute(context.Background(), "SELECT extra FROM test.sleep_ddl_t WHERE id = 1")
 	require.NoError(t, err)
@@ -276,7 +276,7 @@ func TestThinDDLIdleSleepAndWake(t *testing.T) {
 	require.NoError(t, rss[0].Close())
 }
 
-func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
+func TestMultiKSLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -289,7 +289,7 @@ func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 
 	se, err := session.CreateSessionWithDomain(st, dom)
@@ -312,8 +312,8 @@ func TestThinLazyStatsNonIndexedColumnHistogram(t *testing.T) {
 	se.Close()
 	dom.Close()
 
-	// Cold-wake fresh thin Domain with empty stats cache and zero background stats workers.
-	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	// Cold-wake fresh MultiKS Domain with empty stats cache and zero background stats workers.
+	dom2, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom2.Close()
 

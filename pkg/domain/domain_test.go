@@ -679,65 +679,65 @@ func TestIsAnalyzeTableSQL(t *testing.T) {
 	}
 }
 
-type thinCacheWatcher struct {
+type multiKSCacheWatcher struct {
 	clientv3.Watcher
 	events  chan string
 	watches map[string]chan clientv3.WatchResponse
 }
 
-func (w *thinCacheWatcher) Watch(_ context.Context, key string, _ ...clientv3.OpOption) clientv3.WatchChan {
+func (w *multiKSCacheWatcher) Watch(_ context.Context, key string, _ ...clientv3.OpOption) clientv3.WatchChan {
 	ch := make(chan clientv3.WatchResponse)
 	w.watches[key] = ch
 	w.events <- key
 	return ch
 }
 
-type thinCacheSession struct {
+type multiKSCacheSession struct {
 	*mock.Context
 	events chan string
 }
 
-func (s *thinCacheSession) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
+func (s *multiKSCacheSession) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
 	return s
 }
 
-func (s *thinCacheSession) ExecRestrictedSQL(context.Context, []sqlexec.OptionFuncAlias, string, ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+func (s *multiKSCacheSession) ExecRestrictedSQL(context.Context, []sqlexec.OptionFuncAlias, string, ...any) ([]chunk.Row, []*resolve.ResultField, error) {
 	s.events <- "sysvars"
 	return nil, nil, nil
 }
 
-func (s *thinCacheSession) ExecuteInternal(context.Context, string, ...any) (sqlexec.RecordSet, error) {
+func (s *multiKSCacheSession) ExecuteInternal(context.Context, string, ...any) (sqlexec.RecordSet, error) {
 	s.events <- "privileges"
 	return nil, errors.New("stop after first privilege query")
 }
 
-func TestThinDefaultsOnRegularDomain(t *testing.T) {
+func TestMultiKSDefaultsOnRegularDomain(t *testing.T) {
 	do := &Domain{}
-	require.False(t, do.IsThinMode())
+	require.False(t, do.IsMultiKSMode())
 	require.Same(t, stmtsummary.StmtSummaryByDigestMap, do.StmtSummary())
 	require.Same(t, deadlockhistory.GlobalDeadlockHistory, do.DeadlockHistory())
 	require.Same(t, &txninfo.Recorder, do.TrxHistoryRecorder())
 	require.Nil(t, do.QueryGuard())
-	require.Equal(t, "disabled", do.ThinDDLState())
+	require.Equal(t, "disabled", do.MultiKSDDLState())
 }
 
-func TestThinCacheWatchClose(t *testing.T) {
-	w := &thinCacheWatcher{events: make(chan string, 8), watches: make(map[string]chan clientv3.WatchResponse)}
+func TestMultiKSCacheWatchClose(t *testing.T) {
+	w := &multiKSCacheWatcher{events: make(chan string, 8), watches: make(map[string]chan clientv3.WatchResponse)}
 	do := NewMockDomain()
 	do.ctx = t.Context()
 	do.exit = make(chan struct{})
-	do.wg = util.NewWaitGroupEnhancedWrapper("thin", do.exit, false)
-	do.thin = &thinRuntime{}
+	do.wg = util.NewWaitGroupEnhancedWrapper("MultiKS", do.exit, false)
+	do.multiKS = &multiKSDomainState{}
 	do.ksVars = vardef.NewKeyspaceVars()
 	do.ksVars.AccelerateUserCreationUpdate.Store(false)
 	do.etcdClient = &clientv3.Client{Watcher: w}
 	do.sysSessionPool = util.NewSessionPool(1, func() (pools.Resource, error) {
-		return &thinCacheSession{Context: mock.NewContext(), events: w.events}, nil
+		return &multiKSCacheSession{Context: mock.NewContext(), events: w.events}, nil
 	}, nil, nil, nil)
 	defer do.sysSessionPool.Close()
 	defer do.wg.Wait()
 	defer close(do.exit)
-	require.NoError(t, do.LoadPrivilegeAndSysVarThin(true))
+	require.NoError(t, do.LoadPrivilegeAndSysVarMultiKS(true))
 	expect := func(want string) {
 		t.Helper()
 		select {

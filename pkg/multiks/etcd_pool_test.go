@@ -380,7 +380,7 @@ func TestEtcdPoolRuntimeClose(t *testing.T) {
 	require.NoError(t, m.startOwnerManager(backend))
 	cli, raw, err := pool.acquire(backend)
 	require.NoError(t, err)
-	dom := domain.NewThinDomain(backend, cli, raw, time.Second, nil, nil, nil)
+	dom := domain.NewMultiKSDomain(backend, cli, raw, time.Second, nil, nil, nil)
 	entry := &runtimeEntry{store: backend, dom: dom}
 	entry.close(m.defaultCloseRuntime)
 	require.Eventually(t, func() bool {

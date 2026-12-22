@@ -203,7 +203,7 @@ func TestPlacementConnectedIdle(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	m := NewManager(Config{}, WithHydrateFunc(func(ctx context.Context, _ string) (kv.Storage, *domain.Domain, error) {
-		dom, err := session.BootstrapThinKeyspaceSession(ctx, store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		dom, err := session.BootstrapSessionMultiKS(ctx, store, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		return store, dom, err
 	}))
 	defer m.Close()

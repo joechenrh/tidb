@@ -111,8 +111,8 @@ func (e *ImportIntoExec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 		// need to return an empty req to indicate all results have been written
 		return nil
 	}
-	if e.userSctx.GetSessionVars().InMultiKSThinMode {
-		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("IMPORT INTO in multi-keyspace thin pool mode (local DXF scheduler/executor loops are disabled)")
+	if e.userSctx.GetSessionVars().InMultiKSMode {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("IMPORT INTO in multi-keyspace pool mode (local DXF scheduler/executor loops are disabled)")
 	}
 	importPlan, err := NewImportPlan(ctx, e.userSctx, e.plan, e.tbl)
 	if err != nil {
@@ -532,8 +532,8 @@ var (
 // Next implements the Executor Next interface.
 func (e *ImportIntoActionExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalImportInto)
-	if e.Ctx().GetSessionVars().InMultiKSThinMode {
-		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CANCEL IMPORT JOB in multi-keyspace thin pool mode (local DXF scheduler/executor loops are disabled)")
+	if e.Ctx().GetSessionVars().InMultiKSMode {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CANCEL IMPORT JOB in multi-keyspace pool mode (local DXF scheduler/executor loops are disabled)")
 	}
 
 	var hasSuperPriv bool

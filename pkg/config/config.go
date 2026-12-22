@@ -340,7 +340,7 @@ type Config struct {
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
 	// Standby is the config for standby mode.
 	Standby Standby `toml:"standby" json:"standby"`
-	// MultiKeyspace configures Starter-only native multi-keyspace thin-runtime pool mode.
+	// MultiKeyspace configures Starter-only native multi-keyspace runtime pool mode.
 	MultiKeyspace MultiKeyspace `toml:"multi-keyspace" json:"multi-keyspace"`
 	// StarterParams contains Starter-only extension parameters.
 	StarterParams StarterParams `toml:"starter-params" json:"starter-params"`
@@ -1110,13 +1110,13 @@ type Standby struct {
 	EnableZeroBackend bool `toml:"enable-zero-backend" json:"enable-zero-backend"`
 }
 
-// MultiKeyspace configures the Starter-only [multi-keyspace] thin-runtime pool mode
+// MultiKeyspace configures the Starter-only [multi-keyspace] MultiKS-runtime pool mode
 // where a single tidb-server process serves client connections for multiple TiKV
 // API v2 keyspaces with lazy hydration, idle eviction, and shared PD/TiKV/etcd transport.
 type MultiKeyspace struct {
 	// RequirePlacement rejects unreserved keyspaces after a pod restart.
 	RequirePlacement bool `toml:"require-placement" json:"require-placement"`
-	// Enabled enables native multi-keyspace thin-runtime pool mode.
+	// Enabled enables native multi-keyspace runtime pool mode.
 	Enabled bool `toml:"enabled" json:"enabled"`
 	// IdleTimeout specifies how long an idle keyspace runtime (with zero active
 	// connections) is kept warm before automatic eviction (e.g. "5m", "30s").

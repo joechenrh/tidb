@@ -250,7 +250,7 @@ func TestManagerLRUCapacityEviction(t *testing.T) {
 	require.Equal(t, 1, mgr.SnapshotStatus().TotalHydrated, "only ks_3 (active) should remain after evicting idle")
 }
 
-func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
+func TestManagerMultiKSDomainEndToEndIsolation(t *testing.T) {
 	// Keep persistent backing mockstores per logical keyspace so eviction and
 	// re-hydration verify true state persistence across runtime lifecycles.
 	stores := make(map[string]kv.Storage)
@@ -268,7 +268,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 			mu.Lock()
 			st := stores[ks]
 			mu.Unlock()
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard(ks, nil)})
+			dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard(ks, nil)})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -360,7 +360,7 @@ func TestManagerThinDomainEndToEndIsolation(t *testing.T) {
 	require.Equal(t, [][]string{{"alpha-only"}}, execSQL(ha2, "SELECT secret FROM app.memories"))
 }
 
-func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
+func TestMultiKSDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -374,7 +374,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 
 	core, logs := observer.New(zap.InfoLevel)
 	defer log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})()
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
@@ -384,7 +384,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 		require.Equal(t, "background process started", events[len(events)-1].Message, loop)
 	}
 	// Before any DDL runs, DDL workers must stay dormant.
-	require.Equal(t, "dormant", dom.ThinDDLState(), "lazy DDL must stay dormant before first DDL statement")
+	require.Equal(t, "dormant", dom.MultiKSDDLState(), "lazy DDL must stay dormant before first DDL statement")
 
 	se, err := session.CreateSessionWithDomain(st, dom)
 	require.NoError(t, err)
@@ -396,7 +396,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	for _, rs := range rss {
 		require.NoError(t, rs.Close())
 	}
-	require.Equal(t, "dormant", dom.ThinDDLState(), "SELECT must not trigger lazy DDL activation")
+	require.Equal(t, "dormant", dom.MultiKSDDLState(), "SELECT must not trigger lazy DDL activation")
 	require.Equal(t, vardef.DefInitChunkSize, se.GetSessionVars().BatchSize.InitChunkSize)
 	require.Equal(t, vardef.DefMaxChunkSize, se.GetSessionVars().BatchSize.MaxChunkSize)
 	require.Equal(t, 4, se.GetSessionVars().Concurrency.DistSQLScanConcurrency())
@@ -408,7 +408,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	// First DDL statement must transparently activate DDL and succeed.
 	_, err = se.Execute(context.Background(), "CREATE TABLE test.lazy_ddl_t (id INT PRIMARY KEY, v VARCHAR(32))")
 	require.NoError(t, err)
-	require.Equal(t, "active", dom.ThinDDLState(), "first DDL must activate thin DDL runtime")
+	require.Equal(t, "active", dom.MultiKSDDLState(), "first DDL must activate MultiKS DDL runtime")
 
 	_, err = se.Execute(context.Background(), "INSERT INTO test.lazy_ddl_t VALUES (1, 'ok')")
 	require.NoError(t, err)
@@ -422,7 +422,7 @@ func TestThinDomainLazyDDLActivationAndSlimSessionDefaults(t *testing.T) {
 	require.NoError(t, rss[0].Close())
 }
 
-func TestThinDomainLazyStats(t *testing.T) {
+func TestMultiKSDomainLazyStats(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -439,7 +439,7 @@ func TestThinDomainLazyStats(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
 	require.NoError(t, err)
 
 	// Create table, seed skewed rows, run ANALYZE TABLE, then evict & re-hydrate to test Lazy Stats on cold start.
@@ -454,8 +454,8 @@ func TestThinDomainLazyStats(t *testing.T) {
 	se.Close()
 	dom.Close()
 
-	// Re-hydrate cold thin domain: stats cache starts completely empty (0 TiKV reads on cold wake).
-	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
+	// Re-hydrate cold MultiKS domain: stats cache starts completely empty (0 TiKV reads on cold wake).
+	dom2, err := session.BootstrapSessionMultiKS(context.Background(), st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: newTenantGuard("test", nil)})
 	require.NoError(t, err)
 	defer dom2.Close()
 
@@ -473,7 +473,7 @@ func TestThinDomainLazyStats(t *testing.T) {
 	rss, err := se2.Execute(context.Background(), "EXPLAIN SELECT id, amount FROM test.orders WHERE status = 'vip'")
 	require.NoError(t, err)
 	require.Equal(t, int64(vardef.DefTiDBStatsLoadSyncWait), se2.GetSessionVars().StatsLoadSyncWait.Load())
-	require.Empty(t, se2.GetSessionVars().StmtCtx.StatsLoad.NeededItems, "thin sessions must load inline without queueing onto absent sync-load workers")
+	require.Empty(t, se2.GetSessionVars().StmtCtx.StatsLoad.NeededItems, "MultiKS sessions must load inline without queueing onto absent sync-load workers")
 	var explainEstRows string
 	for _, rs := range rss {
 		chk := rs.NewChunk(nil)

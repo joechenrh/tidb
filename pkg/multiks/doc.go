@@ -16,7 +16,7 @@
 // single Starter-only (deploy-mode = "starter") multi-keyspace TiDB server process.
 //
 // Each keyspace runtime is lazily hydrated on first client connection using a
-// thin Domain backed by a shared PD/TiKV/etcd transport, reference-counted while
+// MultiKS Domain backed by a shared PD/TiKV/etcd transport, reference-counted while
 // client sessions are active, and automatically evicted after its idle TTL or
 // when the configured active-keyspace LRU capacity is reached.
 package multiks

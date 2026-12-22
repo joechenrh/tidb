@@ -1299,7 +1299,7 @@ func TestSlowQueryKeyspaceIsolationAndCache(t *testing.T) {
 		r.limit = limit
 		sctx := mock.NewContext()
 		sctx.Store = &keyspaceMockStore{keyspaceName: ks}
-		sctx.GetSessionVars().InMultiKSThinMode = true
+		sctx.GetSessionVars().InMultiKSMode = true
 		sctx.GetSessionVars().SlowQueryFile = logPath
 		defer func() { require.NoError(t, r.close()) }()
 

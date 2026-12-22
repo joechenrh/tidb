@@ -148,7 +148,7 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		}
 	}
 
-	releaseDDL, err := domain.GetDomain(e.Ctx()).AcquireThinDDL()
+	releaseDDL, err := domain.GetDomain(e.Ctx()).AcquireMultiKSDDL()
 	if err != nil {
 		return err
 	}

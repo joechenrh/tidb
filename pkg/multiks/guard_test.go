@@ -35,13 +35,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestThinQueryResult(t *testing.T) {
+func TestMultiKSQueryResult(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	defer store.Close()
 	heavy := make(chan struct{}, 1)
 	guard := newTenantGuard("test", heavy)
-	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: guard})
+	dom, err := session.BootstrapSessionMultiKS(t.Context(), store, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: guard})
 	require.NoError(t, err)
 	defer dom.Close()
 	se, err := session.CreateSessionWithDomain(store, dom)
@@ -93,7 +93,7 @@ func TestThinQueryResult(t *testing.T) {
 			checkActive(t, 1)
 			require.Len(t, heavy, 1)
 		}}
-		slot := &thinQuerySlot{guard: guard, heavy: true, releaseFn: release}
+		slot := &multiKSQuerySlot{guard: guard, heavy: true, releaseFn: release}
 		result := slot.WrapPointGet(mock)
 		cursor, ok, err := result.TryDetach()
 		require.NoError(t, err)
@@ -146,7 +146,7 @@ func (r *detachablePointGet) Next(context.Context, *chunk.Chunk) error {
 	return nil
 }
 
-func TestClassifyThinDDL(t *testing.T) {
+func TestClassifyMultiKSDDL(t *testing.T) {
 	p := parser.New()
 	for _, sql := range []string{
 		"ALTER TABLE t ADD COLUMN a INT",
@@ -156,13 +156,13 @@ func TestClassifyThinDDL(t *testing.T) {
 	} {
 		stmt, err := p.ParseOneStmt(sql, "", "")
 		require.NoError(t, err)
-		guard, heavy := classifyThinQuery(stmt, nil)
+		guard, heavy := classifyMultiKSQuery(stmt, nil)
 		require.False(t, guard, sql)
 		require.False(t, heavy, sql)
 	}
 }
 
-func TestClassifyThinQuery(t *testing.T) {
+func TestClassifyMultiKSQuery(t *testing.T) {
 	p := parser.New()
 	for _, tc := range []struct {
 		sql   string
@@ -194,7 +194,7 @@ func TestClassifyThinQuery(t *testing.T) {
 				"named":  {Name: "s"},
 			} {
 				t.Run(name, func(t *testing.T) {
-					guard, heavy := classifyThinQuery(exec, vars)
+					guard, heavy := classifyMultiKSQuery(exec, vars)
 					require.True(t, guard)
 					require.Equal(t, tc.heavy, heavy)
 				})
@@ -203,7 +203,7 @@ func TestClassifyThinQuery(t *testing.T) {
 	}
 }
 
-func TestThinQueryTotalsWithoutLimits(t *testing.T) {
+func TestMultiKSQueryTotalsWithoutLimits(t *testing.T) {
 	guard := &tenantGuard{}
 	for _, heavy := range []bool{false, true} {
 		release, err := guard.acquire(t.Context(), heavy)
@@ -321,7 +321,7 @@ func TestIntraTenantFastVsHeavyQueryIsolation(t *testing.T) {
 	require.Equal(t, int64(0), activeQ)
 }
 
-func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
+func TestAuditMultiKSQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -334,7 +334,7 @@ func TestAuditThinQueryClassifierCatchesHeavySelectVariants(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	guard := newTenantGuard("test", nil)
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: guard})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), store, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, QueryGuard: guard})
 	require.NoError(t, err)
 	defer dom.Close()
 

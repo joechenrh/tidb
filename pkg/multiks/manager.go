@@ -102,7 +102,7 @@ func ConfigFromGlobal() Config {
 	}
 }
 
-// HydrateFunc opens storage and bootstraps a thin Domain for keyspaceName.
+// HydrateFunc opens storage and bootstraps a MultiKS Domain for keyspaceName.
 type HydrateFunc func(ctx context.Context, keyspaceName string) (kv.Storage, *domain.Domain, error)
 
 // CloseRuntimeFunc tears down a single keyspace runtime on eviction or shutdown.
@@ -272,7 +272,7 @@ func (h *Handle) Store() kv.Storage {
 	return h.entry.storage()
 }
 
-// Domain returns the keyspace's thin *domain.Domain.
+// Domain returns the keyspace's MultiKS *domain.Domain.
 func (h *Handle) Domain() *domain.Domain {
 	return h.entry.domain()
 }
@@ -439,9 +439,9 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, guard *tenantGu
 		}
 	}
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
-	opts := session.ThinBootstrapOptions{
+	opts := session.MultiKSBootstrapOptions{
 		PlanCache:         m.scopedPlanCache(store),
-		BindingCache:      &thinBindingCache{},
+		BindingCache:      &multiKSBindingCache{},
 		RunDDL:            m.cfg.RunDDL,
 		LazyDDL:           m.cfg.LazyDDL,
 		QueryGuard:        guard,
@@ -451,7 +451,7 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, guard *tenantGu
 	if m.etcdPool != nil {
 		opts.NewEtcdClients = m.etcdPool.acquire
 	}
-	dom, err := session.BootstrapThinKeyspaceSession(ctx, store, opts)
+	dom, err := session.BootstrapSessionMultiKS(ctx, store, opts)
 	if err != nil {
 		if m.cfg.RunDDL {
 			ddl.CloseOwnerManager(store)
@@ -524,7 +524,7 @@ func validateKeyspace(keyspaceName string) error {
 	return nil
 }
 
-// Acquire returns a Handle for keyspaceName, lazily hydrating its thin runtime
+// Acquire returns a Handle for keyspaceName, lazily hydrating its MultiKS runtime
 // on first use. Concurrent Acquire calls for the same cold keyspace coalesce
 // via singleflight.
 func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, error) {
@@ -675,7 +675,7 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			close(call.done)
 			m.mu.Unlock()
 
-			logutil.BgLogger().Info("hydrated thin keyspace runtime",
+			logutil.BgLogger().Info("hydrated MultiKS keyspace runtime",
 				zap.String("keyspace", keyspaceName),
 				zap.Duration("cost", elapsed))
 		}(lruEvict, lruEvictDone)
@@ -757,7 +757,7 @@ func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) {
 	m.mu.Unlock()
 
 	for _, dom := range doms {
-		dom.SleepThinDDLIfIdle(ddlIdleTimeout)
+		dom.SleepMultiKSDDLIfIdle(ddlIdleTimeout)
 	}
 }
 
@@ -832,7 +832,7 @@ func (m *Manager) closeEvicted(entry *runtimeEntry, reason string, done chan str
 	start := time.Now()
 	entry.close(m.closeRuntimeFn)
 	m.totalEvictions.Add(1)
-	logutil.BgLogger().Info("evicted thin keyspace runtime",
+	logutil.BgLogger().Info("evicted MultiKS keyspace runtime",
 		zap.String("keyspace", entry.keyspace),
 		zap.String("reason", reason),
 		zap.Duration("closeCost", time.Since(start)))
@@ -875,12 +875,12 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		}
 		dom := e.domain()
 		if dom != nil {
-			st.DDLState = dom.ThinDDLState()
+			st.DDLState = dom.MultiKSDDLState()
 			if e.guard != nil {
 				st.ActiveQueries, st.RejectedQueries, st.MemConsumedBytes = e.guard.metrics()
 				st.TotalQueries, st.HeavyQueries = e.guard.queryTotals()
 			}
-			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables = dom.ThinISV2Stats()
+			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables = dom.MultiKSISV2Stats()
 		}
 		if rec := m.placements[e.keyspace]; rec != nil {
 			st.PlacementEpoch = rec.ctx.PlacementEpoch

@@ -70,7 +70,7 @@ func NewBindingHandle(sPool util.DestroyableSessionPool) BindingHandle {
 
 // NewBindingHandleWithVars creates a BindingHandle bound to explicit tenant
 // KeyspaceVars, optionally skipping process-wide Statistics registration in
-// multi-keyspace thin mode.
+// multi-keyspace mode.
 func NewBindingHandleWithVars(sPool util.DestroyableSessionPool, ksVars *vardef.KeyspaceVars, registerGlobalStats bool, bindingCache BindingCache) BindingHandle {
 	cache := newBindingCacheUpdaterWithVars(sPool, ksVars, bindingCache)
 	op := newBindingOperator(sPool, cache)

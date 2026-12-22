@@ -2786,7 +2786,7 @@ func (cc *clientConn) ensureAlloc() {
 
 func (cc *clientConn) readerBufSize() int {
 	if cc.server.multiKSDriver != nil {
-		return util2.ThinReaderSize
+		return util2.MultiKSReaderSize
 	}
 	return util2.DefaultReaderSize
 }

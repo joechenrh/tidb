@@ -680,7 +680,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 	// If the user uses session token to log in, skip checking record.AuthPlugin.
 	if user.AuthPlugin == mysql.AuthTiDBSessionToken {
 		expectedKeyspaceID := kv.APIKeyspaceID(sessionVars.GetStore())
-		if err = sessionstates.ValidateSessionTokenForKeyspace(authentication, authUser, authHost, expectedKeyspaceID, sessionVars.InMultiKSThinMode); err != nil {
+		if err = sessionstates.ValidateSessionTokenForKeyspace(authentication, authUser, authHost, expectedKeyspaceID, sessionVars.InMultiKSMode); err != nil {
 			logutil.BgLogger().Warn("verify session token failed", zap.String("username", user.Username), zap.Error(err))
 			return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 		}

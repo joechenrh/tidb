@@ -47,10 +47,10 @@ import (
 )
 
 const (
-	thinDDLDormant int32 = iota
-	thinDDLActive
-	thinDDLSleeping
-	thinDDLClosed
+	multiKSDDLDormant int32 = iota
+	multiKSDDLActive
+	multiKSDDLSleeping
+	multiKSDDLClosed
 )
 
 const (
@@ -58,23 +58,23 @@ const (
 	// sizes the channel buffer (a few KB). Keep capacity large enough for DDL's
 	// workerPool + delRange + jobScheduler + nested SubmitBatch sessions, and use a
 	// shorter idle timeout so burst DDL sessions are quickly recycled.
-	thinDDLSessionPoolCap     = 64
-	thinDDLSessionIdleTimeout = 30 * time.Second
+	multiKSDDLSessionPoolCap     = 64
+	multiKSDDLSessionIdleTimeout = 30 * time.Second
 
-	// Fallback refresh interval for thin privilege and sysvar caches when etcd
+	// Fallback refresh interval for MultiKS privilege and sysvar caches when etcd
 	// watch demultiplexing delivers live updates.
-	thinCacheFallbackInterval = 10 * time.Minute
+	multiKSCacheFallbackInterval = 10 * time.Minute
 
 	// Negative-cache TTL for on-demand table/column stats lookups so un-analyzed
 	// tables are not repeatedly queried against TiKV during CBO compilation.
-	thinStatsRetryInterval = 5 * time.Minute
+	multiKSStatsRetryInterval = 5 * time.Minute
 )
 
-type thinRuntime struct {
+type multiKSDomainState struct {
 	ddlRunEnabled   bool
 	ddlMu           sync.Mutex
 	ddlState        atomic.Int32
-	ddlStateAtClose string // Published by thinDDLClosed to preserve the last reported state.
+	ddlStateAtClose string // Published by multiKSDDLClosed to preserve the last reported state.
 	ddlActiveOps    atomic.Int64
 	ddlLastUsed     atomic.Int64
 
@@ -90,44 +90,44 @@ type thinRuntime struct {
 	trxHistoryRecorder *txninfo.TrxHistoryRecorder
 }
 
-func (do *Domain) initThinDiagnostics() {
+func (do *Domain) initMultiKSDiagnostics() {
 	cfg := config.GetGlobalConfig()
 	limit := uint64(256)
 	if n := cfg.Instance.StmtSummaryMaxStmtCount; n > 0 {
 		limit = min(n, limit)
 	}
-	do.thin.stmtSummary = stmtsummary.NewStmtSummaryMap()
-	terror.Log(do.thin.stmtSummary.SetMaxStmtCount(uint(limit)))
-	do.thin.deadlockHistory = deadlockhistory.NewDeadlockHistory(cfg.PessimisticTxn.DeadlockHistoryCapacity)
-	do.thin.trxHistoryRecorder = txninfo.NewTrxHistoryRecorder(cfg.TrxSummary.TransactionSummaryCapacity,
+	do.multiKS.stmtSummary = stmtsummary.NewStmtSummaryMap()
+	terror.Log(do.multiKS.stmtSummary.SetMaxStmtCount(uint(limit)))
+	do.multiKS.deadlockHistory = deadlockhistory.NewDeadlockHistory(cfg.PessimisticTxn.DeadlockHistoryCapacity)
+	do.multiKS.trxHistoryRecorder = txninfo.NewTrxHistoryRecorder(cfg.TrxSummary.TransactionSummaryCapacity,
 		time.Duration(cfg.TrxSummary.TransactionIDDigestMinDuration)*time.Millisecond)
 }
 
 // StmtSummary returns the tenant's in-memory summary, or the process global for a regular domain.
 func (do *Domain) StmtSummary() *stmtsummary.StmtSummaryMap {
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		return stmtsummary.StmtSummaryByDigestMap
 	}
-	return do.thin.stmtSummary
+	return do.multiKS.stmtSummary
 }
 
 // DeadlockHistory returns the tenant's deadlocks, or the process global for a regular domain.
 func (do *Domain) DeadlockHistory() *deadlockhistory.DeadlockHistory {
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		return deadlockhistory.GlobalDeadlockHistory
 	}
-	return do.thin.deadlockHistory
+	return do.multiKS.deadlockHistory
 }
 
 // TrxHistoryRecorder returns the tenant's transaction recorder, or the process global for a regular domain.
 func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder {
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		return &txninfo.Recorder
 	}
-	return do.thin.trxHistoryRecorder
+	return do.multiKS.trxHistoryRecorder
 }
 
-// StartThin starts only the minimal services needed to serve full client SQL
+// StartMultiKS starts only the minimal services needed to serve full client SQL
 // (and optional lightweight DDL) for a co-hosted keyspace inside a
 // multi-keyspace TiDB pool. Heavy background loops (DXF, Runaway sync, TopN
 // slow query, topology sync, log backup, replica check, RU writer, serverID
@@ -135,12 +135,12 @@ func (do *Domain) TrxHistoryRecorder() *txninfo.TrxHistoryRecorder {
 //
 // Every pod serving the keyspace must acknowledge schema changes and maintain
 // its server registration. Lazy DDL defers only workers and owner election
-// until the first AcquireThinDDL.
-func (do *Domain) StartThin(runDDL, lazyDDL bool, guard QueryGuard) error {
-	do.thin.queryGuard = guard
-	do.thin.ddlRunEnabled = runDDL
+// until the first AcquireMultiKSDDL.
+func (do *Domain) StartMultiKS(runDDL, lazyDDL bool, guard QueryGuard) error {
+	do.multiKS.queryGuard = guard
+	do.multiKS.ddlRunEnabled = runDDL
 	if runDDL && !lazyDDL {
-		release, err := do.AcquireThinDDL()
+		release, err := do.AcquireMultiKSDDL()
 		if err != nil {
 			return err
 		}
@@ -162,10 +162,10 @@ func (do *Domain) StartThin(runDDL, lazyDDL bool, guard QueryGuard) error {
 	return nil
 }
 
-// IsThinMode reports whether this Domain is running as a lightweight co-hosted
+// IsMultiKSMode reports whether this Domain is running as a lightweight co-hosted
 // keyspace runtime inside a multi-keyspace TiDB pool.
-func (do *Domain) IsThinMode() bool {
-	return do != nil && do.thin != nil
+func (do *Domain) IsMultiKSMode() bool {
+	return do != nil && do.multiKS != nil
 }
 
 // KeyspaceVars returns the tenant-scoped KeyspaceVars owned by this Domain, or
@@ -201,73 +201,73 @@ type PointGetResult interface {
 
 // QueryGuard returns nil when the domain has no tenant admission policy.
 func (do *Domain) QueryGuard() QueryGuard {
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		return nil
 	}
-	return do.thin.queryGuard
+	return do.multiKS.queryGuard
 }
 
-// ThinISV2Stats reports ISv2 cache usage and indexed table versions.
-func (do *Domain) ThinISV2Stats() (bytes uint64, cachedTables, totalTables int) {
+// MultiKSISV2Stats reports ISv2 cache usage and indexed table versions.
+func (do *Domain) MultiKSISV2Stats() (bytes uint64, cachedTables, totalTables int) {
 	if do == nil || do.infoCache == nil || do.infoCache.Data == nil {
 		return 0, 0, 0
 	}
 	return do.infoCache.Data.CacheStats()
 }
 
-// AcquireThinDDL lazily activates (or wakes from idle sleep) the keyspace's DDL
-// runtime and pins an in-flight DDL reference so SleepThinDDLIfIdle will not
+// AcquireMultiKSDDL lazily activates (or wakes from idle sleep) the keyspace's DDL
+// runtime and pins an in-flight DDL reference so SleepMultiKSDDLIfIdle will not
 // retire the DDL owner while a DDL statement is executing.
-func (do *Domain) AcquireThinDDL() (func(), error) {
-	if !do.IsThinMode() || !do.thin.ddlRunEnabled {
+func (do *Domain) AcquireMultiKSDDL() (func(), error) {
+	if !do.IsMultiKSMode() || !do.multiKS.ddlRunEnabled {
 		return nil, nil
 	}
 
-	do.thin.ddlMu.Lock()
-	state := do.thin.ddlState.Load()
-	if state == thinDDLClosed {
-		do.thin.ddlMu.Unlock()
+	do.multiKS.ddlMu.Lock()
+	state := do.multiKS.ddlState.Load()
+	if state == multiKSDDLClosed {
+		do.multiKS.ddlMu.Unlock()
 		return nil, context.Canceled
 	}
 	if err := do.ctx.Err(); err != nil {
-		do.thin.ddlMu.Unlock()
+		do.multiKS.ddlMu.Unlock()
 		return nil, err
 	}
 	switch state {
-	case thinDDLDormant:
-		if err := do.startThinDDLLocked(); err != nil {
-			do.thin.ddlMu.Unlock()
+	case multiKSDDLDormant:
+		if err := do.startMultiKSDDLLocked(); err != nil {
+			do.multiKS.ddlMu.Unlock()
 			return nil, err
 		}
-	case thinDDLSleeping:
+	case multiKSDDLSleeping:
 		if om := do.ddl.OwnerManager(); om != nil {
 			if err := om.CampaignOwner(); err != nil {
-				do.thin.ddlMu.Unlock()
+				do.multiKS.ddlMu.Unlock()
 				return nil, err
 			}
 		}
-		do.thin.ddlState.Store(thinDDLActive)
-		logutil.BgLogger().Info("woke sleeping thin keyspace DDL runtime",
+		do.multiKS.ddlState.Store(multiKSDDLActive)
+		logutil.BgLogger().Info("woke sleeping MultiKS keyspace DDL runtime",
 			zap.String("keyspace", do.store.GetKeyspace()))
 	}
-	do.thin.ddlActiveOps.Add(1)
-	do.thin.ddlLastUsed.Store(time.Now().UnixNano())
-	do.thin.ddlMu.Unlock()
+	do.multiKS.ddlActiveOps.Add(1)
+	do.multiKS.ddlLastUsed.Store(time.Now().UnixNano())
+	do.multiKS.ddlMu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			do.thin.ddlLastUsed.Store(time.Now().UnixNano())
-			do.thin.ddlActiveOps.Add(-1)
+			do.multiKS.ddlLastUsed.Store(time.Now().UnixNano())
+			do.multiKS.ddlActiveOps.Add(-1)
 		})
 	}, nil
 }
 
-func (do *Domain) startThinDDLLocked() error {
+func (do *Domain) startMultiKSDDLLocked() error {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
-	sysCtxPool := pools.NewResourcePool(sysFac, thinDDLSessionPoolCap, thinDDLSessionPoolCap, thinDDLSessionIdleTimeout)
+	sysCtxPool := pools.NewResourcePool(sysFac, multiKSDDLSessionPoolCap, multiKSDDLSessionPoolCap, multiKSDDLSessionIdleTimeout)
 	if err := do.ddl.Start(ddl.Normal, sysCtxPool); err != nil {
 		sysCtxPool.Close()
 		return err
@@ -275,49 +275,49 @@ func (do *Domain) startThinDDLLocked() error {
 	do.minJobIDRefresher = do.ddl.GetMinJobIDRefresher()
 	do.isSyncer.SetMinJobIDRefresher(do.minJobIDRefresher)
 
-	do.thin.ddlState.Store(thinDDLActive)
-	do.thin.ddlLastUsed.Store(time.Now().UnixNano())
-	logutil.BgLogger().Info("lazily activated thin keyspace DDL runtime",
+	do.multiKS.ddlState.Store(multiKSDDLActive)
+	do.multiKS.ddlLastUsed.Store(time.Now().UnixNano())
+	logutil.BgLogger().Info("lazily activated MultiKS keyspace DDL runtime",
 		zap.String("keyspace", do.store.GetKeyspace()))
 	return nil
 }
 
-// SleepThinDDLIfIdle cancels the idle owner's campaign but leaves DDL workers
-// running. AcquireThinDDL resumes campaigning on the next DDL statement.
-func (do *Domain) SleepThinDDLIfIdle(idleTimeout time.Duration) bool {
-	if !do.IsThinMode() || !do.thin.ddlRunEnabled || idleTimeout <= 0 {
+// SleepMultiKSDDLIfIdle cancels the idle owner's campaign but leaves DDL workers
+// running. AcquireMultiKSDDL resumes campaigning on the next DDL statement.
+func (do *Domain) SleepMultiKSDDLIfIdle(idleTimeout time.Duration) bool {
+	if !do.IsMultiKSMode() || !do.multiKS.ddlRunEnabled || idleTimeout <= 0 {
 		return false
 	}
-	if do.thin.ddlState.Load() != thinDDLActive || do.thin.ddlActiveOps.Load() > 0 {
+	if do.multiKS.ddlState.Load() != multiKSDDLActive || do.multiKS.ddlActiveOps.Load() > 0 {
 		return false
 	}
-	lastUsed := do.thin.ddlLastUsed.Load()
+	lastUsed := do.multiKS.ddlLastUsed.Load()
 	if lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
 		return false
 	}
 
-	do.thin.ddlMu.Lock()
-	defer do.thin.ddlMu.Unlock()
-	if do.ctx.Err() != nil || do.thin.ddlState.Load() != thinDDLActive || do.thin.ddlActiveOps.Load() > 0 {
+	do.multiKS.ddlMu.Lock()
+	defer do.multiKS.ddlMu.Unlock()
+	if do.ctx.Err() != nil || do.multiKS.ddlState.Load() != multiKSDDLActive || do.multiKS.ddlActiveOps.Load() > 0 {
 		return false
 	}
-	if lastUsed = do.thin.ddlLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
+	if lastUsed = do.multiKS.ddlLastUsed.Load(); lastUsed == 0 || time.Since(time.Unix(0, lastUsed)) < idleTimeout {
 		return false
 	}
 	// Submitted jobs can outlive the client holding the DDL reference.
 	pending, err := do.hasPendingDDLJobs()
 	if err != nil || pending {
-		do.thin.ddlLastUsed.Store(time.Now().UnixNano())
+		do.multiKS.ddlLastUsed.Store(time.Now().UnixNano())
 		if err != nil {
-			logutil.BgLogger().Warn("cannot check pending jobs before thin DDL sleep", zap.Error(err))
+			logutil.BgLogger().Warn("cannot check pending jobs before MultiKS DDL sleep", zap.Error(err))
 		}
 		return false
 	}
 	if om := do.ddl.OwnerManager(); om != nil {
 		om.CampaignCancel()
 	}
-	do.thin.ddlState.Store(thinDDLSleeping)
-	logutil.BgLogger().Info("put idle thin keyspace DDL runtime to sleep",
+	do.multiKS.ddlState.Store(multiKSDDLSleeping)
+	logutil.BgLogger().Info("put idle MultiKS keyspace DDL runtime to sleep",
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
 	return true
@@ -334,27 +334,27 @@ func (do *Domain) hasPendingDDLJobs() (bool, error) {
 	return len(rows) != 0, err
 }
 
-// ThinDDLState returns a human-readable lifecycle state for this keyspace's DDL
+// MultiKSDDLState returns a human-readable lifecycle state for this keyspace's DDL
 // runtime: "disabled", "dormant", "sleeping", or "active".
-func (do *Domain) ThinDDLState() string {
-	if !do.IsThinMode() || !do.thin.ddlRunEnabled {
+func (do *Domain) MultiKSDDLState() string {
+	if !do.IsMultiKSMode() || !do.multiKS.ddlRunEnabled {
 		return "disabled"
 	}
-	switch do.thin.ddlState.Load() {
-	case thinDDLDormant:
+	switch do.multiKS.ddlState.Load() {
+	case multiKSDDLDormant:
 		return "dormant"
-	case thinDDLSleeping:
+	case multiKSDDLSleeping:
 		return "sleeping"
-	case thinDDLClosed:
-		return do.thin.ddlStateAtClose
+	case multiKSDDLClosed:
+		return do.multiKS.ddlStateAtClose
 	default:
 		return "active"
 	}
 }
 
-// SetInstancePlanCacheThin attaches an explicitly constructed keyspace-scoped
-// InstancePlanCache (and optional eviction cleanup hook) to a thin Domain.
-func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, cleanup func()) {
+// SetInstancePlanCacheMultiKS attaches an explicitly constructed keyspace-scoped
+// InstancePlanCache (and optional eviction cleanup hook) to a MultiKS Domain.
+func (do *Domain) SetInstancePlanCacheMultiKS(cache sessionctx.InstancePlanCache, cleanup func()) {
 	do.instancePlanCache = cache
 	if cleanup != nil {
 		do.addCloseHook(cleanup)
@@ -363,7 +363,7 @@ func (do *Domain) SetInstancePlanCacheThin(cache sessionctx.InstancePlanCache, c
 
 // HasOnDemandStatsLoader reports whether planning can trigger table stats loads.
 func (do *Domain) HasOnDemandStatsLoader() bool {
-	return do.IsThinMode() && config.GetGlobalConfig().MultiKeyspace.LazyStats
+	return do.IsMultiKSMode() && config.GetGlobalConfig().MultiKeyspace.LazyStats
 }
 
 // EnsureTableStatsLoaded reports whether the caller ran or waited for a load
@@ -381,17 +381,17 @@ func (do *Domain) EnsureTableStatsLoaded(ctx context.Context, physicalID int64) 
 	}
 
 	now := time.Now()
-	do.thin.statsMu.Lock()
-	if do.thin.statsAttempted == nil {
-		do.thin.statsAttempted = make(map[int64]time.Time)
-		do.thin.statsLoading = make(map[int64]chan struct{})
+	do.multiKS.statsMu.Lock()
+	if do.multiKS.statsAttempted == nil {
+		do.multiKS.statsAttempted = make(map[int64]time.Time)
+		do.multiKS.statsLoading = make(map[int64]chan struct{})
 	}
-	if ts, ok := do.thin.statsAttempted[physicalID]; ok && now.Sub(ts) < thinStatsRetryInterval {
-		do.thin.statsMu.Unlock()
+	if ts, ok := do.multiKS.statsAttempted[physicalID]; ok && now.Sub(ts) < multiKSStatsRetryInterval {
+		do.multiKS.statsMu.Unlock()
 		return false
 	}
-	if waitCh, inFlight := do.thin.statsLoading[physicalID]; inFlight {
-		do.thin.statsMu.Unlock()
+	if waitCh, inFlight := do.multiKS.statsLoading[physicalID]; inFlight {
+		do.multiKS.statsMu.Unlock()
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
@@ -399,14 +399,14 @@ func (do *Domain) EnsureTableStatsLoaded(ctx context.Context, physicalID int64) 
 		return true
 	}
 	doneCh := make(chan struct{})
-	do.thin.statsLoading[physicalID] = doneCh
-	do.thin.statsMu.Unlock()
+	do.multiKS.statsLoading[physicalID] = doneCh
+	do.multiKS.statsMu.Unlock()
 
 	defer func() {
-		do.thin.statsMu.Lock()
-		do.thin.statsAttempted[physicalID] = time.Now()
-		delete(do.thin.statsLoading, physicalID)
-		do.thin.statsMu.Unlock()
+		do.multiKS.statsMu.Lock()
+		do.multiKS.statsAttempted[physicalID] = time.Now()
+		delete(do.multiKS.statsLoading, physicalID)
+		do.multiKS.statsMu.Unlock()
 		close(doneCh)
 	}()
 
@@ -417,7 +417,7 @@ func (do *Domain) EnsureTableStatsLoaded(ctx context.Context, physicalID int64) 
 	loadCtx, cancel := context.WithTimeout(do.ctx, 5*time.Second)
 	defer cancel()
 	if err := sh.InitStats(loadCtx, do.InfoSchema(), physicalID); err != nil {
-		logutil.BgLogger().Warn("lazy thin stats load failed",
+		logutil.BgLogger().Warn("lazy MultiKS stats load failed",
 			zap.String("keyspace", do.store.GetKeyspace()),
 			zap.Int64("tableID", physicalID),
 			zap.Error(err))
@@ -426,9 +426,9 @@ func (do *Domain) EnsureTableStatsLoaded(ctx context.Context, physicalID int64) 
 }
 
 // LoadStatsNeededItems reports whether the planner should skip its usual stats
-// queues. Thin domains have no background workers, even when inline loading is disabled.
+// queues. MultiKS domains have no background workers, even when inline loading is disabled.
 func (do *Domain) LoadStatsNeededItems(ctx context.Context, inRestrictedSQL bool, items []model.StatsLoadItem) bool {
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		return false
 	}
 	if inRestrictedSQL || len(items) == 0 || !config.GetGlobalConfig().MultiKeyspace.LazyStats {
@@ -486,46 +486,46 @@ func (do *Domain) LoadStatsNeededItems(ctx context.Context, inRestrictedSQL bool
 	}
 
 	if len(negCacheItems) > 0 {
-		do.thin.statsMu.Lock()
-		if do.thin.statsItemAttempt == nil {
-			do.thin.statsItemAttempt = make(map[string]time.Time)
+		do.multiKS.statsMu.Lock()
+		if do.multiKS.statsItemAttempt == nil {
+			do.multiKS.statsItemAttempt = make(map[string]time.Time)
 		}
 		for _, item := range negCacheItems {
 			k := item.Key()
-			if ts, attempted := do.thin.statsItemAttempt[k]; attempted && now.Sub(ts) < thinStatsRetryInterval {
+			if ts, attempted := do.multiKS.statsItemAttempt[k]; attempted && now.Sub(ts) < multiKSStatsRetryInterval {
 				continue
 			}
 			toLoad = append(toLoad, item)
 		}
-		do.thin.statsMu.Unlock()
+		do.multiKS.statsMu.Unlock()
 	}
 
 	if len(toLoad) == 0 {
 		return true
 	}
 	if err := sh.LoadItemsInline(toLoad); err != nil {
-		logutil.BgLogger().Warn("lazy thin column stats load failed",
+		logutil.BgLogger().Warn("lazy MultiKS column stats load failed",
 			zap.String("keyspace", do.store.GetKeyspace()),
 			zap.Int("itemCount", len(toLoad)),
 			zap.Error(err))
 	}
 	if len(negCacheItems) > 0 {
 		doneAt := time.Now()
-		do.thin.statsMu.Lock()
+		do.multiKS.statsMu.Lock()
 		for _, item := range negCacheItems {
-			do.thin.statsItemAttempt[item.Key()] = doneAt
+			do.multiKS.statsItemAttempt[item.Key()] = doneAt
 		}
-		do.thin.statsMu.Unlock()
+		do.multiKS.statsMu.Unlock()
 	}
 	return true
 }
 
-// LoadPrivilegeAndSysVarThin initializes privilege handling (when loadPriv is
+// LoadPrivilegeAndSysVarMultiKS initializes privilege handling (when loadPriv is
 // true) and populates the sysvar cache using transient sessions, then runs a
 // single combined watch/fallback loop goroutine instead of two separate loops.
-func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
+func (do *Domain) LoadPrivilegeAndSysVarMultiKS(loadPriv bool) error {
 	if loadPriv {
-		do.privHandle = privileges.NewHandle(do.SysSessionPool(), &thinGlobalVarAccessor{do: do})
+		do.privHandle = privileges.NewHandle(do.SysSessionPool(), &multiKSGlobalVarAccessor{do: do})
 	}
 	if err := do.rebuildSysVarCache(nil); err != nil {
 		return err
@@ -541,14 +541,14 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 			privWatchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
 		}
 		sysVarWatchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
-		duration = thinCacheFallbackInterval
+		duration = multiKSCacheFallbackInterval
 	}
 
 	do.wg.Run(func() {
 		defer func() {
-			logutil.BgLogger().Info("thinCacheWatchLoop exited.")
+			logutil.BgLogger().Info("multiKSCacheWatchLoop exited.")
 		}()
-		defer util.Recover(metrics.LabelDomain, "thinCacheWatchLoop", nil, false)
+		defer util.Recover(metrics.LabelDomain, "multiKSCacheWatchLoop", nil, false)
 
 		ticker := time.NewTicker(duration)
 		defer ticker.Stop()
@@ -564,7 +564,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					if do.ctx.Err() != nil {
 						return
 					}
-					logutil.BgLogger().Warn("thin privilege watch channel closed")
+					logutil.BgLogger().Warn("MultiKS privilege watch channel closed")
 					privWatchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
 					privErrCnt++
 					event.All = true
@@ -592,7 +592,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 					if do.ctx.Err() != nil {
 						return
 					}
-					logutil.BgLogger().Warn("thin sysvar watch channel closed")
+					logutil.BgLogger().Warn("MultiKS sysvar watch channel closed")
 					sysVarWatchCh = do.etcdClient.Watch(do.ctx, ddlutil.SysVarCacheKey)
 					sysVarErrCnt++
 				} else {
@@ -601,7 +601,7 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 				err := do.rebuildSysVarCache(nil)
 				metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 				if err != nil {
-					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
+					logutil.BgLogger().Warn("MultiKS sysvar cache rebuild failed", zap.Error(err))
 				}
 				if sysVarErrCnt > 10 {
 					select {
@@ -625,17 +625,17 @@ func (do *Domain) LoadPrivilegeAndSysVarThin(loadPriv bool) error {
 				err := do.rebuildSysVarCache(nil)
 				metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()
 				if err != nil {
-					logutil.BgLogger().Warn("thin sysvar cache rebuild failed", zap.Error(err))
+					logutil.BgLogger().Warn("MultiKS sysvar cache rebuild failed", zap.Error(err))
 				}
 			}
 		}
-	}, "thinCacheWatchLoop")
+	}, "multiKSCacheWatchLoop")
 	return nil
 }
 
-// LoadStatsThin initializes a minimal StatsHandle with zero background workers
+// LoadStatsMultiKS initializes a minimal StatsHandle with zero background workers
 // (no auto-analyze, no stats owner campaign, no delta dumpers, no sub-loaders).
-func (do *Domain) LoadStatsThin(ctx context.Context) error {
+func (do *Domain) LoadStatsMultiKS(ctx context.Context) error {
 	statsHandle, err := handle.NewHandle(
 		ctx,
 		0,
@@ -656,35 +656,35 @@ func (do *Domain) LoadStatsThin(ctx context.Context) error {
 	return nil
 }
 
-// thinGlobalVarAccessor serves read-only global sysvar lookups for
+// multiKSGlobalVarAccessor serves read-only global sysvar lookups for
 // privileges.Handle directly from Domain's sysvar cache without pinning a
 // long-lived internal session.
-type thinGlobalVarAccessor struct {
+type multiKSGlobalVarAccessor struct {
 	do *Domain
 }
 
-var _ variable.GlobalVarAccessor = (*thinGlobalVarAccessor)(nil)
+var _ variable.GlobalVarAccessor = (*multiKSGlobalVarAccessor)(nil)
 
-func (a *thinGlobalVarAccessor) GetGlobalSysVar(name string) (string, error) {
+func (a *multiKSGlobalVarAccessor) GetGlobalSysVar(name string) (string, error) {
 	return a.do.GetGlobalVar(name)
 }
 
-func (*thinGlobalVarAccessor) SetGlobalSysVar(context.Context, string, string) error {
-	return errors.New("SetGlobalSysVar is not supported on thinGlobalVarAccessor")
+func (*multiKSGlobalVarAccessor) SetGlobalSysVar(context.Context, string, string) error {
+	return errors.New("SetGlobalSysVar is not supported on multiKSGlobalVarAccessor")
 }
 
-func (*thinGlobalVarAccessor) SetInstanceSysVar(context.Context, string, string) error {
-	return errors.New("SetInstanceSysVar is not supported on thinGlobalVarAccessor")
+func (*multiKSGlobalVarAccessor) SetInstanceSysVar(context.Context, string, string) error {
+	return errors.New("SetInstanceSysVar is not supported on multiKSGlobalVarAccessor")
 }
 
-func (*thinGlobalVarAccessor) SetGlobalSysVarOnly(context.Context, string, string, bool) error {
-	return errors.New("SetGlobalSysVarOnly is not supported on thinGlobalVarAccessor")
+func (*multiKSGlobalVarAccessor) SetGlobalSysVarOnly(context.Context, string, string, bool) error {
+	return errors.New("SetGlobalSysVarOnly is not supported on multiKSGlobalVarAccessor")
 }
 
-func (*thinGlobalVarAccessor) GetTiDBTableValue(string) (string, error) {
-	return "", errors.New("GetTiDBTableValue is not supported on thinGlobalVarAccessor")
+func (*multiKSGlobalVarAccessor) GetTiDBTableValue(string) (string, error) {
+	return "", errors.New("GetTiDBTableValue is not supported on multiKSGlobalVarAccessor")
 }
 
-func (*thinGlobalVarAccessor) SetTiDBTableValue(string, string, string) error {
-	return errors.New("SetTiDBTableValue is not supported on thinGlobalVarAccessor")
+func (*multiKSGlobalVarAccessor) SetTiDBTableValue(string, string, string) error {
+	return errors.New("SetTiDBTableValue is not supported on multiKSGlobalVarAccessor")
 }

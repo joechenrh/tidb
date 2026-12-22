@@ -964,26 +964,26 @@ func TestSubmitImportTaskNextgen(t *testing.T) {
 	})
 }
 
-func TestImportIntoThinModeFailFast(t *testing.T) {
+func TestImportIntoMultiKSModeFailFast(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_import (id int primary key)")
 
-	tk.Session().GetSessionVars().InMultiKSThinMode = true
+	tk.Session().GetSessionVars().InMultiKSMode = true
 	t.Cleanup(func() {
-		tk.Session().GetSessionVars().InMultiKSThinMode = false
+		tk.Session().GetSessionVars().InMultiKSMode = false
 	})
 
 	err := tk.QueryToErr("IMPORT INTO t_import FROM 's3://nonexistent-bucket/file.csv'")
 	require.Error(t, err)
 	require.ErrorIs(t, err, plannererrors.ErrNotSupportedYet)
-	require.Contains(t, err.Error(), "multi-keyspace thin pool mode")
+	require.Contains(t, err.Error(), "multi-keyspace pool mode")
 
 	err = tk.ExecToErr("CANCEL IMPORT JOB 1")
 	require.Error(t, err)
 	require.ErrorIs(t, err, plannererrors.ErrNotSupportedYet)
-	require.Contains(t, err.Error(), "multi-keyspace thin pool mode")
+	require.Contains(t, err.Error(), "multi-keyspace pool mode")
 
 	// Verify fail-fast left zero orphaned rows in mysql.tidb_import_jobs.
 	tk.MustQuery("select count(*) from mysql.tidb_import_jobs").Check(testkit.Rows("0"))

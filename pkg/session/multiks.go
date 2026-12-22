@@ -40,8 +40,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// ThinBootstrapOptions supplies the services owned by a tenant runtime.
-type ThinBootstrapOptions struct {
+// MultiKSBootstrapOptions supplies the services owned by a tenant runtime.
+type MultiKSBootstrapOptions struct {
 	PlanCache      sessionctx.InstancePlanCache
 	BindingCache   bindinfo.BindingCache
 	QueryGuard     domain.QueryGuard
@@ -55,8 +55,8 @@ type ThinBootstrapOptions struct {
 	SessionMgrFactory func(*domain.Domain) sessmgr.Manager
 }
 
-// BootstrapThinKeyspaceSession starts a tenant domain outside the global domain map.
-func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts ThinBootstrapOptions) (_ *domain.Domain, err error) {
+// BootstrapSessionMultiKS starts a tenant domain outside the global domain map.
+func BootstrapSessionMultiKS(ctx context.Context, store kv.Storage, opts MultiKSBootstrapOptions) (_ *domain.Domain, err error) {
 	if err = initLegacyECDSASessionToken(store, false); err != nil {
 		return nil, err
 	}
@@ -74,13 +74,13 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		return nil, err
 	}
 	domOpts := domainCreateOptions{
-		thinMode:       true,
-		thinCtx:        ctx,
+		multiKSMode:    true,
+		multiKSCtx:     ctx,
 		extWorkloadMgr: opts.ExtWorkloadMgr,
 		newEtcdClients: opts.NewEtcdClients,
 	}
 	if ver < currentBootstrapVersion {
-		logutil.BgLogger().Info("bootstrapping new keyspace in thin multi-keyspace mode",
+		logutil.BgLogger().Info("bootstrapping new keyspace in multi-keyspace mode",
 			zap.String("keyspace", store.GetKeyspace()),
 			zap.Int64("currVer", ver),
 			zap.Int64("targetVer", currentBootstrapVersion))
@@ -90,7 +90,7 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		if err = initLegacyECDSASessionToken(store, false); err != nil {
 			return nil, err
 		}
-	} else if err = checkAndInitThinMDL(store); err != nil {
+	} else if err = checkAndInitMultiKSMDL(store); err != nil {
 		return nil, err
 	}
 
@@ -110,29 +110,29 @@ func BootstrapThinKeyspaceSession(ctx context.Context, store kv.Storage, opts Th
 		}
 	}()
 
-	if err = validateAndInitThinSystemDBBaseline(ctx, store, dom); err != nil {
+	if err = validateAndInitMultiKSSystemDBBaseline(ctx, store, dom); err != nil {
 		return nil, err
 	}
 
-	if err = dom.StartThin(opts.RunDDL, opts.LazyDDL, opts.QueryGuard); err != nil {
+	if err = dom.StartMultiKS(opts.RunDDL, opts.LazyDDL, opts.QueryGuard); err != nil {
 		return nil, err
 	}
 
 	cfg := config.GetGlobalConfig()
-	if err = dom.LoadPrivilegeAndSysVarThin(!cfg.Security.SkipGrantTable); err != nil {
+	if err = dom.LoadPrivilegeAndSysVarMultiKS(!cfg.Security.SkipGrantTable); err != nil {
 		return nil, err
 	}
 	if err = dom.LoadBindingHandle(opts.BindingCache); err != nil {
 		return nil, err
 	}
-	if err = dom.LoadStatsThin(ctx); err != nil {
+	if err = dom.LoadStatsMultiKS(ctx); err != nil {
 		return nil, err
 	}
 	if opts.PlanCache != nil {
 		cache := opts.PlanCache
-		dom.SetInstancePlanCacheThin(cache, func() { cache.Evict(true) })
+		dom.SetInstancePlanCacheMultiKS(cache, func() { cache.Evict(true) })
 	} else {
-		dom.SetInstancePlanCacheThin(plannercore.NewInstancePlanCache(0, 0), nil)
+		dom.SetInstancePlanCacheMultiKS(plannercore.NewInstancePlanCache(0, 0), nil)
 	}
 	InitializeExternalWorkloadGCV2(ctx, store, dom, opts.ExtWorkloadMgr)
 	return dom, nil
@@ -181,15 +181,15 @@ func detachExternalWorkloadManager(dom *domain.Domain, mgr extworkload.Manager) 
 	}
 }
 
-// checkAndInitThinMDL enforces homogeneous MDL=ON admission across co-hosted
+// checkAndInitMultiKSMDL enforces homogeneous MDL=ON admission across co-hosted
 // keyspaces in a multi-keyspace TiDB pool.
-func checkAndInitThinMDL(store kv.Storage) error {
+func checkAndInitMultiKSMDL(store kv.Storage) error {
 	_, err := initMDLVariable(store, mdlInitRequireEnabled)
 	return err
 }
 
 // Tenant hydration must never change process-wide collation or time zone.
-func validateAndInitThinSystemDBBaseline(ctx context.Context, store kv.Storage, dom *domain.Domain) error {
+func validateAndInitMultiKSSystemDBBaseline(ctx context.Context, store kv.Storage, dom *domain.Domain) error {
 	sess, err := createSessionWithOpt(store, dom, dom.GetSchemaValidator(), dom.InfoCache(), nil)
 	if err != nil {
 		return err

@@ -2350,14 +2350,14 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, tk.Session().InSandBoxMode())
 
-	t.Run("thin session", func(t *testing.T) {
+	t.Run("MultiKS session", func(t *testing.T) {
 		codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1}, Name: "tenant"})
 		require.NoError(t, err)
 		tenant := &sessionTokenStore{Storage: store, codec: codec}
 		source := testkit.NewTestKit(t, tenant)
 		require.NoError(t, source.Session().Auth(user, tokenBytes, nil, nil))
 		se := testkit.NewTestKit(t, tenant).Session()
-		se.GetSessionVars().InMultiKSThinMode = true
+		se.GetSessionVars().InMultiKSMode = true
 		require.Error(t, se.Auth(user, tokenBytes, nil, nil))
 		otherID := uint32(2)
 		other, err := sessionstates.CreateSessionTokenForKeyspace("testuser", "localhost", &otherID)

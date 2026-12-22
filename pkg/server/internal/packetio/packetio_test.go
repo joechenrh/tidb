@@ -931,7 +931,7 @@ func (c *rwBytesConn) Write(p []byte) (int, error) {
 
 func TestReleaseIdleWriterAndReacquire(t *testing.T) {
 	conn := &rwBytesConn{}
-	pkt := New(util.NewBufferedReadConnWithSize(conn, util.ThinReaderSize))
+	pkt := New(util.NewBufferedReadConnWithSize(conn, util.MultiKSReaderSize))
 	require.NotNil(t, pkt.bufWriter)
 
 	// Empty pooled writer should be returned to pool.

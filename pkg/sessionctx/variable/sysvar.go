@@ -3071,7 +3071,7 @@ var defaultSysVars = []*SysVar{
 				s.EnableRedactLog = val
 			}
 			// NOTE: switch of errors is a singleton, thus we can not set it for different sessions
-			if s == nil || !s.InMultiKSThinMode {
+			if s == nil || !s.InMultiKSMode {
 				errors.RedactLogEnabled.Store(val)
 			}
 			return nil
@@ -4606,12 +4606,12 @@ func SysVarCacheValues(tableContents map[string]string) (session, global map[str
 
 // SysVarCacheValuesAndHooks snapshots cache values and applicable immutable hooks
 // together. Callers run the hooks after releasing the registry lock.
-func SysVarCacheValuesAndHooks(tableContents map[string]string, thin bool) (session, global map[string]string, hooks []*SysVar) {
-	return sysVarCacheValues(tableContents, true, thin)
+func SysVarCacheValuesAndHooks(tableContents map[string]string, multiKS bool) (session, global map[string]string, hooks []*SysVar) {
+	return sysVarCacheValues(tableContents, true, multiKS)
 }
 
-// ThinSessionDefault bounds worker fanout before bootstrap persists global defaults.
-func ThinSessionDefault(name, fallback string) string {
+// MultiKSSessionDefault bounds worker fanout before bootstrap persists global defaults.
+func MultiKSSessionDefault(name, fallback string) string {
 	switch name {
 	case vardef.TiDBExecutorConcurrency:
 		return "2"
@@ -4621,7 +4621,7 @@ func ThinSessionDefault(name, fallback string) string {
 	return fallback
 }
 
-func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool) (session, global map[string]string, hooks []*SysVar) {
+func sysVarCacheValues(tableContents map[string]string, collectHooks, multiKS bool) (session, global map[string]string, hooks []*SysVar) {
 	if deploymode.IsStarter() {
 		overrideSysVarWithConfig(tableContents)
 	}
@@ -4633,8 +4633,8 @@ func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool)
 		value := sv.Value
 		if tableValue, ok := tableContents[sv.Name]; ok && !sv.IsInitedFromConfig {
 			value = tableValue
-		} else if thin {
-			value = ThinSessionDefault(sv.Name, value)
+		} else if multiKS {
+			value = MultiKSSessionDefault(sv.Name, value)
 		}
 		// session cache stores non-skippable variables, which essentially means session scope.
 		// for historical purposes there are some globals, but these should eventually be removed.
@@ -4643,7 +4643,7 @@ func sysVarCacheValues(tableContents map[string]string, collectHooks, thin bool)
 		}
 		if sv.HasGlobalScope() {
 			global[sv.Name] = value
-			if collectHooks && sv.SetGlobal != nil && (!thin || sv.KeyspaceScopedHook) && !sv.SkipSysvarCache() {
+			if collectHooks && sv.SetGlobal != nil && (!multiKS || sv.KeyspaceScopedHook) && !sv.SkipSysvarCache() {
 				hooks = append(hooks, sv)
 			}
 		}

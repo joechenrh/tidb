@@ -24,14 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestThinRejectsIncompatibleSystemTZ(t *testing.T) {
+func TestMultiKSRejectsIncompatibleSystemTZ(t *testing.T) {
 	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	defer st.Close()
 	before, _ := timeutil.GetSystemTZ()
 	sysTZ := variable.GetSysVar(vardef.SystemTimeZone).Value
 	cacheSize := vardef.SchemaCacheSize.Load()
-	dom, err := BootstrapThinKeyspaceSession(t.Context(), st, ThinBootstrapOptions{})
+	dom, err := BootstrapSessionMultiKS(t.Context(), st, MultiKSBootstrapOptions{})
 	require.NoError(t, err)
 	defer dom.Close()
 	after, _ := timeutil.GetSystemTZ()
@@ -42,10 +42,10 @@ func TestThinRejectsIncompatibleSystemTZ(t *testing.T) {
 	require.NoError(t, err)
 	defer se.Close()
 	MustExec(t, se, "update mysql.tidb set variable_value=if(variable_value='UTC','Asia/Tokyo','UTC') where variable_name='system_tz'")
-	require.ErrorContains(t, validateAndInitThinSystemDBBaseline(t.Context(), st, dom), "system_tz")
+	require.ErrorContains(t, validateAndInitMultiKSSystemDBBaseline(t.Context(), st, dom), "system_tz")
 }
 
-func TestThinConcurrencyDefaults(t *testing.T) {
+func TestMultiKSConcurrencyDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		persisted      map[string]string
 		executor, scan string

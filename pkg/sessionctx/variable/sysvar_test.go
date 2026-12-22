@@ -2742,3 +2742,39 @@ func TestBaseSystemsCopyOnWrite(t *testing.T) {
 	require.Equal(t, "32", val2)
 	require.Equal(t, "32", base[vardef.TiDBInitChunkSize])
 }
+
+func TestApplyGlobalHook(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		multiKS, scoped, want bool
+	}{
+		{"single tenant process hook", false, false, true},
+		{"single tenant keyspace hook", false, true, true},
+		{"MultiKS process hook", true, false, false},
+		{"MultiKS keyspace hook", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := &SessionVars{InMultiKSMode: tc.multiKS}
+			calls := 0
+			sv := &SysVar{
+				Aliases:            []string{"alias"},
+				KeyspaceScopedHook: tc.scoped,
+				SetGlobal: func(ctx context.Context, s *SessionVars, val string) error {
+					calls++
+					require.Same(t, vars, s)
+					require.Equal(t, "42", val)
+					return context.Canceled
+				},
+			}
+			require.Equal(t, tc.want, sv.CanApplyGlobalHook(vars))
+			err := sv.ApplyGlobalHook(t.Context(), vars, "42")
+			if tc.want {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, calls)
+			} else {
+				require.NoError(t, err)
+				require.Zero(t, calls)
+			}
+		})
+	}
+}

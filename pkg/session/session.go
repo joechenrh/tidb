@@ -1467,7 +1467,7 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
 	dom := domain.GetDomain(s)
-	if !s.sessionVars.InRestrictedSQL && dom.IsThinMode() && !sv.AllowThinGlobalWrite() {
+	if !s.sessionVars.InRestrictedSQL && dom.IsMultiKSMode() && !sv.AllowMultiKSGlobalWrite() {
 		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
 			"SUPER or SYSTEM_VARIABLES_ADMIN (process-global variable cannot be modified in multi-keyspace pool mode)",
 		)
@@ -1477,10 +1477,10 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	}
 	// SysVar.SetGlobal is also called while rebuilding the sysvar cache. Keep
 	// the external notification on the explicit global update path, routing
-	// through the session's own Domain in thin multi-keyspace mode instead of
+	// through the session's own Domain in multi-keyspace mode instead of
 	// relying on a single-tenant process-wide callback.
 	if sv.Name == vardef.TiDBTTLJobEnable {
-		if dom.IsThinMode() {
+		if dom.IsMultiKSMode() {
 			if err = dom.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
 				return err
 			}
@@ -1520,7 +1520,7 @@ func (s *session) SetInstanceSysVar(ctx context.Context, name string, value stri
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
 	dom := domain.GetDomain(s)
-	if !s.sessionVars.InRestrictedSQL && dom.IsThinMode() {
+	if !s.sessionVars.InRestrictedSQL && dom.IsMultiKSMode() {
 		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(
 			"INSTANCE_ADMIN (SET INSTANCE is disabled in multi-keyspace pool mode)",
 		)
@@ -5043,7 +5043,7 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 		} else {
 			if deploymode.IsStarter() {
 				mgr := opts.extWorkloadMgr
-				if mgr == nil && !opts.thinMode {
+				if mgr == nil && !opts.multiKSMode {
 					mgr = extworkload.GetManagerFromStore(store)
 				}
 				shouldTerminate, err := extworkload.AbortGCV2ForUpgrade(context.Background(), mgr)
@@ -5054,7 +5054,7 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 					if intest.InTest {
 						return nil
 					}
-					if opts.thinMode {
+					if opts.multiKSMode {
 						return errors.New("GCV2 worker aborted before bootstrap upgrade")
 					}
 					releaseFn()
@@ -5070,8 +5070,8 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 	// MDL first and remember whether the upgrade needs the legacy migration.
 	mdlMigration := skipLegacyMDLMigration
 	var err error
-	if opts.thinMode {
-		err = checkAndInitThinMDL(store)
+	if opts.multiKSMode {
+		err = checkAndInitMultiKSMDL(store)
 	} else {
 		mdlMigration, err = initMDLForBootstrap(store, startMode)
 	}
@@ -5153,7 +5153,7 @@ func createSession(store kv.Storage) (*session, error) {
 func createSessionWithDomainOptions(store kv.Storage, opts domainCreateOptions) (*session, error) {
 	var dom *domain.Domain
 	var err error
-	if opts.thinMode {
+	if opts.multiKSMode {
 		dom, err = newDomain(store, nil, nil, opts)
 	} else {
 		dom, err = domap.getWithEtcdClient(store, nil, nil, opts)
@@ -5162,7 +5162,7 @@ func createSessionWithDomainOptions(store kv.Storage, opts domainCreateOptions) 
 		return nil, err
 	}
 	s, err := createSessionWithDomain(store, dom)
-	if err != nil && opts.thinMode {
+	if err != nil && opts.multiKSMode {
 		dom.Close()
 	}
 	return s, err
@@ -5221,9 +5221,9 @@ func createSessionWithOpt(
 	}
 	s.sessionVars = variable.NewSessionVars(s)
 	if dom != nil {
-		s.sessionVars.InMultiKSThinMode = dom.IsThinMode()
+		s.sessionVars.InMultiKSMode = dom.IsMultiKSMode()
 		s.sessionVars.KeyspaceVars = dom.KeyspaceVars()
-		s.sessionVars.TenantStats = dom.ThinStatistics()
+		s.sessionVars.TenantStats = dom.MultiKSStatistics()
 		s.sessionVars.StatsLoadSyncWait.Store(s.sessionVars.KeyspaceVars.StatsLoadSyncWait.Load())
 	}
 	s.exprctx = sessionexpr.NewExprContext(s)

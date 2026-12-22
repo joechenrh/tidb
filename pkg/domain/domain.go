@@ -135,11 +135,11 @@ var (
 )
 
 const (
-	indexUsageGCDuration      = 30 * time.Minute
-	systemSessionPoolSize     = 200
-	dxfSessionPoolSize        = 100
-	thinSystemSessionPoolSize = 16
-	thinInfoCacheLimit        = 2
+	indexUsageGCDuration         = 30 * time.Minute
+	systemSessionPoolSize        = 200
+	dxfSessionPoolSize           = 100
+	multiKSSystemSessionPoolSize = 16
+	multiKSInfoCacheLimit        = 2
 )
 
 // NewMockDomain is only used for test
@@ -251,8 +251,8 @@ type Domain struct {
 	crossKSSessFactoryGetter func(string, validatorapi.Validator) pools.Factory
 
 	ksVars *vardef.KeyspaceVars
-	// thin is set at construction only for a tenant in a multi-keyspace pool.
-	thin *thinRuntime
+	// multiKS is set at construction only for a tenant in a multi-keyspace pool.
+	multiKS *multiKSDomainState
 
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
@@ -397,7 +397,7 @@ func (do *Domain) LogSlowQuery(query *SlowQueryInfo) {
 
 // ShowSlowQuery returns the slow queries.
 func (do *Domain) ShowSlowQuery(showSlow *ast.ShowSlow) []*SlowQueryInfo {
-	if do.IsThinMode() {
+	if do.IsMultiKSMode() {
 		return nil
 	}
 	msg := &showSlowMessage{
@@ -507,15 +507,15 @@ func (do *Domain) Close() {
 		return
 	}
 	startTime := time.Now()
-	if do.IsThinMode() {
-		// Prevent concurrent AcquireThinDDL / SleepThinDDLIfIdle from racing
+	if do.IsMultiKSMode() {
+		// Prevent concurrent AcquireMultiKSDDL / SleepMultiKSDDLIfIdle from racing
 		// against do.ddl.Stop() on OwnerManager state.
-		do.thin.ddlMu.Lock()
-		if do.thin.ddlState.Load() != thinDDLClosed {
-			do.thin.ddlStateAtClose = do.ThinDDLState()
-			do.thin.ddlState.Store(thinDDLClosed)
+		do.multiKS.ddlMu.Lock()
+		if do.multiKS.ddlState.Load() != multiKSDDLClosed {
+			do.multiKS.ddlStateAtClose = do.MultiKSDDLState()
+			do.multiKS.ddlState.Store(multiKSDDLClosed)
 		}
-		do.thin.ddlMu.Unlock()
+		do.multiKS.ddlMu.Unlock()
 	}
 	if do.ddl != nil {
 		terror.Log(do.ddl.Stop())
@@ -609,10 +609,10 @@ func NewDomain(store kv.Storage, schemaLease time.Duration, statsLease time.Dura
 	return NewDomainWithEtcdClient(store, schemaLease, statsLease, dumpFileGcLease, factory, nil, nil, nil)
 }
 
-// NewThinDomain creates a lightweight Domain tailored for multi-keyspace pool
+// NewMultiKSDomain creates a lightweight Domain tailored for multi-keyspace pool
 // nodes (slim session pools, slim InfoCache, shared etcd transport, no
 // per-tenant global singleton clobbering). The domain owns both clients.
-func NewThinDomain(
+func NewMultiKSDomain(
 	store kv.Storage,
 	etcdClient, unprefixedEtcdCli *clientv3.Client,
 	schemaLease time.Duration,
@@ -621,7 +621,7 @@ func NewThinDomain(
 	schemaFilter issyncer.Filter,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
-	do := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, &thinRuntime{}, serverInfoSyncerOptions...)
+	do := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, &multiKSDomainState{}, serverInfoSyncerOptions...)
 	do.unprefixedEtcdCli = unprefixedEtcdCli
 	return do
 }
@@ -650,7 +650,7 @@ func newDomainImpl(
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
 	etcdClient *clientv3.Client,
 	schemaFilter issyncer.Filter,
-	thin *thinRuntime,
+	multiKS *multiKSDomainState,
 	serverInfoSyncerOptions ...serverinfo.SyncerOption,
 ) *Domain {
 	intest.Assert(schemaLease > 0, "schema lease should be a positive duration")
@@ -659,10 +659,10 @@ func newDomainImpl(
 	infoCacheLimit := int(ksVars.SchemaVersionCacheLimit.Load())
 	topNSlow := config.GetGlobalConfig().InMemSlowQueryTopNNum
 	recentSlow := config.GetGlobalConfig().InMemSlowQueryRecentNum
-	if thin != nil {
-		sysPoolSize = thinSystemSessionPoolSize
+	if multiKS != nil {
+		sysPoolSize = multiKSSystemSessionPoolSize
 		ksVars = vardef.NewKeyspaceVars()
-		infoCacheLimit = thinInfoCacheLimit
+		infoCacheLimit = multiKSInfoCacheLimit
 		topNSlow = 0
 		recentSlow = 0
 	}
@@ -673,7 +673,7 @@ func newDomainImpl(
 		statsLease:     statsLease,
 		schemaLease:    schemaLease,
 		slowQuery:      newTopNSlowQueries(topNSlow, time.Hour*24*7, recentSlow),
-		thin:           thin,
+		multiKS:        multiKS,
 		ksVars:         ksVars,
 
 		crossKSSessFactoryGetter: crossKSSessFactoryGetter,
@@ -695,8 +695,8 @@ func newDomainImpl(
 	do.infoCache = infoschema.NewCache(do.store, infoCacheLimit)
 	do.stopAutoAnalyze.Store(false)
 	do.wg = util.NewWaitGroupEnhancedWrapper("domain", do.exit, config.GetGlobalConfig().TiDBEnableExitCheck)
-	if do.IsThinMode() {
-		do.initThinDiagnostics()
+	if do.IsMultiKSMode() {
+		do.initMultiKSDiagnostics()
 	} else {
 		do.dxfSessionPool = createInternalSessionPool(dxfSessionPoolSize, factory)
 		do.dumpFileGcChecker = &dumpFileGcChecker{gcLease: dumpFileGcLease, paths: []string{replayer.GetPlanReplayerDirName(), GetOptimizerTraceDirName(), GetExtractTaskDirName()}}
@@ -716,7 +716,7 @@ func newDomainImpl(
 		isvalidator.New(do.schemaLease),
 		schemaFilter,
 	)
-	if thin == nil {
+	if multiKS == nil {
 		do.initDomainSysVars()
 	}
 
@@ -758,7 +758,7 @@ func (do *Domain) Init(
 ) error {
 	do.sysExecutorFactory = sysExecutorFactory
 	perfschema.Init()
-	if do.IsThinMode() && do.etcdClient != nil {
+	if do.IsMultiKSMode() && do.etcdClient != nil {
 		do.autoidClient = autoid.NewClientDiscover(do.etcdClient)
 	} else {
 		etcdStore, addrs, err := kvstore.GetEtcdAddrs(do.store)
@@ -830,7 +830,7 @@ func (do *Domain) Init(
 		ddl.WithExternalWorkloadManager(do.extWorkloadMgr),
 		ddl.WithKeyspaceVars(do.KeyspaceVars()),
 	}
-	if do.IsThinMode() {
+	if do.IsMultiKSMode() {
 		ddlOpts = append(ddlOpts, ddl.WithoutHostServices())
 	}
 	do.ddl, do.ddlExecutor = ddl.NewDDL(ctx, ddlOpts...)
@@ -852,8 +852,8 @@ func (do *Domain) Init(
 	// step 1: prepare the info/schema syncer which domain reload needed.
 	var err error
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
-	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.IsThinMode()
-	if do.IsThinMode() {
+	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard || do.IsMultiKSMode()
+	if do.IsMultiKSMode() {
 		ks := do.store.GetKeyspace()
 		do.info, err = infosync.NewKeyspaceInfoSyncer(ctx, ks, do.ddl.GetID(), do.ServerID,
 			do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
@@ -878,7 +878,7 @@ func (do *Domain) Init(
 	schemaVerSyncer.SetServerInfoSyncer(do.info.ServerInfoSyncer())
 
 	// step 2: initialize the global kill, which depends on `globalInfoSyncer`.`
-	if !do.IsThinMode() && config.GetGlobalConfig().EnableGlobalKill {
+	if !do.IsMultiKSMode() && config.GetGlobalConfig().EnableGlobalKill {
 		do.connIDAllocator = globalconn.NewGlobalAllocator(do.ServerID, config.GetGlobalConfig().Enable32BitsConnectionID)
 
 		if do.etcdClient != nil {
@@ -901,9 +901,9 @@ func (do *Domain) Init(
 	}
 
 	// should put `initResourceGroupsController` after fetching server ID.
-	// Thin multi-keyspace domains skip per-tenant resource group controllers to
+	// Multi-keyspace domains skip per-tenant resource group controllers to
 	// avoid O(N) PD watcher goroutines and global client-go interceptor clobbering.
-	if !do.IsThinMode() {
+	if !do.IsMultiKSMode() {
 		err = do.initResourceGroupsController(ctx, pdCli, do.ServerID())
 		if err != nil {
 			return err
@@ -1791,9 +1791,9 @@ func (do *Domain) InitBindingHandle() error {
 
 // LoadBindingHandle loads existing bindings without starting binding maintenance.
 func (do *Domain) LoadBindingHandle(cache bindinfo.BindingCache) error {
-	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.IsThinMode(), cache)
+	bh := bindinfo.NewBindingHandleWithVars(do.sysSessionPool, do.KeyspaceVars(), !do.IsMultiKSMode(), cache)
 	do.bindHandle.Store(bh)
-	if do.IsThinMode() {
+	if do.IsMultiKSMode() {
 		do.addCloseHook(bh.Close)
 	} else {
 		do.addCloseHook(func() { variable.UnregisterStatistics(bh) })
@@ -1801,11 +1801,11 @@ func (do *Domain) LoadBindingHandle(cache bindinfo.BindingCache) error {
 	return bh.LoadFromStorageToCache(true, false)
 }
 
-// ThinStatistics returns the tenant-scoped SHOW STATUS providers owned by this
-// thin Domain so status queries read per-keyspace values without touching the
+// MultiKSStatistics returns the tenant-scoped SHOW STATUS providers owned by this
+// MultiKS Domain so status queries read per-keyspace values without touching the
 // process-wide variable.statisticsList slice.
-func (do *Domain) ThinStatistics() []variable.Statistics {
-	if !do.IsThinMode() {
+func (do *Domain) MultiKSStatistics() []variable.Statistics {
+	if !do.IsMultiKSMode() {
 		return nil
 	}
 	var out []variable.Statistics

@@ -145,7 +145,7 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 			if !ok {
 				return nil, nil, fmt.Errorf("unknown keyspace %q", ks)
 			}
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+			dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 			if err != nil {
 				return nil, nil, err
 			}

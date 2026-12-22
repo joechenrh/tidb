@@ -324,7 +324,7 @@ func initFlagSet() *flag.FlagSet {
 	starterAdditionalParams = fset.String(nmStarterParams, "", "starter additional params in k=v,k=v format")
 
 	// Multi-Keyspace Pool
-	multiKeyspaceMode = flagBoolean(fset, nmMultiKeyspace, false, "enable native multi-keyspace thin-runtime pool mode")
+	multiKeyspaceMode = flagBoolean(fset, nmMultiKeyspace, false, "enable native multi-keyspace runtime pool mode")
 	multiKeyspaceIdleTimeout = fset.String(nmMultiKeyspaceIdleTimeout, "5m", "idle eviction timeout for inactive keyspaces in multi-keyspace mode")
 	multiKeyspaceMaxActive = fset.Int(nmMultiKeyspaceMaxActive, 1000, "maximum simultaneously hydrated keyspaces in multi-keyspace mode")
 

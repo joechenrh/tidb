@@ -70,7 +70,7 @@ func (rpcMemoryGuard) Admit(context.Context, ast.StmtNode, *variable.SessionVars
 	return nil, nil
 }
 
-func TestRPCServerThinMemory(t *testing.T) {
+func TestRPCServerMultiKSMemory(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) {
 		c.MultiKeyspace.Enabled = true
@@ -80,7 +80,7 @@ func TestRPCServerThinMemory(t *testing.T) {
 	require.NoError(t, err)
 	defer st.Close()
 	guard := rpcMemoryGuard{tracker: memory.NewTracker(memory.LabelForSession, 64<<20)}
-	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{QueryGuard: guard})
+	dom, err := session.BootstrapSessionMultiKS(t.Context(), st, session.MultiKSBootstrapOptions{QueryGuard: guard})
 	require.NoError(t, err)
 	defer dom.Close()
 	se, _, err := (&rpcServer{dom: dom}).createSession(nil)
@@ -99,7 +99,7 @@ func TestInternalSessionIsolation(t *testing.T) {
 	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
 	defer st.Close()
-	dom, err := session.BootstrapThinKeyspaceSession(t.Context(), st, session.ThinBootstrapOptions{})
+	dom, err := session.BootstrapSessionMultiKS(t.Context(), st, session.MultiKSBootstrapOptions{})
 	require.NoError(t, err)
 	defer dom.Close()
 	s := &Server{}

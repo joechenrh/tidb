@@ -158,7 +158,7 @@ func TestAuditAcquireHydratedForRPCNeverCrossRoutesTenants(t *testing.T) {
 			if err != nil {
 				return nil, nil, err
 			}
-			dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+			dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 			if err != nil {
 				_ = st.Close()
 				return nil, nil, err

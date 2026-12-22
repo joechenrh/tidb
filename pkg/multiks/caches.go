@@ -103,10 +103,10 @@ func (s *scopedInstancePlanCache) SetLimits(_, _ int64) {
 	// Only the manager controls the shared budget.
 }
 
-// thinBindingCache is a zero-goroutine BindingCache backed by an ordinary Go map
+// multiKSBindingCache is a zero-goroutine BindingCache backed by an ordinary Go map
 // for multi-keyspace pool mode. Maps are lazily allocated on first SetBinding so
 // keyspaces with no bindings incur zero heap allocations and zero goroutines.
-type thinBindingCache struct {
+type multiKSBindingCache struct {
 	mu          sync.RWMutex
 	bindings    map[string]*bindinfo.Binding
 	digestBiMap bindinfo.DigestBiMap
@@ -114,7 +114,7 @@ type thinBindingCache struct {
 	maxCost     int64
 }
 
-func (c *thinBindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (*bindinfo.Binding, bool) {
+func (c *multiKSBindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (*bindinfo.Binding, bool) {
 	c.mu.RLock()
 	if len(c.bindings) == 0 {
 		c.mu.RUnlock()
@@ -138,13 +138,13 @@ func (c *thinBindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest s
 	return bindinfo.CrossDBMatchBindings(sctx, tableNames, possibleBindings)
 }
 
-func (c *thinBindingCache) GetBinding(sqlDigest string) *bindinfo.Binding {
+func (c *multiKSBindingCache) GetBinding(sqlDigest string) *bindinfo.Binding {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.bindings[sqlDigest]
 }
 
-func (c *thinBindingCache) GetAllBindings() []*bindinfo.Binding {
+func (c *multiKSBindingCache) GetAllBindings() []*bindinfo.Binding {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(c.bindings) == 0 {
@@ -157,7 +157,7 @@ func (c *thinBindingCache) GetAllBindings() []*bindinfo.Binding {
 	return res
 }
 
-func (c *thinBindingCache) SetBinding(sqlDigest string, binding *bindinfo.Binding) error {
+func (c *multiKSBindingCache) SetBinding(sqlDigest string, binding *bindinfo.Binding) error {
 	p := parser.New()
 	stmt, err := p.ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
 	if err != nil {
@@ -182,13 +182,13 @@ func (c *thinBindingCache) SetBinding(sqlDigest string, binding *bindinfo.Bindin
 	return nil
 }
 
-func (c *thinBindingCache) RemoveBinding(sqlDigest string) {
+func (c *multiKSBindingCache) RemoveBinding(sqlDigest string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.removeLocked(sqlDigest)
 }
 
-func (c *thinBindingCache) removeLocked(sqlDigest string) {
+func (c *multiKSBindingCache) removeLocked(sqlDigest string) {
 	if old, ok := c.bindings[sqlDigest]; ok {
 		c.memUsage -= int64(old.Size())
 		delete(c.bindings, sqlDigest)
@@ -196,14 +196,14 @@ func (c *thinBindingCache) removeLocked(sqlDigest string) {
 	}
 }
 
-func (c *thinBindingCache) SetMemCapacity(capacity int64) {
+func (c *multiKSBindingCache) SetMemCapacity(capacity int64) {
 	c.mu.Lock()
 	c.maxCost = capacity
 	c.evictLocked(0)
 	c.mu.Unlock()
 }
 
-func (c *thinBindingCache) evictLocked(incoming int64) {
+func (c *multiKSBindingCache) evictLocked(incoming int64) {
 	if c.maxCost <= 0 {
 		return
 	}
@@ -215,25 +215,25 @@ func (c *thinBindingCache) evictLocked(incoming int64) {
 	}
 }
 
-func (c *thinBindingCache) GetMemUsage() int64 {
+func (c *multiKSBindingCache) GetMemUsage() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.memUsage
 }
 
-func (c *thinBindingCache) GetMemCapacity() int64 {
+func (c *multiKSBindingCache) GetMemCapacity() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.maxCost
 }
 
-func (c *thinBindingCache) Size() int {
+func (c *multiKSBindingCache) Size() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.bindings)
 }
 
-func (c *thinBindingCache) Close() {
+func (c *multiKSBindingCache) Close() {
 	c.mu.Lock()
 	c.bindings = nil
 	c.digestBiMap = nil

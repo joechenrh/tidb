@@ -137,7 +137,7 @@ func (e *slowQueryRetriever) initialize(ctx context.Context, sctx sessionctx.Con
 	e.checker = &slowLogChecker{
 		hasProcessPriv:   hasProcessPriv,
 		user:             sctx.GetSessionVars().User,
-		filterByKeyspace: sctx.GetSessionVars().InMultiKSThinMode,
+		filterByKeyspace: sctx.GetSessionVars().InMultiKSMode,
 		keyspaceName:     kv.KeyspaceName(sctx.GetStore()),
 	}
 	e.stats = &slowQueryRuntimeStats{}
@@ -334,7 +334,7 @@ type slowLogChecker struct {
 	// Below fields is used to check slow log time valid.
 	enableTimeCheck bool
 	timeRanges      []*timeRange
-	// Below fields isolate multi-keyspace thin pool tenants.
+	// Below fields isolate multi-keyspace pool tenants.
 	filterByKeyspace bool
 	keyspaceName     string
 }

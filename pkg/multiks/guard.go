@@ -69,7 +69,7 @@ func (g *tenantGuard) Admit(ctx context.Context, stmt ast.StmtNode, vars *variab
 	if vars.InRestrictedSQL {
 		return nil, nil
 	}
-	guarded, heavy := classifyThinQuery(stmt, vars)
+	guarded, heavy := classifyMultiKSQuery(stmt, vars)
 	if !guarded {
 		return nil, nil
 	}
@@ -77,7 +77,7 @@ func (g *tenantGuard) Admit(ctx context.Context, stmt ast.StmtNode, vars *variab
 	if err != nil || release == nil {
 		return nil, err
 	}
-	return &thinQuerySlot{guard: g, heavy: heavy, releaseFn: release}, nil
+	return &multiKSQuerySlot{guard: g, heavy: heavy, releaseFn: release}, nil
 }
 
 // acquire limits heavy queries per keyspace and across the pool.
@@ -158,7 +158,7 @@ func (*keyspaceMemExceedAction) GetPriority() int64 {
 	return memory.DefPanicPriority
 }
 
-// classifyThinQuery classifies a user SQL statement for per-keyspace
+// classifyMultiKSQuery classifies a user SQL statement for per-keyspace
 // concurrency admission:
 //   - guard=false: transaction/session lifecycle statements and DDL bypass limiting.
 //     DDL can wait for MDL held by a transaction that needs another query slot.
@@ -167,7 +167,7 @@ func (*keyspaceMemExceedAction) GetPriority() int64 {
 //     the same tenant cannot starve its own online point queries.
 //   - guard=true, heavy=true: joins, aggregations, sorting, unions, subqueries,
 //     and batch operations compete for the bounded heavy-query semaphore.
-func classifyThinQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard bool, heavy bool) {
+func classifyMultiKSQuery(stmtNode ast.StmtNode, vars *variable.SessionVars) (guard bool, heavy bool) {
 	if exec, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		// Binary execution carries the prepared statement directly. SQL EXECUTE may only have its name.
 		prepared := exec.PrepStmt
@@ -276,17 +276,17 @@ func containsSubqueryOrAgg(node ast.Node) bool {
 }
 
 // A detached cursor retains the admission policy but owns no slot between fetches.
-type thinQuerySlot struct {
+type multiKSQuerySlot struct {
 	guard     *tenantGuard
 	heavy     bool
 	releaseFn func()
 }
 
-func (s *thinQuerySlot) Release() {
+func (s *multiKSQuerySlot) Release() {
 	s.releaseFn()
 }
 
-func (s *thinQuerySlot) WrapDetached(rs sqlexec.RecordSet) sqlexec.RecordSet {
+func (s *multiKSQuerySlot) WrapDetached(rs sqlexec.RecordSet) sqlexec.RecordSet {
 	return &admittedCursorRecordSet{RecordSet: rs, guard: s.guard, heavy: s.heavy}
 }
 
@@ -306,21 +306,21 @@ func (r *admittedCursorRecordSet) Next(ctx context.Context, req *chunk.Chunk) er
 }
 
 // Point gets bypass the session's normal result wrapper.
-func (s *thinQuerySlot) WrapPointGet(rs domain.PointGetResult) domain.PointGetResult {
-	return &thinPointGetResult{PointGetResult: rs, slot: s}
+func (s *multiKSQuerySlot) WrapPointGet(rs domain.PointGetResult) domain.PointGetResult {
+	return &multiKSPointGetResult{PointGetResult: rs, slot: s}
 }
 
-type thinPointGetResult struct {
+type multiKSPointGetResult struct {
 	domain.PointGetResult
-	slot *thinQuerySlot
+	slot *multiKSQuerySlot
 }
 
-func (r *thinPointGetResult) Close() error {
+func (r *multiKSPointGetResult) Close() error {
 	defer r.slot.Release()
 	return r.PointGetResult.Close()
 }
 
-func (r *thinPointGetResult) TryDetach() (sqlexec.RecordSet, bool, error) {
+func (r *multiKSPointGetResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 	detached, ok, err := r.PointGetResult.TryDetach()
 	if !ok || err != nil {
 		return detached, ok, err

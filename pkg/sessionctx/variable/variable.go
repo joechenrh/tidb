@@ -370,17 +370,17 @@ type SysVar struct {
 	// KeyspaceScopedHook marks a SysVar whose SetGlobal/GetGlobal hooks operate
 	// exclusively on tenant-isolated state (such as SessionVars.KeyspaceVars or
 	// SessionVars itself) rather than process-wide singletons, making it safe to
-	// execute in multi-keyspace pool (thin) mode.
+	// execute in multi-keyspace pool mode.
 	KeyspaceScopedHook bool
 	// RequireDynamicPrivileges is a function to return a dynamic privilege list to check the set sysvar privilege
 	RequireDynamicPrivileges func(isGlobal bool, sem bool) []string
 }
 
-// AllowThinGlobalWrite reports whether SET GLOBAL is safe and permitted for
-// this system variable inside a multi-keyspace shared pool (thin mode).
+// AllowMultiKSGlobalWrite reports whether SET GLOBAL is safe and permitted for
+// this system variable inside a multi-keyspace shared pool.
 // Physical Pod / instance-scoped variables, PD GlobalConfig variables, and
 // unmigrated process-global hooks are strictly rejected (Fail-Closed).
-func (sv *SysVar) AllowThinGlobalWrite() bool {
+func (sv *SysVar) AllowMultiKSGlobalWrite() bool {
 	if sv == nil || !sv.HasGlobalScope() || sv.HasInstanceScope() || sv.GlobalConfigName != "" {
 		return false
 	}
@@ -395,7 +395,7 @@ func (sv *SysVar) AllowThinGlobalWrite() bool {
 
 // GetGlobalFromHook calls the GetSession func if it exists.
 func (sv *SysVar) GetGlobalFromHook(ctx context.Context, s *SessionVars) (string, error) {
-	if s != nil && s.InMultiKSThinMode && sv.AllowThinGlobalWrite() && sv.SetGlobal != nil && !sv.KeyspaceScopedHook {
+	if s != nil && s.InMultiKSMode && sv.AllowMultiKSGlobalWrite() && sv.SetGlobal != nil && !sv.KeyspaceScopedHook {
 		if s.GlobalVarsAccessor != nil {
 			return s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name)
 		}
@@ -469,12 +469,23 @@ func (sv *SysVar) SetSessionFromHook(s *SessionVars, val string) error {
 	return nil
 }
 
-// SetGlobalFromHook calls the SetGlobal func if it exists.
+// CanApplyGlobalHook reports whether the session may run this variable's global hook.
+func (sv *SysVar) CanApplyGlobalHook(s *SessionVars) bool {
+	return sv != nil && sv.SetGlobal != nil && (s == nil || !s.InMultiKSMode || sv.KeyspaceScopedHook)
+}
+
+// ApplyGlobalHook replays a global hook without updating aliases.
+func (sv *SysVar) ApplyGlobalHook(ctx context.Context, s *SessionVars, val string) error {
+	if sv.CanApplyGlobalHook(s) {
+		return sv.SetGlobal(ctx, s, val)
+	}
+	return nil
+}
+
+// SetGlobalFromHook runs the applicable global hook or propagates the value to aliases.
 func (sv *SysVar) SetGlobalFromHook(ctx context.Context, s *SessionVars, val string, skipAliases bool) error {
-	if sv.SetGlobal != nil {
-		if s == nil || !s.InMultiKSThinMode || sv.KeyspaceScopedHook {
-			return sv.SetGlobal(ctx, s, val)
-		}
+	if sv.CanApplyGlobalHook(s) {
+		return sv.SetGlobal(ctx, s, val)
 	}
 
 	// Call the SetGlobalSysVarOnly function on all the aliases for this sysVar

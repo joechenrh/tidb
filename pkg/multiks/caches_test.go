@@ -33,11 +33,11 @@ import (
 )
 
 // BootstrapOptionsForTest keeps mock-store hydration on the manager's cache policy.
-func (m *Manager) BootstrapOptionsForTest(store kv.Storage) session.ThinBootstrapOptions {
-	return session.ThinBootstrapOptions{
+func (m *Manager) BootstrapOptionsForTest(store kv.Storage) session.MultiKSBootstrapOptions {
+	return session.MultiKSBootstrapOptions{
 		RunDDL: true, LazyDDL: true,
 		PlanCache:    m.scopedPlanCache(store),
-		BindingCache: &thinBindingCache{},
+		BindingCache: &multiKSBindingCache{},
 	}
 }
 
@@ -82,8 +82,8 @@ func TestScopedInstancePlanCacheIsolationAndCleanup(t *testing.T) {
 	require.Equal(t, int64(1), other.planCache.Size())
 }
 
-func TestThinBindingCacheBasicOperations(t *testing.T) {
-	c := &thinBindingCache{maxCost: 1 << 20}
+func TestMultiKSBindingCacheBasicOperations(t *testing.T) {
+	c := &multiKSBindingCache{maxCost: 1 << 20}
 	defer c.Close()
 
 	require.Equal(t, 0, c.Size())
@@ -110,7 +110,7 @@ func TestThinBindingCacheBasicOperations(t *testing.T) {
 	require.Zero(t, c.Size())
 }
 
-func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {
+func TestAuditMultiKSBindingCacheEnforcesMaxCost(t *testing.T) {
 	restore := config.RestoreFunc()
 	defer restore()
 	config.UpdateGlobal(func(conf *config.Config) {
@@ -121,7 +121,7 @@ func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 
-	dom, err := session.BootstrapThinKeyspaceSession(context.Background(), store, session.ThinBootstrapOptions{BindingCache: &thinBindingCache{}, RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapSessionMultiKS(context.Background(), store, session.MultiKSBootstrapOptions{BindingCache: &multiKSBindingCache{}, RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
@@ -151,7 +151,7 @@ func TestAuditThinBindingCacheEnforcesMaxCost(t *testing.T) {
 		_, err := se.Execute(context.Background(), fmt.Sprintf("CREATE GLOBAL BINDING FOR %s USING %s", orig, bound))
 		require.NoError(t, err)
 	}
-	require.LessOrEqual(t, bh.GetMemUsage(), int64(2048), "thinBindingCache must enforce maxCost memory cap")
+	require.LessOrEqual(t, bh.GetMemUsage(), int64(2048), "multiKSBindingCache must enforce maxCost memory cap")
 
 	// Shrinking capacity dynamically must also evict existing cached bindings down to the new cap.
 	bh.SetMemCapacity(600)
@@ -192,12 +192,12 @@ func TestAuditScopedInstancePlanCacheLimitsAndKeyspaceIncarnations(t *testing.T)
 	require.NoError(t, err)
 	defer func() { _ = st2.Close() }()
 
-	dom1, err := session.BootstrapThinKeyspaceSession(context.Background(), st1, m.BootstrapOptionsForTest(st1))
+	dom1, err := session.BootstrapSessionMultiKS(context.Background(), st1, m.BootstrapOptionsForTest(st1))
 	require.NoError(t, err)
 	closeFirst := sync.OnceFunc(dom1.Close)
 	defer closeFirst()
 
-	dom2, err := session.BootstrapThinKeyspaceSession(context.Background(), st2, m.BootstrapOptionsForTest(st2))
+	dom2, err := session.BootstrapSessionMultiKS(context.Background(), st2, m.BootstrapOptionsForTest(st2))
 	require.NoError(t, err)
 	defer dom2.Close()
 

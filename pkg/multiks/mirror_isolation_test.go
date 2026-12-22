@@ -189,7 +189,7 @@ func newTestPodRuntime(
 		if err != nil {
 			return nil, nil, err
 		}
-		dom, err := session.BootstrapThinKeyspaceSession(hCtx, st, pod.Manager().BootstrapOptionsForTest(st))
+		dom, err := session.BootstrapSessionMultiKS(hCtx, st, pod.Manager().BootstrapOptionsForTest(st))
 		if err != nil {
 			_ = st.Close()
 			return nil, nil, err
@@ -473,7 +473,7 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 	{
 		stNoMDL, err := openStore("ks_legacy_no_mdl")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stNoMDL, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		domTmp, err := session.BootstrapSessionMultiKS(ctx, stNoMDL, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		domTmp.Close()
 		err = kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnDDL), stNoMDL, true, func(_ context.Context, txn kv.Transaction) error {
@@ -485,7 +485,7 @@ func TestHeterogeneousKeyspaceAdmissionFailClosed(t *testing.T) {
 	{
 		stOldCol, err := openStore("ks_legacy_oldcol")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stOldCol, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		domTmp, err := session.BootstrapSessionMultiKS(ctx, stOldCol, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		seTmp, err := session.CreateSessionWithDomain(stOldCol, domTmp)
 		require.NoError(t, err)
@@ -552,7 +552,7 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = st.Close() }()
 
-	dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+	dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 	require.NoError(t, err)
 	defer dom.Close()
 
@@ -589,7 +589,7 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 	mustExecSQL(ctx, t, se, "SET SESSION sql_mode = ''")
 }
 
-// TestThinKeyspaceLazyUpgradeAndFaultIsolation verifies that:
+// TestMultiKSKeyspaceLazyUpgradeAndFaultIsolation verifies that:
 //  1. An older-version keyspace lazily runs per-keyspace system-table upgrade
 //     on first hydration inside PodRuntime and serves traffic cleanly;
 //  2. A corrupted keyspace failing mid-upgrade (previously triggering
@@ -599,7 +599,7 @@ func TestPodScopedVariablesStrictRejectionAndShowGlobalVariables(t *testing.T) {
 //     mutating process-wide MDL state;
 //  4. SHOW STATUS (e.g. ddl_schema_version) is isolated per tenant without
 //     leaking through the process-wide statisticsList.
-func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
+func TestMultiKSKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	enableMultiKSConfigForTest(t)
 	ctx := context.Background()
 
@@ -634,7 +634,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	{
 		stUpg, err := openStore("ks_upgrade")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stUpg, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		domTmp, err := session.BootstrapSessionMultiKS(ctx, stUpg, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		seTmp, err := session.CreateSessionWithDomain(stUpg, domTmp)
 		require.NoError(t, err)
@@ -654,7 +654,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	{
 		stCorrupt, err := openStore("ks_corrupt_upgrade")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stCorrupt, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		domTmp, err := session.BootstrapSessionMultiKS(ctx, stCorrupt, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		mysqlDB, ok := domTmp.InfoSchema().SchemaByName(ast.NewCIStr("mysql"))
 		require.True(t, ok)
@@ -680,7 +680,7 @@ func TestThinKeyspaceLazyUpgradeAndFaultIsolation(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		stNoMDL, err := openStore("ks_upgrade_no_mdl")
 		require.NoError(t, err)
-		domTmp, err := session.BootstrapThinKeyspaceSession(ctx, stNoMDL, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true})
+		domTmp, err := session.BootstrapSessionMultiKS(ctx, stNoMDL, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
 		require.NoError(t, err)
 		seTmp, err := session.CreateSessionWithDomain(stNoMDL, domTmp)
 		require.NoError(t, err)
@@ -849,11 +849,11 @@ func (m *recordingCloudExtWorkloadMgr) snapshot() cloudExtWorkloadSnapshot {
 	}
 }
 
-// TestThinCloudExternalWorkloadIsolation verifies that co-hosted cloud tenants
+// TestMultiKSCloudExternalWorkloadIsolation verifies that co-hosted cloud tenants
 // independently coordinate GCV2, TTL, and Auto-Analyze settings with their own
 // per-keyspace extworkload.Manager instances (zero cross-tenant global leakage)
 // and deterministically close their external workload managers upon eviction.
-func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
+func TestMultiKSCloudExternalWorkloadIsolation(t *testing.T) {
 	enableMultiKSConfigForTest(t)
 	ctx := context.Background()
 
@@ -879,7 +879,7 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 			return nil, nil, err
 		}
 		recMgr := &recordingCloudExtWorkloadMgr{meta: meta}
-		dom, err := session.BootstrapThinKeyspaceSession(ctx, st, session.ThinBootstrapOptions{RunDDL: true, LazyDDL: true, ExtWorkloadMgr: recMgr})
+		dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true, ExtWorkloadMgr: recMgr})
 		if err != nil {
 			_ = recMgr.Close()
 			_ = st.Close()
@@ -948,7 +948,7 @@ func TestThinCloudExternalWorkloadIsolation(t *testing.T) {
 	require.True(t, mgrB.snapshot().closed)
 }
 
-func TestThinSQLRegressionBugFixes(t *testing.T) {
+func TestMultiKSSQLRegressionBugFixes(t *testing.T) {
 	enableMultiKSConfigForTest(t)
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.MultiKeyspace.SharedPlanCacheMB = 16
@@ -1182,7 +1182,7 @@ func TestR1KeyspaceObservabilityAndServerInfo(t *testing.T) {
 // TestR2DiagnosticTableIsolationAndImportIntoGuardrail verifies dual-tenant
 // isolation on process-wide diagnostic tables (STATEMENTS_SUMMARY* v1/v2,
 // SLOW_QUERY, DEADLOCKS, TRX_SUMMARY) and fail-fast IMPORT INTO rejection in
-// Thin Multi-Keyspace Pool mode.
+// Multi-Keyspace Pool mode.
 func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 	enableMultiKSConfigForTest(t)
 
@@ -1232,13 +1232,13 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		require.NoError(t, err)
 		defer seAlpha.Close()
 		require.NoError(t, seAlpha.Auth(&rootIdentity, nil, nil, nil))
-		require.True(t, seAlpha.GetSessionVars().InMultiKSThinMode)
+		require.True(t, seAlpha.GetSessionVars().InMultiKSMode)
 
 		seBeta, err := session.CreateSessionWithDomain(hBeta.Store(), hBeta.Domain())
 		require.NoError(t, err)
 		defer seBeta.Close()
 		require.NoError(t, seBeta.Auth(&rootIdentity, nil, nil, nil))
-		require.True(t, seBeta.GetSessionVars().InMultiKSThinMode)
+		require.True(t, seBeta.GetSessionVars().InMultiKSMode)
 
 		mustExecSQL(ctx, t, seAlpha, "CREATE DATABASE r2_db")
 		mustExecSQL(ctx, t, seAlpha, "CREATE TABLE r2_db.t (id INT PRIMARY KEY, v VARCHAR(32))")
@@ -1362,15 +1362,15 @@ func TestR2DiagnosticTableIsolationAndImportIntoGuardrail(t *testing.T) {
 		alphaRecorder.Clean()
 		require.NotEmpty(t, betaRecorder.DumpTrxSummary())
 
-		// 5. IMPORT INTO & CANCEL IMPORT JOB fail-fast guardrail in Thin Pool mode.
+		// 5. IMPORT INTO & CANCEL IMPORT JOB fail-fast guardrail in MultiKS Pool mode.
 		impErr := execSQLErr(ctx, seAlpha, "IMPORT INTO r2_db.t FROM 's3://bucket/nonexistent.csv'")
 		require.Error(t, impErr)
-		require.Contains(t, impErr.Error(), "multi-keyspace thin pool mode")
+		require.Contains(t, impErr.Error(), "multi-keyspace pool mode")
 		require.Equal(t, "0", mustQuerySingleString(ctx, t, seAlpha, "SELECT COUNT(*) FROM mysql.tidb_import_jobs"))
 
 		cancelErr := execSQLErr(ctx, seAlpha, "CANCEL IMPORT JOB 1")
 		require.Error(t, cancelErr)
-		require.Contains(t, cancelErr.Error(), "multi-keyspace thin pool mode")
+		require.Contains(t, cancelErr.Error(), "multi-keyspace pool mode")
 	})
 
 	t.Run("v2_persistent_stmt_summary", func(t *testing.T) {

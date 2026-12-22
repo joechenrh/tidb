@@ -225,7 +225,7 @@ func (r *stmtSummaryRetrieverV2) initEvictedRowsReader(sctx sessionctx.Context) 
 	var rows [][]types.Datum
 
 	var row []types.Datum
-	if sctx.GetSessionVars().InMultiKSThinMode {
+	if sctx.GetSessionVars().InMultiKSMode {
 		row = r.stmtSummary.EvictedForKeyspace(kv.KeyspaceName(sctx.GetStore()))
 	} else {
 		row = r.stmtSummary.Evicted()
@@ -268,7 +268,7 @@ func (r *stmtSummaryRetrieverV2) initSummaryRowsReader(ctx context.Context, sctx
 
 	mem := stmtsummaryv2.NewMemReader(stmtSummary, columns, instanceAddr, tz, user, priv, digests, timeRanges)
 	var historyOpts []stmtsummaryv2.HistoryReaderOption
-	if vars.InMultiKSThinMode {
+	if vars.InMultiKSMode {
 		ksName := kv.KeyspaceName(sctx.GetStore())
 		mem.SetKeyspaceFilter(ksName)
 		historyOpts = append(historyOpts, stmtsummaryv2.WithHistoryKeyspaceFilter(ksName))

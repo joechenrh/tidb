@@ -1930,9 +1930,9 @@ type SessionVars struct {
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
 
-	// InMultiKSThinMode reports whether this session belongs to a lightweight
+	// InMultiKSMode reports whether this session belongs to a lightweight
 	// tenant Domain inside a multi-keyspace TiDB pool.
-	InMultiKSThinMode bool
+	InMultiKSMode bool
 
 	// PlacementResourceGroup is assigned by the pod and may be absent from SQL metadata.
 	PlacementResourceGroup string
@@ -1942,7 +1942,7 @@ type SessionVars struct {
 	KeyspaceVars *vardef.KeyspaceVars
 
 	// TenantStats holds per-tenant Statistics providers (such as BindingHandle
-	// and DDL) in multi-keyspace thin mode so SHOW STATUS stays tenant-isolated
+	// and DDL) in multi-keyspace mode so SHOW STATUS stays tenant-isolated
 	// without registering into the process-wide statisticsList.
 	TenantStats []Statistics
 }
