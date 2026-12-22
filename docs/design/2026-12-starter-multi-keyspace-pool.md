@@ -339,7 +339,9 @@ Measured against live local API v2 PD + TiKV clusters:
 1. **Pre-bootstrapped Keyspace Pool & CSE Snapshot Cloning**: Should sub-100 ms new-tenant provisioning rely on a control-plane pool of pre-bootstrapped blank keyspaces (re-keyed via `starter_bootstrap_file`), or storage-layer copy-on-write cloning in NextGen CSE?
 2. **Process-Wide CPU / RU Fair Scheduling**: Beyond `PerKeyspaceMaxConcurrency` semaphores, should TiDB integrate per-keyspace RU/goroutine CPU-time accounting inside the shared pool before triggering automatic Tier-2 promotion?
 3. **Auto-Promotion Thresholds in TiProxy**: What exact telemetry signals (`MemConsumedBytes`, `ActiveQueries`, `RejectedQueries`, CPU time, or restricted `SET GLOBAL` errors) should drive automated Tier-1 to Tier-2 promotion policies?
-4. **TODO — `LazyDDL` per-tenant goroutines**. MultiKS DDL skips the storage class transition polling loop and the server-state watcher no longer creates a lease. Reprofile active tenants and evaluate sharing the remaining owner and server-info leases.
+4. **Idle DDL and etcd overhead**. The DDL dispatch loop now backs off idle fallback polls to 15 seconds while local and remote notifications still wake it immediately. MultiKS shares one etcd lease and keepalive loop per Pod, endpoint group and TTL across owner, server-info and schema-version sessions. Two architecture changes remain.
+   - Fully stop DDL with `ddl.Stop()` after extended `sleeping` and return to `dormant` to reclaim roughly 7 worker goroutines and 2.4 MB of `sysCtxPool` memory per keyspace.
+   - Move Cloud Starter DDL execution to dedicated DDL-only Pods. Set `run-ddl = false` on Shared Pool Pods so tenants stay permanently `dormant` at roughly 0.6 mCPU and 2.3 MB per keyspace.
 
 ## Production Readiness Roadmap (Prototype -> 2609 NextGen Cloud Starter)
 
@@ -367,7 +369,7 @@ Tracked for future expansion if single-Pod target density grows from ~200+ towar
 
 1. **`ConnectedIdle` Reclaim & Async Eviction Pool**: Coordinate `connected-idle-timeout` with TiProxy `EnableZeroBackend` / `SessionToken` connection suspension so idle client pools cannot pin `MaxActive`, and offload LRU/TTL `dom.Close()` into a bounded async eviction worker pool.
 2. **`InfoSchema V2` Pod-Shared `tableCache` & Virtual Table B-Tree Bypass**: Share a bounded cross-keyspace `Sieve` `tableCache` (`shared-schema-cache-mb`) and short-circuit `TableByName`/`TableByID` to `sharedVirtualSchemas` so ~350 static virtual tables are not duplicated into per-tenant B-Trees.
-3. **Shared Pod-Level Etcd Lease & Full DDL Worker Teardown**: Share one Pod-level Etcd Lease per endpoint group across `serverinfo`/`schemaver` (avoiding per-tenant lease keepalive goroutines) and tear down idle DDL worker/`delRangeMgr` goroutines on `SleepMultiKSDDLIfIdle`.
+3. **Full DDL worker teardown**. Reclaim idle workers and `delRangeMgr` after extended sleep as described in [Unresolved Questions](#unresolved-questions).
 4. **Two-Stage Physical-Plan Query Admission**: Escalate non-indexed full-table scans from Fast to Heavy admission after `Compile` produces the physical plan.
 
 ## Upstream Merge Strategy (General Precursor PRs)

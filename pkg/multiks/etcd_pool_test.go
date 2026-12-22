@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,11 +194,12 @@ func TestBorrowedEtcdViewDoesNotCloseBase(t *testing.T) {
 	base.Watcher = w
 	base.Lease = l
 
-	view1 := newBorrowedEtcdView(base, nil, "/keyspaces/tidb/1")
-	view2 := newBorrowedEtcdView(base, nil, "")
+	entry := newSharedEtcdPoolEntry(base)
+	view1 := entry.borrow("/keyspaces/tidb/1")
+	view2 := entry.borrow("")
 
 	// A Watch started with context.Background() on view1 must be canceled when view1 closes.
-	_ = view1.Watch(context.Background(), "/tidb/ddl/sysvar")
+	_ = view1.Watch(context.Background(), "/tidb/ddl/sysvar", clientv3.WithPrefix())
 	require.NotNil(t, w.lastCtx)
 	require.NoError(t, w.lastCtx.Err())
 
@@ -215,7 +217,7 @@ func TestBorrowedEtcdViewDoesNotCloseBase(t *testing.T) {
 	require.ErrorIs(t, view2.Close(), context.Canceled)
 	require.Equal(t, 0, w.closed)
 	require.Equal(t, 0, l.closed)
-	_ = base.Close()
+	entry.close()
 }
 
 func TestSharedEtcdWatchDemuxMultiplexesAndIsolates(t *testing.T) {
@@ -223,14 +225,10 @@ func TestSharedEtcdWatchDemuxMultiplexesAndIsolates(t *testing.T) {
 	base := clientv3.NewCtxClient(context.Background())
 	base.Watcher = w
 	base.Lease = &spyEtcdLease{}
-	demux := newSharedEtcdWatchDemux(base.Ctx(), w)
-	defer func() {
-		demux.close()
-		_ = base.Close()
-	}()
-
-	view1 := newBorrowedEtcdView(base, demux, "/keyspaces/tidb/1")
-	view2 := newBorrowedEtcdView(base, demux, "/keyspaces/tidb/2")
+	entry := newSharedEtcdPoolEntry(base)
+	defer entry.close()
+	view1 := entry.borrow("/keyspaces/tidb/1")
+	view2 := entry.borrow("/keyspaces/tidb/2")
 
 	ch1Priv := view1.Watch(context.Background(), "/tidb/privilege")
 	ch1Sys := view1.Watch(context.Background(), "/tidb/ddl/sysvar")
@@ -388,4 +386,111 @@ func TestEtcdPoolRuntimeClose(t *testing.T) {
 		defer pool.mu.Unlock()
 		return len(pool.byKey) == 0
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+type mockSharedLease struct {
+	spyEtcdLease
+	grants, keepAlives atomic.Int32
+	streams            map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse
+	revoked            []clientv3.LeaseID
+}
+
+func (l *mockSharedLease) Grant(_ context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
+	return &clientv3.LeaseGrantResponse{ID: clientv3.LeaseID(l.grants.Add(1)), TTL: ttl}, nil
+}
+
+func (l *mockSharedLease) KeepAlive(_ context.Context, id clientv3.LeaseID) (<-chan *clientv3.LeaseKeepAliveResponse, error) {
+	l.keepAlives.Add(1)
+	return l.streams[id], nil
+}
+
+func (l *mockSharedLease) Revoke(_ context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
+	l.revoked = append(l.revoked, id)
+	return &clientv3.LeaseRevokeResponse{}, nil
+}
+
+func TestSharedEtcdLease(t *testing.T) {
+	ctx := context.Background()
+	lease := &mockSharedLease{streams: map[clientv3.LeaseID]chan *clientv3.LeaseKeepAliveResponse{
+		99: make(chan *clientv3.LeaseKeepAliveResponse),
+		1:  make(chan *clientv3.LeaseKeepAliveResponse, 1),
+		2:  make(chan *clientv3.LeaseKeepAliveResponse, 1),
+		3:  make(chan *clientv3.LeaseKeepAliveResponse, 1),
+	}}
+	base := clientv3.NewCtxClient(ctx)
+	base.Lease = lease
+	pool := newEtcdPool()
+	defer pool.Close()
+	entry := newSharedEtcdPoolEntry(base)
+	pool.byKey["test"] = entry
+	a, b := entry.borrow("/keyspaces/tidb/1"), entry.borrow("/keyspaces/tidb/2")
+	defer a.Close()
+	defer b.Close()
+	var wg sync.WaitGroup
+	for _, view := range []*clientv3.Client{a, b} {
+		wg.Go(func() {
+			grant, err := view.Grant(ctx, 60)
+			if err != nil || grant.ID != 1 {
+				t.Errorf("unexpected grant %v, error %v", grant, err)
+			}
+		})
+	}
+	wg.Wait()
+	subscribe := func(ctx context.Context, view *clientv3.Client, id clientv3.LeaseID) <-chan *clientv3.LeaseKeepAliveResponse {
+		t.Helper()
+		ch, err := view.KeepAlive(ctx, id)
+		require.NoError(t, err)
+		return ch
+	}
+	receive := func(ch <-chan *clientv3.LeaseKeepAliveResponse, want *clientv3.LeaseKeepAliveResponse) {
+		t.Helper()
+		select {
+		case got, ok := <-ch:
+			require.Equal(t, want != nil, ok)
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for lease update")
+		}
+	}
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first, second := subscribe(child, a, 1), subscribe(ctx, b, 1)
+	require.EqualValues(t, 1, lease.grants.Load())
+	require.EqualValues(t, 1, lease.keepAlives.Load())
+	resp := &clientv3.LeaseKeepAliveResponse{ID: 1, TTL: 60}
+	lease.streams[1] <- resp
+	receive(first, resp)
+	receive(second, resp)
+	cancel()
+	receive(first, nil)
+	_, err := a.Revoke(ctx, 1)
+	require.NoError(t, err)
+	require.Empty(t, lease.revoked)
+	lease.streams[1] <- resp
+	receive(second, resp)
+
+	third := subscribe(ctx, a, 1)
+	close(lease.streams[1])
+	receive(second, nil)
+	receive(third, nil)
+	receive(subscribe(ctx, a, 1), nil)
+	_, err = b.Revoke(ctx, 1)
+	require.NoError(t, err)
+	require.Empty(t, lease.revoked)
+
+	fresh, err := b.Grant(ctx, 60)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, fresh.ID)
+	other, err := a.Grant(ctx, 30)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, other.ID)
+	active := subscribe(ctx, b, fresh.ID)
+	require.EqualValues(t, 3, lease.keepAlives.Load())
+	require.Equal(t, (<-chan *clientv3.LeaseKeepAliveResponse)(lease.streams[99]), subscribe(ctx, a, 99))
+	_, err = a.Revoke(ctx, 99)
+	require.NoError(t, err)
+	require.Equal(t, []clientv3.LeaseID{99}, lease.revoked)
+	pool.Close()
+	receive(active, nil)
+	require.ElementsMatch(t, []clientv3.LeaseID{99, 2, 3}, lease.revoked)
 }

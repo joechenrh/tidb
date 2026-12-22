@@ -519,6 +519,9 @@ func (do *Domain) Close() {
 	}
 	if do.ddl != nil {
 		terror.Log(do.ddl.Stop())
+		if do.IsMultiKSMode() {
+			do.deleteMultiKSDDLOwnerKey(do.ddl.OwnerManager())
+		}
 	}
 	ttlJobManager := do.ttlJobManager.Load()
 	if ttlJobManager != nil {

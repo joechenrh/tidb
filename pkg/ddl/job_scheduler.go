@@ -317,7 +317,8 @@ func (s *jobScheduler) schedule() error {
 	if err := s.checkAndUpdateClusterState(true); err != nil {
 		return errors.Trace(err)
 	}
-	ticker := time.NewTicker(dispatchLoopWaitingDuration)
+	curWait := dispatchLoopWaitingDuration
+	ticker := time.NewTicker(curWait)
 	defer ticker.Stop()
 	s.mustReloadSchemas()
 	if s.schCtx.Err() != nil {
@@ -340,28 +341,43 @@ func (s *jobScheduler) schedule() error {
 				ingest.ResignOwnerForTest.Store(false)
 			}
 		})
+		poll := false
 		select {
 		case <-s.ddlJobNotifyCh:
 		case <-ticker.C:
+			poll = true
 		case _, ok := <-notifyDDLJobByEtcdCh:
 			if !ok {
 				logutil.DDLLogger().Warn("start worker watch channel closed", zap.String("watch key", util.AddingDDLJobNotifyKey))
 				notifyDDLJobByEtcdCh = s.etcdCli.Watch(s.schCtx, util.AddingDDLJobNotifyKey)
 				time.Sleep(time.Second)
-				continue
 			}
 		case <-s.schCtx.Done():
 			return s.schCtx.Err()
 		}
-		if err := s.checkAndUpdateClusterState(false); err != nil {
-			continue
+		var hasJobs bool
+		err := s.checkAndUpdateClusterState(false)
+		if err == nil {
+			failpoint.InjectCall("beforeLoadAndDeliverJobs")
+			hasJobs, err = s.loadAndDeliverJobs(ctx, se)
+			if err != nil {
+				logutil.SampleLogger().Warn("load and deliver jobs failed", zap.Error(err))
+			}
+			trace.DiscardOrFlush(ctx)
 		}
-		failpoint.InjectCall("beforeLoadAndDeliverJobs")
-		if err := s.loadAndDeliverJobs(ctx, se); err != nil {
-			logutil.SampleLogger().Warn("load and deliver jobs failed", zap.Error(err))
+		if next := nextDispatchWait(curWait, poll && !hasJobs && err == nil); next != curWait {
+			curWait = next
+			ticker.Reset(curWait)
 		}
-		trace.DiscardOrFlush(ctx)
 	}
+}
+
+func nextDispatchWait(curWait time.Duration, idlePoll bool) time.Duration {
+	if !idlePoll {
+		return dispatchLoopWaitingDuration
+	}
+	maxWait := 15 * dispatchLoopWaitingDuration
+	return min(curWait*2, maxWait)
 }
 
 // TODO make it run in a separate routine.
@@ -401,23 +417,25 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	return nil
 }
 
-func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session) error {
+func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session) (hasJobs bool, err error) {
 	r := tracing.StartRegion(ctx, "jobScheduler.loadAndDeliverJobs")
 	defer r.End()
 	if s.workerPoolExhausted() {
-		return nil
+		return true, nil
 	}
 	defer s.runningJobs.resetAllPending()
 
 	const getJobSQL = `select reorg, job_meta from mysql.tidb_ddl_job where job_id >= %d %s order by job_id`
 	var whereClause string
-	if ids := s.runningJobs.allIDs(); len(ids) > 0 {
+	ids := s.runningJobs.allIDs()
+	if len(ids) > 0 {
 		whereClause = fmt.Sprintf("and job_id not in (%s)", ids)
 	}
 	sql := fmt.Sprintf(getJobSQL, s.minJobIDRefresher.GetCurrMinJobID(), whereClause)
 	rows, err := se.Execute(ctx, sql, "load_ddl_jobs")
+	hasJobs = len(rows) > 0 || len(ids) > 0
 	if err != nil {
-		return errors.Trace(err)
+		return hasJobs, errors.Trace(err)
 	}
 	for _, row := range rows {
 		reorgJob := row.GetInt64(0) == 1
@@ -426,7 +444,7 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 		job := model.Job{}
 		err = job.Decode(jobBinary)
 		if err != nil {
-			return errors.Trace(err)
+			return hasJobs, errors.Trace(err)
 		}
 		intest.Assert(job.Version > 0, "job version should be greater than 0")
 
@@ -445,7 +463,7 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 
 		isRunnable, err := s.processJobDuringUpgrade(se, &job)
 		if err != nil {
-			return errors.Trace(err)
+			return hasJobs, errors.Trace(err)
 		}
 		if !isRunnable {
 			s.runningJobs.addPending(involving)
@@ -459,7 +477,7 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 
 		wk, err := targetPool.get()
 		if err != nil {
-			return errors.Trace(err)
+			return hasJobs, errors.Trace(err)
 		}
 		intest.Assert(wk != nil, "worker should not be nil")
 		if wk == nil {
@@ -475,7 +493,7 @@ func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session)
 			break
 		}
 	}
-	return nil
+	return hasJobs, nil
 }
 
 // mustReloadSchemas is used to reload schema when we become the DDL owner, in case

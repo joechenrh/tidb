@@ -98,3 +98,13 @@ func TestUnSyncedJobTracker(t *testing.T) {
 	jt.removeUnSynced(1)
 	require.False(t, jt.isUnSynced(1))
 }
+
+func TestDispatchLoopIdleBackoff(t *testing.T) {
+	base := dispatchLoopWaitingDuration
+	wait := base
+	for _, multiple := range []time.Duration{2, 4, 8, 15, 15} {
+		wait = nextDispatchWait(wait, true)
+		require.Equal(t, multiple*base, wait)
+		require.Equal(t, base, nextDispatchWait(wait, false))
+	}
+}

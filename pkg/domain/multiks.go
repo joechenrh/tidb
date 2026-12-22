@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
@@ -314,13 +315,32 @@ func (do *Domain) SleepMultiKSDDLIfIdle(idleTimeout time.Duration) bool {
 		return false
 	}
 	if om := do.ddl.OwnerManager(); om != nil {
+		if om.IsOwner() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := om.ResignOwner(ctx)
+			cancel()
+			if err != nil {
+				logutil.BgLogger().Warn("failed to resign idle MultiKS DDL owner", zap.Error(err))
+			}
+		}
 		om.CampaignCancel()
+		do.deleteMultiKSDDLOwnerKey(om)
 	}
 	do.multiKS.ddlState.Store(multiKSDDLSleeping)
 	logutil.BgLogger().Info("put idle MultiKS keyspace DDL runtime to sleep",
 		zap.String("keyspace", do.store.GetKeyspace()),
 		zap.Duration("idleTimeout", idleTimeout))
 	return true
+}
+
+// A shared lease outlives the campaign, including any standby election key.
+func (do *Domain) deleteMultiKSDDLOwnerKey(om owner.Manager) {
+	if do.etcdClient == nil || om == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	owner.DeleteOwnerKeyByID(ctx, do.etcdClient, ddlutil.DDLOwnerKey, om.ID())
 }
 
 func (do *Domain) hasPendingDDLJobs() (bool, error) {

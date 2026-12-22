@@ -25,8 +25,10 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
+	"go.uber.org/zap"
 )
 
 const keyspaceEtcdWatchPrefix = "/keyspaces/tidb/"
@@ -297,20 +299,185 @@ func (w nonClosingEtcdWatcher) Watch(ctx context.Context, key string, opts ...cl
 
 func (nonClosingEtcdWatcher) Close() error { return nil }
 
-type nonClosingEtcdLease struct {
+type sharedEtcdLeaseClient struct {
 	clientv3.Lease
 }
 
-func (nonClosingEtcdLease) Close() error { return nil }
+func (sharedEtcdLeaseClient) Close() error { return nil }
+
+type sharedLeaseBucket struct {
+	grant clientv3.LeaseGrantResponse
+	subs  map[chan *clientv3.LeaseKeepAliveResponse]func() bool
+}
+
+type sharedEtcdLeaseManager struct {
+	clientv3.Lease
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	grantMu sync.Mutex // Serialize cold grants without blocking subscriber cancellation.
+	mu      sync.Mutex
+	leases  map[int64]*sharedLeaseBucket
+	byID    map[clientv3.LeaseID]*sharedLeaseBucket // nil marks an expired shared ID.
+}
+
+func newSharedEtcdLeaseManager(base *clientv3.Client) *sharedEtcdLeaseManager {
+	ctx, cancel := context.WithCancel(base.Ctx())
+	return &sharedEtcdLeaseManager{
+		Lease: base.Lease, ctx: ctx, cancel: cancel,
+		leases: make(map[int64]*sharedLeaseBucket),
+		byID:   make(map[clientv3.LeaseID]*sharedLeaseBucket),
+	}
+}
+
+func (m *sharedEtcdLeaseManager) Grant(ctx context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
+	m.grantMu.Lock()
+	defer m.grantMu.Unlock()
+	if err := m.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	b := m.leases[ttl]
+	m.mu.Unlock()
+	if b != nil {
+		grant := b.grant
+		return &grant, nil
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+	grant, err := m.Lease.Grant(ctx, ttl)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := m.Lease.KeepAlive(m.ctx, grant.ID)
+	if err != nil {
+		m.revoke(grant.ID)
+		return nil, err
+	}
+	b = &sharedLeaseBucket{grant: *grant, subs: make(map[chan *clientv3.LeaseKeepAliveResponse]func() bool)}
+	m.mu.Lock()
+	m.leases[ttl] = b
+	m.byID[grant.ID] = b
+	m.mu.Unlock()
+	m.wg.Add(1)
+	go m.run(ttl, b, stream)
+	return grant, nil
+}
+
+func (m *sharedEtcdLeaseManager) run(ttl int64, b *sharedLeaseBucket, stream <-chan *clientv3.LeaseKeepAliveResponse) {
+	defer m.wg.Done()
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.ctx.Err() == nil {
+			delete(m.leases, ttl)
+		}
+		m.byID[b.grant.ID] = nil
+		for ch, stop := range b.subs {
+			stop()
+			delete(b.subs, ch)
+			close(ch)
+		}
+	}()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case resp, ok := <-stream:
+			if !ok {
+				return
+			}
+			m.mu.Lock()
+			for ch := range b.subs {
+				select {
+				case ch <- resp:
+				default:
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *sharedEtcdLeaseManager) KeepAlive(ctx context.Context, id clientv3.LeaseID) (<-chan *clientv3.LeaseKeepAliveResponse, error) {
+	m.mu.Lock()
+	b, managed := m.byID[id]
+	if !managed {
+		m.mu.Unlock()
+		return m.Lease.KeepAlive(ctx, id)
+	}
+	defer m.mu.Unlock()
+	ch := make(chan *clientv3.LeaseKeepAliveResponse, 1)
+	if b == nil || ctx.Err() != nil || m.ctx.Err() != nil {
+		close(ch)
+		return ch, nil
+	}
+	b.subs[ch] = context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, ok := b.subs[ch]; ok {
+			delete(b.subs, ch)
+			close(ch)
+		}
+	})
+	return ch, nil
+}
+
+func (m *sharedEtcdLeaseManager) Revoke(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
+	m.mu.Lock()
+	_, managed := m.byID[id]
+	m.mu.Unlock()
+	if managed {
+		return &clientv3.LeaseRevokeResponse{}, nil
+	}
+	return m.Lease.Revoke(ctx, id)
+}
+
+func (m *sharedEtcdLeaseManager) revoke(id clientv3.LeaseID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := m.Lease.Revoke(ctx, id); err != nil {
+		logutil.BgLogger().Warn("failed to revoke shared etcd lease", zap.Error(err))
+	}
+}
+
+func (m *sharedEtcdLeaseManager) Close() error {
+	m.cancel()
+	m.grantMu.Lock()
+	defer m.grantMu.Unlock()
+	m.wg.Wait()
+	for ttl, b := range m.leases {
+		m.revoke(b.grant.ID)
+		delete(m.leases, ttl)
+	}
+	return nil
+}
 
 type sharedEtcdPoolEntry struct {
-	refs  int // borrowed views, protected by etcdPool.mu
-	cli   *clientv3.Client
-	demux *sharedEtcdWatchDemux
+	refs   int // borrowed views, protected by etcdPool.mu
+	cli    *clientv3.Client
+	demux  *sharedEtcdWatchDemux
+	leases *sharedEtcdLeaseManager
+}
+
+func newSharedEtcdPoolEntry(base *clientv3.Client) *sharedEtcdPoolEntry {
+	return &sharedEtcdPoolEntry{
+		cli:    base,
+		leases: newSharedEtcdLeaseManager(base),
+		demux:  newSharedEtcdWatchDemux(base.Ctx(), base.Watcher),
+	}
 }
 
 func (e *sharedEtcdPoolEntry) close() {
 	e.demux.close()
+	_ = e.leases.Close()
 	_ = e.cli.Close()
 }
 
@@ -326,14 +493,15 @@ func newEtcdPool() *etcdPool {
 	return &etcdPool{byKey: make(map[string]*sharedEtcdPoolEntry)}
 }
 
-func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsPrefix string) *clientv3.Client {
+func (e *sharedEtcdPoolEntry) borrow(nsPrefix string) *clientv3.Client {
+	base := e.cli
 	view := clientv3.NewCtxClient(base.Ctx(), clientv3.WithZapLogger(base.GetLogger()))
 	view.Cluster = base.Cluster
 	view.Auth = base.Auth
 	view.Maintenance = base.Maintenance
 	kvCli := base.KV
 	watcherCli := base.Watcher
-	leaseCli := base.Lease
+	var leaseCli clientv3.Lease = e.leases
 	if nsPrefix != "" {
 		kvCli = namespace.NewKV(kvCli, nsPrefix)
 		watcherCli = namespace.NewWatcher(watcherCli, nsPrefix)
@@ -344,9 +512,9 @@ func newBorrowedEtcdView(base *clientv3.Client, demux *sharedEtcdWatchDemux, nsP
 		Watcher:  watcherCli,
 		viewCtx:  view.Ctx(),
 		nsPrefix: nsPrefix,
-		demux:    demux,
+		demux:    e.demux,
 	}
-	view.Lease = nonClosingEtcdLease{Lease: leaseCli}
+	view.Lease = sharedEtcdLeaseClient{Lease: leaseCli}
 	return view
 }
 
@@ -374,10 +542,7 @@ func (p *etcdPool) acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 		if err2 != nil {
 			return nil, nil, err2
 		}
-		entry = &sharedEtcdPoolEntry{
-			cli:   base,
-			demux: newSharedEtcdWatchDemux(base.Ctx(), base.Watcher),
-		}
+		entry = newSharedEtcdPoolEntry(base)
 		p.byKey[key] = entry
 	}
 	entry.refs += 2
@@ -386,8 +551,8 @@ func (p *etcdPool) acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 	if len(store.GetCodec().GetKeyspace()) > 0 {
 		nsPrefix = keyspace.MakeKeyspaceEtcdNamespace(store.GetCodec())
 	}
-	namespacedCli = newBorrowedEtcdView(entry.cli, entry.demux, nsPrefix)
-	unprefixedCli = newBorrowedEtcdView(entry.cli, entry.demux, "")
+	namespacedCli = entry.borrow(nsPrefix)
+	unprefixedCli = entry.borrow("")
 	release := func() { p.releaseEntry(key, entry) }
 	context.AfterFunc(namespacedCli.Ctx(), release)
 	context.AfterFunc(unprefixedCli.Ctx(), release)
