@@ -213,10 +213,10 @@ type ExecutorForTest interface {
 	DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) error
 }
 
-// all fields are shared with ddl now.
 type executor struct {
-	sessPool    *sess.Pool
-	statsHandle *handle.Handle
+	beforeJobSubmit func() (func(), error)
+	sessPool        *sess.Pool
+	statsHandle     *handle.Handle
 
 	// startMode stores the start mode of the ddl executor, it's used to indicate
 	// whether the executor is responsible for auto ID rebase.
@@ -8088,6 +8088,15 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 		traceevent.TraceEvent(ctx.GetTraceCtx(), tracing.DDLJob, "ddlDelieverJobTask",
 			zap.Uint64("ConnID", job.TraceInfo.ConnectionID),
 			zap.String("SessionAlias", job.TraceInfo.SessionAlias))
+	}
+	if e.beforeJobSubmit != nil {
+		release, err := e.beforeJobSubmit()
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 	e.deliverJobTask(jobW)
 

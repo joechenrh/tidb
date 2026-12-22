@@ -859,7 +859,12 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	}
 	d.jobSubmitter = submitter
 
+	if opt.SessionPool != nil {
+		d.sessPool = sess.NewSessionPool(opt.SessionPool)
+	}
 	e := &executor{
+		sessPool:        d.sessPool,
+		beforeJobSubmit: opt.BeforeJobSubmit,
 		ctx:             d.ctx,
 		uuid:            d.uuid,
 		store:           d.store,
@@ -925,8 +930,12 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 		d.executor.startMode = BR
 	})
 
-	d.sessPool = sess.NewSessionPool(ctxPool)
-	d.executor.sessPool, d.jobSubmitter.sessPool = d.sessPool, d.sessPool
+	mockDelRange := d.sessPool == nil && ctxPool == nil
+	if d.sessPool == nil {
+		d.sessPool = sess.NewSessionPool(ctxPool)
+		d.executor.sessPool = d.sessPool
+	}
+	d.jobSubmitter.sessPool = d.sessPool
 	d.sysTblMgr = systable.NewManager(d.sessPool)
 	d.minJobIDRefresher = systable.NewMinJobIDRefresher(d.sysTblMgr)
 	d.jobSubmitter.sysTblMgr = d.sysTblMgr
@@ -938,7 +947,7 @@ func (d *ddl) Start(startMode StartMode, ctxPool *pools.ResourcePool) error {
 		d.minJobIDRefresher.Start(d.ctx)
 	})
 
-	d.delRangeMgr = d.newDeleteRangeManager(ctxPool == nil)
+	d.delRangeMgr = d.newDeleteRangeManager(mockDelRange)
 
 	if err := d.serverStateSyncer.Init(d.ctx); err != nil {
 		logutil.DDLLogger().Warn("start DDL init state syncer failed", zap.Error(err))

@@ -148,14 +148,6 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		}
 	}
 
-	releaseDDL, err := domain.GetDomain(e.Ctx()).AcquireMultiKSDDL()
-	if err != nil {
-		return err
-	}
-	if releaseDDL != nil {
-		defer releaseDDL()
-	}
-
 	if err = sessiontxn.NewTxnInStmt(ctx, e.Ctx()); err != nil {
 		return err
 	}

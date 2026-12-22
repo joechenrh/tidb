@@ -834,7 +834,9 @@ func (do *Domain) Init(
 		ddl.WithKeyspaceVars(do.KeyspaceVars()),
 	}
 	if do.IsMultiKSMode() {
-		ddlOpts = append(ddlOpts, ddl.WithoutHostServices())
+		ddlOpts = append(ddlOpts, ddl.WithoutHostServices(),
+			ddl.WithSessionPool(do.newMultiKSDDLSessionPool()),
+			ddl.WithBeforeJobSubmit(do.AcquireMultiKSDDL))
 	}
 	do.ddl, do.ddlExecutor = ddl.NewDDL(ctx, ddlOpts...)
 

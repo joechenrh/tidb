@@ -17,6 +17,7 @@ package ddl
 import (
 	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -31,6 +32,8 @@ type Option func(*Options)
 
 // Options represents all the options of the DDL module needs
 type Options struct {
+	SessionPool         *pools.ResourcePool
+	BeforeJobSubmit     func() (func(), error)
 	EtcdCli             *clientv3.Client
 	Store               kv.Storage
 	AutoIDClient        *autoid.ClientDiscover
@@ -96,6 +99,21 @@ func WithEventPublishStore(store notifier.Store) Option {
 func WithExternalWorkloadManager(manager extworkload.Manager) Option {
 	return func(options *Options) {
 		options.ExtWorkloadMgr = manager
+	}
+}
+
+// WithSessionPool gives DDL ownership of a pool for validation before Start.
+// Pass nil as the pool to Start when using this option.
+func WithSessionPool(pool *pools.ResourcePool) Option {
+	return func(options *Options) {
+		options.SessionPool = pool
+	}
+}
+
+// WithBeforeJobSubmit runs fn before submission and defers its release until the job wait ends.
+func WithBeforeJobSubmit(fn func() (func(), error)) Option {
+	return func(options *Options) {
+		options.BeforeJobSubmit = fn
 	}
 }
 

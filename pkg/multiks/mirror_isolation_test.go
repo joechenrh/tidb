@@ -211,6 +211,53 @@ func newTestPodRuntime(
 	return pod
 }
 
+func TestNoOpDDL(t *testing.T) {
+	enableMultiKSConfigForTest(t)
+	ctx := t.Context()
+	const ks = "ks_lazy_ddl"
+	pod := newTestPodRuntime(t, newKeyspaceStoreOpener(t, mockStoreTypeForKeyspaceTest(),
+		map[string]uint32{ks: 101}, map[string]string{ks: t.TempDir()}))
+	mgr := pod.Manager()
+
+	seed, err := mgr.Acquire(ctx, ks)
+	require.NoError(t, err)
+	se, err := session.CreateSessionWithDomain(seed.Store(), seed.Domain())
+	require.NoError(t, err)
+	mustExecSQL(ctx, t, se, "CREATE TABLE test.existing (id INT)")
+	se.Close()
+	seed.Release()
+	require.Equal(t, 1, mgr.EvictIdleNow())
+
+	h, err := mgr.Acquire(ctx, ks)
+	require.NoError(t, err)
+	defer h.Release()
+	dom := h.Domain()
+	se, err = session.CreateSessionWithDomain(h.Store(), dom)
+	require.NoError(t, err)
+	defer se.Close()
+
+	checkNoOp := func(state string) {
+		t.Helper()
+		require.Equal(t, state, dom.MultiKSDDLState())
+		for _, sql := range []string{
+			"CREATE DATABASE IF NOT EXISTS test",
+			"CREATE TABLE IF NOT EXISTS test.existing (id INT)",
+			"DROP TABLE IF EXISTS test.nonexistent_tbl",
+			"ALTER TABLE test.existing ADD COLUMN IF NOT EXISTS id INT",
+		} {
+			mustExecSQL(ctx, t, se, sql)
+			require.Equal(t, state, dom.MultiKSDDLState(), sql)
+		}
+		require.Error(t, execSQLErr(ctx, se, "CREATE TABLE test.existing (id INT)"))
+		require.Equal(t, state, dom.MultiKSDDLState())
+	}
+	checkNoOp("dormant")
+	mustExecSQL(ctx, t, se, "CREATE TABLE test.new_table (id INT)")
+	require.Equal(t, "active", dom.MultiKSDDLState())
+	require.True(t, dom.SleepMultiKSDDLIfIdle(time.Nanosecond))
+	checkNoOp("sleeping")
+}
+
 // TestMirrorKeyspaceGlobalVariableIsolation verifies that two co-hosted
 // keyspace runtimes inside a single PodRuntime can configure completely opposite
 // Layer-1 (GLOBAL|SESSION) and Layer-2 (KeyspaceVars GLOBAL) system variables,

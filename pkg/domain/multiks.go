@@ -218,7 +218,7 @@ func (do *Domain) MultiKSISV2Stats() (bytes uint64, cachedTables, totalTables in
 
 // AcquireMultiKSDDL lazily activates (or wakes from idle sleep) the keyspace's DDL
 // runtime and pins an in-flight DDL reference so SleepMultiKSDDLIfIdle will not
-// retire the DDL owner while a DDL statement is executing.
+// retire the DDL owner while a submitted job is in flight.
 func (do *Domain) AcquireMultiKSDDL() (func(), error) {
 	if !do.IsMultiKSMode() || !do.multiKS.ddlRunEnabled {
 		return nil, nil
@@ -264,13 +264,15 @@ func (do *Domain) AcquireMultiKSDDL() (func(), error) {
 	}, nil
 }
 
-func (do *Domain) startMultiKSDDLLocked() error {
+func (do *Domain) newMultiKSDDLSessionPool() *pools.ResourcePool {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
-	sysCtxPool := pools.NewResourcePool(sysFac, multiKSDDLSessionPoolCap, multiKSDDLSessionPoolCap, multiKSDDLSessionIdleTimeout)
-	if err := do.ddl.Start(ddl.Normal, sysCtxPool); err != nil {
-		sysCtxPool.Close()
+	return pools.NewResourcePool(sysFac, multiKSDDLSessionPoolCap, multiKSDDLSessionPoolCap, multiKSDDLSessionIdleTimeout)
+}
+
+func (do *Domain) startMultiKSDDLLocked() error {
+	if err := do.ddl.Start(ddl.Normal, nil); err != nil {
 		return err
 	}
 	do.minJobIDRefresher = do.ddl.GetMinJobIDRefresher()
@@ -284,7 +286,7 @@ func (do *Domain) startMultiKSDDLLocked() error {
 }
 
 // SleepMultiKSDDLIfIdle cancels the idle owner's campaign but leaves DDL workers
-// running. AcquireMultiKSDDL resumes campaigning on the next DDL statement.
+// running. AcquireMultiKSDDL resumes campaigning on the next job submission.
 func (do *Domain) SleepMultiKSDDLIfIdle(idleTimeout time.Duration) bool {
 	if !do.IsMultiKSMode() || !do.multiKS.ddlRunEnabled || idleTimeout <= 0 {
 		return false
