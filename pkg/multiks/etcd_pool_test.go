@@ -17,6 +17,7 @@ package multiks
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metaservice"
+	"github.com/pingcap/tidb/pkg/util/globalconn"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -57,6 +59,48 @@ func (*mockEtcdBackend) TLSConfig() *tls.Config { return nil }
 func (*mockEtcdBackend) StartGCWorker() error { return nil }
 
 func (mebd *mockEtcdBackend) GetCodec() tikv.Codec { return mebd.codec }
+
+func TestPodServerID(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1, UseTCP: true})
+	defer cluster.Terminate(t)
+	cli := cluster.Client(0)
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Store = config.StoreTypeTiKV
+		c.Path = strings.TrimPrefix(cli.Endpoints()[0], "http://")
+		c.EnableGlobalKill = true
+	})
+	start := func(shared bool) (*PodRuntime, uint64) {
+		t.Helper()
+		pod, err := NewPodRuntime(Config{SharedTransport: shared})
+		require.NoError(t, err)
+		m := pod.Manager()
+		id := m.NextConnID()
+		defer m.ReleaseConnID(id)
+		gcid, truncated, err := globalconn.ParseConnID(id)
+		require.NoError(t, err)
+		require.False(t, truncated)
+		require.NotZero(t, m.ServerID())
+		require.Equal(t, m.ServerID(), gcid.ServerID)
+		return pod, id
+	}
+	first, a := start(true)
+	defer first.Close()
+	second, b := start(false)
+	defer second.Close()
+	require.NotEqual(t, first.Manager().ServerID(), second.Manager().ServerID())
+	require.NotEqual(t, a, b)
+	key := fmt.Sprintf("/tidb/server_id/%d", first.Manager().ServerID())
+	resp, err := cli.Get(t.Context(), key)
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.NotZero(t, resp.Kvs[0].Lease)
+	first.Close()
+	resp, err = cli.Get(t.Context(), key)
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+}
 
 func TestEtcdPoolUsesMetaServiceGroupAndNamespace(t *testing.T) {
 	integration.BeforeTestExternal(t)
@@ -378,7 +422,7 @@ func TestEtcdPoolRuntimeClose(t *testing.T) {
 	require.NoError(t, m.startOwnerManager(backend))
 	cli, raw, err := pool.acquire(backend)
 	require.NoError(t, err)
-	dom := domain.NewMultiKSDomain(backend, cli, raw, time.Second, nil, nil, nil)
+	dom := domain.NewMultiKSDomain(backend, cli, raw, 42, time.Second, nil, nil, nil)
 	entry := &runtimeEntry{store: backend, dom: dom}
 	entry.close(m.defaultCloseRuntime)
 	require.Eventually(t, func() bool {

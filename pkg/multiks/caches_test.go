@@ -35,7 +35,9 @@ import (
 // BootstrapOptionsForTest keeps mock-store hydration on the manager's cache policy.
 func (m *Manager) BootstrapOptionsForTest(store kv.Storage) session.MultiKSBootstrapOptions {
 	return session.MultiKSBootstrapOptions{
-		RunDDL: true, LazyDDL: true,
+		PodServerID:  m.ServerID(),
+		RunDDL:       true,
+		LazyDDL:      true,
 		PlanCache:    m.scopedPlanCache(store),
 		BindingCache: &multiKSBindingCache{},
 	}

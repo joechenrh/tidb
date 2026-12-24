@@ -569,7 +569,8 @@ func TestPodRuntimeSigningCert(t *testing.T) {
 		c.Security.SessionTokenSigningKey = key
 	})
 	synctest.Test(t, func(t *testing.T) {
-		pod := NewPodRuntime(Config{})
+		pod, podErr := NewPodRuntime(Config{})
+		require.NoError(t, podErr)
 		defer pod.Close()
 		id := uint32(1)
 		first, err := sessionstates.CreateSessionTokenForKeyspace("root", "%", &id)

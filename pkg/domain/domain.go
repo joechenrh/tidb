@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/streamhelper/daemon"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
@@ -539,7 +540,9 @@ func (do *Domain) Close() {
 			logutil.BgLogger().Info("ttlJobManager exited.")
 		}
 	}
-	do.releaseServerID(context.Background())
+	if !do.IsMultiKSMode() {
+		do.releaseServerID(context.Background())
+	}
 	close(do.exit)
 	if do.brOwnerMgr != nil {
 		do.brOwnerMgr.Close()
@@ -618,6 +621,7 @@ func NewDomain(store kv.Storage, schemaLease time.Duration, statsLease time.Dura
 func NewMultiKSDomain(
 	store kv.Storage,
 	etcdClient, unprefixedEtcdCli *clientv3.Client,
+	podServerID uint64,
 	schemaLease time.Duration,
 	factory pools.Factory,
 	crossKSSessFactoryGetter func(targetKS string, validator validatorapi.Validator) pools.Factory,
@@ -626,6 +630,7 @@ func NewMultiKSDomain(
 ) *Domain {
 	do := newDomainImpl(store, schemaLease, 0, 0, factory, crossKSSessFactoryGetter, etcdClient, schemaFilter, &multiKSDomainState{}, serverInfoSyncerOptions...)
 	do.unprefixedEtcdCli = unprefixedEtcdCli
+	atomic.StoreUint64(&do.serverID, podServerID)
 	return do
 }
 
@@ -2867,6 +2872,27 @@ func (do *Domain) retrieveServerIDSession(ctx context.Context) (*concurrency.Ses
 	return session, nil
 }
 
+// Dedicated Starter domains and shared pods must contend in the same namespace.
+func (do *Domain) serverIDClient() *clientv3.Client {
+	if deploymode.IsStarter() {
+		return do.unprefixedEtcdCli
+	}
+	return do.etcdClient
+}
+
+// TryAcquireServerID reserves an unused global KILL ID until the lease expires.
+func TryAcquireServerID(ctx context.Context, cli *clientv3.Client, lease clientv3.LeaseID, id uint64) (bool, error) {
+	key := fmt.Sprintf("%s/%d", serverIDEtcdPath, id)
+	ctx, cancel := context.WithTimeout(ctx, acquireServerIDTimeout)
+	defer cancel()
+	resp, err := cli.Txn(ctx).If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
+		Then(clientv3.OpPut(key, "0", clientv3.WithLease(lease))).Commit()
+	if err != nil {
+		return false, err
+	}
+	return resp.Succeeded, nil
+}
+
 func (do *Domain) acquireServerID(ctx context.Context) error {
 	atomic.StoreUint64(&do.serverID, 0)
 
@@ -2888,19 +2914,11 @@ func (do *Domain) acquireServerID(ctx context.Context) error {
 			proposeServerID = uint64(rand.Int63n(int64(globalconn.MaxServerID64)) + 1) // #nosec G404
 		}
 
-		key := fmt.Sprintf("%s/%v", serverIDEtcdPath, proposeServerID)
-		cmp := clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
-		value := "0"
-
-		childCtx, cancel := context.WithTimeout(ctx, acquireServerIDTimeout)
-		txn := do.etcdClient.Txn(childCtx)
-		t := txn.If(cmp)
-		resp, err := t.Then(clientv3.OpPut(key, value, clientv3.WithLease(session.Lease()))).Commit()
-		cancel()
+		ok, err := TryAcquireServerID(ctx, do.serverIDClient(), session.Lease(), proposeServerID)
 		if err != nil {
 			return err
 		}
-		if !resp.Succeeded {
+		if !ok {
 			logutil.BgLogger().Info("propose serverID exists, try again", zap.Uint64("proposeServerID", proposeServerID))
 			time.Sleep(acquireServerIDRetryInterval)
 			conflictCnt++
@@ -2987,7 +3005,7 @@ func (do *Domain) refreshServerIDTTL(ctx context.Context) error {
 
 	key := fmt.Sprintf("%s/%v", serverIDEtcdPath, do.ServerID())
 	value := "0"
-	err = ddlutil.PutKVToEtcd(ctx, do.etcdClient, refreshServerIDRetryCnt, key, value, clientv3.WithLease(session.Lease()))
+	err = ddlutil.PutKVToEtcd(ctx, do.serverIDClient(), refreshServerIDRetryCnt, key, value, clientv3.WithLease(session.Lease()))
 	if err != nil {
 		logutil.BgLogger().Error("refreshServerIDTTL fail", zap.Uint64("serverID", do.ServerID()), zap.Error(err))
 	} else {

@@ -74,11 +74,12 @@ func TestRUDispatcherIsolation(t *testing.T) {
 	ctx := t.Context()
 	a, b := &ruRecorder{group: "shared"}, &ruRecorder{group: "shared"}
 	recorders := map[string]*ruRecorder{"a": a, "b": b}
-	pod := NewPodRuntime(Config{}, WithHydrateFunc(openRUStore),
+	pod, podErr := NewPodRuntime(Config{}, WithHydrateFunc(openRUStore),
 		WithRUInterceptorFactory(func(_ context.Context, _ kv.Storage, _ *domain.Domain, tenant CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
 			r := recorders[tenant.KeyspaceName]
 			return r, func() { r.cleaned.Add(1) }, nil
 		}))
+	require.NoError(t, podErr)
 	defer pod.Close()
 	m := pod.Manager()
 	read := func(ks string) {
@@ -114,12 +115,13 @@ func TestRUDispatcherRevokeDuringHydration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resume := make(chan struct{})
 		var closed, cleaned bool
-		pod := NewPodRuntime(Config{}, WithHydrateFunc(func(context.Context, string) (kv.Storage, *domain.Domain, error) { return nil, nil, nil }),
+		pod, podErr := NewPodRuntime(Config{}, WithHydrateFunc(func(context.Context, string) (kv.Storage, *domain.Domain, error) { return nil, nil, nil }),
 			WithCloseRuntimeFunc(func(kv.Storage, *domain.Domain) { closed = true }),
 			WithRUInterceptorFactory(func(context.Context, kv.Storage, *domain.Domain, CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
 				<-resume
 				return &ruRecorder{}, func() { cleaned = closed }, nil
 			}))
+		require.NoError(t, podErr)
 		defer pod.Close()
 		m := pod.Manager()
 		result := make(chan error, 1)
@@ -149,12 +151,13 @@ func openRUStore(_ context.Context, ks string) (kv.Storage, *domain.Domain, erro
 func TestPodRUStoreRouting(t *testing.T) {
 	ctx := t.Context()
 	a, b := &ruRecorder{group: "old"}, &ruRecorder{group: "other"}
-	pod := NewPodRuntime(Config{}, WithHydrateFunc(openRUStore), WithRUInterceptorFactory(func(_ context.Context, _ kv.Storage, _ *domain.Domain, tenant CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
+	pod, podErr := NewPodRuntime(Config{}, WithHydrateFunc(openRUStore), WithRUInterceptorFactory(func(_ context.Context, _ kv.Storage, _ *domain.Domain, tenant CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
 		if tenant.KeyspaceID == 41 {
 			return a, nil, nil
 		}
 		return b, nil, nil
 	}))
+	require.NoError(t, podErr)
 	defer pod.Close()
 	m := pod.Manager()
 	tenant := CloudTenantContext{KeyspaceName: "a", KeyspaceID: 42, ExportID: "old"}
@@ -198,7 +201,8 @@ func TestPodRUDefault(t *testing.T) {
 		cfg.Store = config.StoreTypeMockTiKV
 		cfg.Path = ""
 	})
-	pod := NewPodRuntime(ConfigFromGlobal())
+	pod, podErr := NewPodRuntime(ConfigFromGlobal())
+	require.NoError(t, podErr)
 	defer pod.Close()
 	m := pod.Manager()
 	ctx := t.Context()
@@ -232,7 +236,7 @@ func TestPodRUAsyncReserve(t *testing.T) {
 	ctx := t.Context()
 	rec := &ruRecorder{group: "old"}
 	transport := &delayedCopClient{}
-	pod := NewPodRuntime(Config{}, WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+	pod, podErr := NewPodRuntime(Config{}, WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
 		st, dom, err := openRUStore(ctx, ks)
 		if err == nil {
 			store := st.(ruStore)
@@ -243,6 +247,7 @@ func TestPodRUAsyncReserve(t *testing.T) {
 	}), WithRUInterceptorFactory(func(context.Context, kv.Storage, *domain.Domain, CloudTenantContext) (rmclient.ResourceGroupKVInterceptor, func(), error) {
 		return rec, nil, nil
 	}))
+	require.NoError(t, podErr)
 	defer pod.Close()
 	m := pod.Manager()
 	tenant := CloudTenantContext{KeyspaceName: "a", ExportID: "old"}

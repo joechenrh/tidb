@@ -295,12 +295,17 @@ func (s *Server) nextConnID() uint64 {
 	if s.dom != nil {
 		return s.dom.NextConnID()
 	}
+	if s.multiKSDriver != nil {
+		return s.multiKSDriver.NextConnID()
+	}
 	return s.connIDSeq.Add(1)
 }
 
 func (s *Server) releaseConnID(id uint64) {
 	if s.dom != nil {
 		s.dom.ReleaseConnID(id)
+	} else if s.multiKSDriver != nil {
+		s.multiKSDriver.ReleaseConnID(id)
 	}
 }
 
@@ -1325,10 +1330,13 @@ func (s *Server) DrainClients(drainWait time.Duration, cancelWait time.Duration)
 
 // ServerID implements SessionManager interface.
 func (s *Server) ServerID() uint64 {
-	if s.dom == nil {
-		return 0
+	if s.dom != nil {
+		return s.dom.ServerID()
 	}
-	return s.dom.ServerID()
+	if s.multiKSDriver != nil {
+		return s.multiKSDriver.ServerID()
+	}
+	return 0
 }
 
 type internalSessionRegistry struct {

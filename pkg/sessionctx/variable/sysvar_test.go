@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -2741,6 +2743,145 @@ func TestBaseSystemsCopyOnWrite(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "32", val2)
 	require.Equal(t, "32", base[vardef.TiDBInitChunkSize])
+}
+
+func TestMultiKSSysVarHookClassification(t *testing.T) {
+	// A dual-scope variable can persist a tenant value even when its hook must stay disabled.
+	unmigrated := map[string]struct{}{
+		"authentication_ldap_sasl_auth_method_name":      {},
+		"authentication_ldap_sasl_bind_base_dn":          {},
+		"authentication_ldap_sasl_bind_root_dn":          {},
+		"authentication_ldap_sasl_bind_root_pwd":         {},
+		"authentication_ldap_sasl_ca_path":               {},
+		"authentication_ldap_sasl_init_pool_size":        {},
+		"authentication_ldap_sasl_max_pool_size":         {},
+		"authentication_ldap_sasl_server_host":           {},
+		"authentication_ldap_sasl_server_port":           {},
+		"authentication_ldap_sasl_tls":                   {},
+		"authentication_ldap_sasl_user_search_attr":      {},
+		"authentication_ldap_simple_auth_method_name":    {},
+		"authentication_ldap_simple_bind_base_dn":        {},
+		"authentication_ldap_simple_bind_root_dn":        {},
+		"authentication_ldap_simple_bind_root_pwd":       {},
+		"authentication_ldap_simple_ca_path":             {},
+		"authentication_ldap_simple_init_pool_size":      {},
+		"authentication_ldap_simple_max_pool_size":       {},
+		"authentication_ldap_simple_server_host":         {},
+		"authentication_ldap_simple_server_port":         {},
+		"authentication_ldap_simple_tls":                 {},
+		"authentication_ldap_simple_user_search_attr":    {},
+		"max_user_connections":                           {},
+		"pd_enable_follower_handle_region":               {},
+		"performance_schema_session_connect_attrs_size":  {},
+		"require_secure_transport":                       {},
+		"tidb_advancer_check_point_lag_limit":            {},
+		"tidb_analyze_default_num_buckets":               {},
+		"tidb_analyze_default_num_topn":                  {},
+		"tidb_cb_pd_metadata_error_rate_threshold_ratio": {},
+		"tidb_cloud_storage_uri":                         {},
+		"tidb_committer_concurrency":                     {},
+		"tidb_ddl_disk_quota":                            {},
+		"tidb_ddl_enable_fast_reorg":                     {},
+		"tidb_ddl_error_count_limit":                     {},
+		"tidb_ddl_flashback_concurrency":                 {},
+		"tidb_ddl_reorg_batch_size":                      {},
+		"tidb_ddl_reorg_worker_cnt":                      {},
+		"tidb_enable_batch_query_region":                 {},
+		"tidb_enable_column_tracking":                    {},
+		"tidb_enable_connection_event_log":               {},
+		"tidb_enable_dist_task":                          {},
+		"tidb_enable_gc_aware_memory_track":              {},
+		"tidb_enable_gogc_tuner":                         {},
+		"tidb_enable_instance_plan_cache":                {},
+		"tidb_enable_local_txn":                          {},
+		"tidb_enable_metadata_lock":                      {},
+		"tidb_enable_resource_control":                   {},
+		"tidb_enable_row_level_checksum":                 {},
+		"tidb_enable_stmt_summary":                       {},
+		"tidb_enable_tiflash_pipeline_model":             {},
+		"tidb_enable_tmp_storage_on_oom":                 {},
+		"tidb_enable_ts_validation":                      {},
+		"tidb_enable_tso_follower_proxy":                 {},
+		"tidb_exp_embed_cohere_api_key":                  {},
+		"tidb_exp_embed_gemini_api_key":                  {},
+		"tidb_exp_embed_huggingface_api_key":             {},
+		"tidb_exp_embed_jina_ai_api_key":                 {},
+		"tidb_exp_embed_nvidia_nim_api_key":              {},
+		"tidb_exp_embed_openai_api_base":                 {},
+		"tidb_exp_embed_openai_api_key":                  {},
+		"tidb_external_ts":                               {},
+		"tidb_gc_max_wait_time":                          {},
+		"tidb_generate_binary_plan":                      {},
+		"tidb_gogc_tuner_max_value":                      {},
+		"tidb_gogc_tuner_min_value":                      {},
+		"tidb_gogc_tuner_threshold":                      {},
+		"tidb_instance_plan_cache_max_size":              {},
+		"tidb_instance_plan_cache_reserved_percentage":   {},
+		"tidb_load_binding_timeout":                      {},
+		"tidb_low_resolution_tso_update_interval":        {},
+		"tidb_max_delta_schema_count":                    {},
+		"tidb_mem_arbitrator_mode":                       {},
+		"tidb_mem_arbitrator_soft_limit":                 {},
+		"tidb_mem_oom_action":                            {},
+		"tidb_mem_quota_analyze":                         {},
+		"tidb_mem_quota_binding_cache":                   {},
+		"tidb_memory_usage_alarm_keep_record_num":        {},
+		"tidb_memory_usage_alarm_ratio":                  {},
+		"tidb_mlog_log_slow_purge":                       {},
+		"tidb_mlog_purge_hist_time":                      {},
+		"tidb_mview_refresh_hist_time":                   {},
+		"tidb_mview_task_max":                            {},
+		"tidb_mview_task_refresh_ratio":                  {},
+		"tidb_mview_task_threshold_cpu":                  {},
+		"tidb_mview_task_threshold_memory":               {},
+		"tidb_plan_replayer_file_retention_time":         {},
+		"tidb_prepared_plan_cache_memory_guard_ratio":    {},
+		"tidb_query_log_max_len":                         {},
+		"tidb_resource_control_strict_mode":              {},
+		"tidb_row_format_version":                        {},
+		"tidb_schema_cache_size":                         {},
+		"tidb_server_memory_limit":                       {},
+		"tidb_server_memory_limit_gc_trigger":            {},
+		"tidb_server_memory_limit_sess_min_size":         {},
+		"tidb_simplified_metrics":                        {},
+		"tidb_slow_log_max_per_sec":                      {},
+		"tidb_stats_cache_mem_quota":                     {},
+		"tidb_stmt_summary_group_by_user":                {},
+		"tidb_stmt_summary_history_size":                 {},
+		"tidb_stmt_summary_internal_query":               {},
+		"tidb_stmt_summary_max_sql_length":               {},
+		"tidb_stmt_summary_max_stmt_count":               {},
+		"tidb_stmt_summary_persist_evicted":              {},
+		"tidb_stmt_summary_refresh_interval":             {},
+		"tidb_store_limit":                               {},
+		"tidb_top_sql_max_meta_count":                    {},
+		"tidb_top_sql_max_time_series_count":             {},
+		"tidb_tso_client_batch_max_wait_time":            {},
+		"tidb_tso_client_rpc_mode":                       {},
+		"tidb_txn_commit_batch_size":                     {},
+		"tidb_txn_entry_size_limit":                      {},
+	}
+	vars := &SessionVars{InMultiKSMode: true}
+	registered := GetSysVars()
+	for _, name := range slices.Sorted(maps.Keys(registered)) {
+		sv := registered[name]
+		if !sv.HasGlobalScope() || sv.SetGlobal == nil {
+			continue
+		}
+		if sv.HasInstanceScope() || sv.GlobalConfigName != "" {
+			require.False(t, sv.AllowMultiKSGlobalWrite(), "%s: instance and global config writes must stay blocked", sv.Name)
+		} else if sv.KeyspaceScopedHook {
+			require.True(t, sv.AllowMultiKSGlobalWrite(), "%s: tenant hook must allow global writes", sv.Name)
+		}
+		require.Equal(t, sv.KeyspaceScopedHook, sv.CanApplyGlobalHook(vars), "%s: only tenant-scoped hooks may run in MultiKS", sv.Name)
+		if sv.KeyspaceScopedHook {
+			require.NotContains(t, unmigrated, sv.Name, "%s: remove migrated hook from unmigrated", sv.Name)
+		} else {
+			require.Contains(t, unmigrated, sv.Name, "%s: review SetGlobal, set KeyspaceScopedHook only for tenant-local effects or add the process hook to unmigrated", sv.Name)
+			delete(unmigrated, sv.Name)
+		}
+	}
+	require.Empty(t, slices.Sorted(maps.Keys(unmigrated)), "remove stale entries without an unmigrated global SetGlobal hook")
 }
 
 func TestApplyGlobalHook(t *testing.T) {

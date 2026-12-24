@@ -69,6 +69,7 @@ type domainCreateOptions struct {
 	extWorkloadMgr          extworkload.Manager
 	serverInfoSyncerOptions []serverinfo.SyncerOption
 	multiKSMode             bool
+	podServerID             uint64
 	multiKSCtx              context.Context
 	newEtcdClients          func(kv.Storage) (*clientv3.Client, *clientv3.Client, error)
 }
@@ -158,7 +159,7 @@ func newDomain(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyn
 					return true, err1
 				}
 			}
-			d = domain.NewMultiKSDomain(store, cli, raw, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
+			d = domain.NewMultiKSDomain(store, cli, raw, opts.podServerID, ddlLease, factory, crossKSGetter, schemaFilter, opts.serverInfoSyncerOptions...)
 		} else {
 			d = domain.NewDomainWithEtcdClient(store, ddlLease, statisticLease, planReplayerGCLease, factory,
 				crossKSGetter,

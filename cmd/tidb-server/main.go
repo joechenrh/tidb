@@ -1272,7 +1272,10 @@ func printInfo() {
 
 func runMultiKeyspaceServer() {
 	cfg := config.GetGlobalConfig()
-	podRuntime := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
+	podRuntime, err := multiks.NewPodRuntime(multiks.ConfigFromGlobal())
+	if err != nil {
+		log.Fatal("failed to start multi-keyspace pod", zap.Error(err))
+	}
 	mkDriver := multiks.NewDriver(podRuntime.Manager())
 	svr, err := server.NewMultiKeyspaceServer(cfg, mkDriver)
 	if err != nil {

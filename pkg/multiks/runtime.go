@@ -15,13 +15,24 @@
 package multiks
 
 import (
+	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
+	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/globalconn"
+	"github.com/pingcap/tidb/pkg/util/logutil"
+	tikvcfg "github.com/tikv/client-go/v2/config"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/client/v3/concurrency"
+	"go.uber.org/zap"
 )
 
 // PodRuntime owns the multi-keyspace Manager and tears down process-wide
@@ -37,18 +48,25 @@ var initPodCollation = sync.OnceFunc(func() {
 })
 
 // NewPodRuntime creates a PodRuntime and its multi-keyspace Manager.
-func NewPodRuntime(cfg Config, opts ...Option) *PodRuntime {
+func NewPodRuntime(cfg Config, opts ...Option) (*PodRuntime, error) {
 	initPodCollation()
 	opts = append(opts, func(m *Manager) { m.ruDispatcher = &ruDispatcher{byID: make(map[uint32]*ruClient)} })
 	p := &PodRuntime{mgr: NewManager(cfg, opts...)}
-	security := config.GetGlobalConfig().Security
+	global := config.GetGlobalConfig()
+	if global.EnableGlobalKill && global.Store == config.StoreTypeTiKV && global.Path != "" {
+		if err := p.mgr.acquireServerID(global.Path); err != nil {
+			p.Close()
+			return nil, err
+		}
+	}
+	security := global.Security
 	if security.SessionTokenSigningCert != "" && security.SessionTokenSigningKey != "" {
 		sessionstates.SetCertPath(security.SessionTokenSigningCert)
 		sessionstates.SetKeyPath(security.SessionTokenSigningKey)
 		sessionstates.ReloadSigningCert()
 		p.mgr.wg.Go(p.loadSigningCertLoop)
 	}
-	return p
+	return p, nil
 }
 
 func (p *PodRuntime) loadSigningCertLoop() {
@@ -76,4 +94,77 @@ func (p *PodRuntime) Close() {
 		p.mgr.Close()
 		copr.CloseSharedCoprCache()
 	})
+}
+
+// ServerID identifies the pod before the handshake selects a keyspace.
+func (m *Manager) ServerID() uint64 { return m.serverID.Load() }
+
+// NextConnID allocates from the same pool for all tenants.
+func (m *Manager) NextConnID() uint64 { return m.connIDs.NextID() }
+
+// ReleaseConnID returns a disconnected client's ID to the pod.
+func (m *Manager) ReleaseConnID(id uint64) { m.connIDs.Release(id) }
+
+func randomServerID() uint64 {
+	return 1 + rand.Uint64N(globalconn.MaxServerID32) // #nosec G404
+}
+
+func (m *Manager) acquireServerID(path string) (err error) {
+	addrs, _, _, err := tikvcfg.ParsePath("tikv://" + path)
+	if err != nil {
+		return err
+	}
+	tlsConfig, err := tikvcfg.GetGlobalConfig().Security.ToTLSConfig()
+	if err != nil {
+		return err
+	}
+	var cli *clientv3.Client
+	if m.etcdPool != nil {
+		entry, _, err := m.etcdPool.acquireEntry(addrs, tlsConfig, 1)
+		if err != nil {
+			return err
+		}
+		// Use the base client so revoking the pod lease cannot affect a shared TTL bucket.
+		cli = entry.cli
+	} else {
+		cli, err = kvstore.NewEtcdCliWithTLS(addrs, tlsConfig)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil && m.serverIDSession == nil {
+				_ = cli.Close()
+			}
+		}()
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+	defer cancel()
+	grant, err := cli.Grant(ctx, 60)
+	if err != nil {
+		return err
+	}
+	session, err := concurrency.NewSession(cli, concurrency.WithLease(grant.ID))
+	if err != nil {
+		return err
+	}
+	m.serverIDSession = session
+	for range 3 {
+		id := randomServerID()
+		ok, err := domain.TryAcquireServerID(ctx, cli, session.Lease(), id)
+		if err != nil {
+			return err
+		}
+		if ok {
+			m.serverID.Store(id)
+			m.wg.Go(func() {
+				select {
+				case <-m.ctx.Done():
+				case <-session.Done():
+					logutil.BgLogger().Fatal("lost multi-keyspace server ID lease", zap.Uint64("serverID", id))
+				}
+			})
+			return nil
+		}
+	}
+	return errors.New("failed to reserve a unique multi-keyspace server ID after three attempts")
 }

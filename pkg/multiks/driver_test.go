@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/util/globalconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,7 +135,8 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 		t.Cleanup(func() { _ = st.Close() })
 	}
 
-	mgr := multiks.NewManager(
+	var mgr *multiks.Manager
+	mgr = multiks.NewManager(
 		multiks.Config{
 			IdleTimeout: 0,
 			MaxActive:   10,
@@ -145,7 +147,11 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 			if !ok {
 				return nil, nil, fmt.Errorf("unknown keyspace %q", ks)
 			}
-			dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
+			dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{
+				PodServerID: mgr.ServerID(),
+				RunDDL:      true,
+				LazyDDL:     true,
+			})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -171,6 +177,8 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 	server.RunInGoTestChan = make(chan struct{})
 	svr, err := server.NewMultiKeyspaceServer(cfg, multiks.NewDriver(mgr))
 	require.NoError(t, err)
+	require.NotZero(t, svr.ServerID())
+	require.Equal(t, mgr.ServerID(), svr.ServerID())
 	go func() {
 		_ = svr.Run(nil)
 	}()
@@ -180,7 +188,7 @@ func startTestMultiKSServer(t *testing.T, ksIDs map[string]uint32) (*multiks.Man
 	return mgr, svr.ListenAddr().String()
 }
 
-func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
+func TestMultiKSKillAndMySQLProtocol(t *testing.T) {
 	mgr, addr := startTestMultiKSServer(t, map[string]uint32{"ks_alpha": 0, "ks_beta": 0})
 
 	// Connect to ks_alpha and ks_beta over standard MySQL TCP on the SAME port.
@@ -224,6 +232,16 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	require.NoError(t, dbAlpha.QueryRow("SELECT CONNECTION_ID()").Scan(&alphaConnID))
 	require.NoError(t, dbBeta.QueryRow("SELECT CONNECTION_ID()").Scan(&betaConnID))
 	require.NotEqual(t, alphaConnID, betaConnID)
+	for ks, id := range map[string]uint64{"ks_alpha": alphaConnID, "ks_beta": betaConnID} {
+		gcid, truncated, err := globalconn.ParseConnID(id)
+		require.NoError(t, err)
+		require.False(t, truncated)
+		require.Equal(t, mgr.ServerID(), gcid.ServerID)
+		h, err := mgr.Acquire(t.Context(), ks)
+		require.NoError(t, err)
+		require.Equal(t, gcid.ServerID, h.Domain().ServerID())
+		h.Release()
+	}
 
 	rows, err := dbAlpha.Query("SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST")
 	require.NoError(t, err)
@@ -240,9 +258,9 @@ func TestMultiKeyspaceServerEndToEndMySQLProtocol(t *testing.T) {
 	// Cross-keyspace KILL must be silently blocked and leave ks_beta unaffected.
 	_, err = dbAlpha.Exec(fmt.Sprintf("KILL %d", betaConnID))
 	require.NoError(t, err)
-	var pingBeta int
-	require.NoError(t, dbBeta.QueryRow("SELECT 1").Scan(&pingBeta))
-	require.Equal(t, 1, pingBeta, "ks_beta connection must survive cross-keyspace KILL from ks_alpha")
+	var survivor uint64
+	require.NoError(t, dbBeta.QueryRow("SELECT CONNECTION_ID()").Scan(&survivor))
+	require.Equal(t, betaConnID, survivor, "ks_beta must survive KILL without reconnecting")
 
 	// Closing both pools releases handles so eviction reclaims both runtimes.
 	require.NoError(t, dbAlpha.Close())

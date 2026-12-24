@@ -42,6 +42,7 @@ import (
 
 // MultiKSBootstrapOptions supplies the services owned by a tenant runtime.
 type MultiKSBootstrapOptions struct {
+	PodServerID    uint64
 	PlanCache      sessionctx.InstancePlanCache
 	BindingCache   bindinfo.BindingCache
 	QueryGuard     domain.QueryGuard
@@ -75,6 +76,7 @@ func BootstrapSessionMultiKS(ctx context.Context, store kv.Storage, opts MultiKS
 	}
 	domOpts := domainCreateOptions{
 		multiKSMode:    true,
+		podServerID:    opts.PodServerID,
 		multiKSCtx:     ctx,
 		extWorkloadMgr: opts.ExtWorkloadMgr,
 		newEtcdClients: opts.NewEtcdClients,

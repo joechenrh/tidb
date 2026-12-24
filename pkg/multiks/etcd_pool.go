@@ -16,6 +16,7 @@ package multiks
 
 import (
 	"context"
+	"crypto/tls"
 	"slices"
 	"strings"
 	"sync"
@@ -524,29 +525,13 @@ func (p *etcdPool) acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 	if err != nil {
 		return nil, nil, err
 	}
-	sorted := slices.Clone(addrs)
-	slices.Sort(sorted)
-	key := strings.Join(sorted, ",")
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return nil, nil, errors.New("etcd pool is closed")
-	}
 	if len(addrs) == 0 {
 		return nil, nil, nil
 	}
-	entry, ok := p.byKey[key]
-	if !ok {
-		base, err2 := kvstore.NewEtcdCliWithAddrs(addrs, etcdStore)
-		if err2 != nil {
-			return nil, nil, err2
-		}
-		entry = newSharedEtcdPoolEntry(base)
-		p.byKey[key] = entry
+	entry, key, err := p.acquireEntry(addrs, etcdStore.TLSConfig(), 2)
+	if err != nil {
+		return nil, nil, err
 	}
-	entry.refs += 2
-
 	var nsPrefix string
 	if len(store.GetCodec().GetKeyspace()) > 0 {
 		nsPrefix = keyspace.MakeKeyspaceEtcdNamespace(store.GetCodec())
@@ -557,6 +542,33 @@ func (p *etcdPool) acquire(store kv.Storage) (namespacedCli *clientv3.Client, un
 	context.AfterFunc(namespacedCli.Ctx(), release)
 	context.AfterFunc(unprefixedCli.Ctx(), release)
 	return namespacedCli, unprefixedCli, nil
+}
+
+// The pod pins its endpoint group until pool shutdown. Tenant views release
+// their references independently when each view closes.
+func (p *etcdPool) acquireEntry(addrs []string, tlsConfig *tls.Config, refs int) (*sharedEtcdPoolEntry, string, error) {
+	sorted := slices.Clone(addrs)
+	slices.Sort(sorted)
+	key := strings.Join(sorted, ",")
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, "", errors.New("etcd pool is closed")
+	}
+
+	entry, ok := p.byKey[key]
+	if !ok {
+		base, err2 := kvstore.NewEtcdCliWithTLS(addrs, tlsConfig)
+		if err2 != nil {
+			return nil, "", err2
+		}
+		entry = newSharedEtcdPoolEntry(base)
+		p.byKey[key] = entry
+	}
+	entry.refs += refs
+
+	return entry, key, nil
 }
 
 func (p *etcdPool) releaseEntry(key string, entry *sharedEtcdPoolEntry) {

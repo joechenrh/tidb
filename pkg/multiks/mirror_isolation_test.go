@@ -197,7 +197,7 @@ func newTestPodRuntime(
 		return st, dom, nil
 	}))
 	opts = append(opts, extraOpts...)
-	pod = multiks.NewPodRuntime(
+	pod, podErr := multiks.NewPodRuntime(
 		multiks.Config{
 			SharedPlanCacheMB: config.GetGlobalConfig().MultiKeyspace.SharedPlanCacheMB,
 			IdleTimeout:       time.Hour,
@@ -207,6 +207,7 @@ func newTestPodRuntime(
 		},
 		opts...,
 	)
+	require.NoError(t, podErr)
 	t.Cleanup(pod.Close)
 	return pod
 }
@@ -908,7 +909,7 @@ func TestMultiKSCloudExternalWorkloadIsolation(t *testing.T) {
 	baseDir := t.TempDir()
 	var seq atomic.Uint64
 
-	pod := multiks.NewPodRuntime(multiks.Config{RunDDL: true, LazyDDL: true}, multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
+	pod, podErr := multiks.NewPodRuntime(multiks.Config{RunDDL: true, LazyDDL: true}, multiks.WithHydrateFunc(func(ctx context.Context, ks string) (kv.Storage, *domain.Domain, error) {
 		meta := &keyspacepb.KeyspaceMeta{
 			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ksIDs[ks]},
 			Name:     ks,
@@ -934,6 +935,7 @@ func TestMultiKSCloudExternalWorkloadIsolation(t *testing.T) {
 		}
 		return st, dom, nil
 	}))
+	require.NoError(t, podErr)
 	t.Cleanup(pod.Close)
 
 	hA, err := pod.Manager().Acquire(ctx, "ks_cloud_a")

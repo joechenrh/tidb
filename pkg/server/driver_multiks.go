@@ -33,6 +33,9 @@ import (
 // MultiKeyspaceDriver routes MySQL and status traffic to co-hosted keyspaces.
 type MultiKeyspaceDriver interface {
 	IDriver
+	ServerID() uint64
+	NextConnID() uint64
+	ReleaseConnID(uint64)
 	ResolveKeyspace(user string, attrs map[string]string, bound string) (keyspace, bareUser string, err error)
 	RegisterHTTPHandlers(*mux.Router)
 	// ResolveRPCDomain pins an already hydrated domain until release, or returns nil, nil.

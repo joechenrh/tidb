@@ -39,11 +39,13 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/util/globalconn"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/naming"
 	tikvcfg "github.com/tikv/client-go/v2/config"
 	tikvutil "github.com/tikv/client-go/v2/util"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
+	"go.etcd.io/etcd/client/v3/concurrency"
 	"go.uber.org/zap"
 )
 
@@ -312,6 +314,9 @@ func WithCloseRuntimeFunc(fn CloseRuntimeFunc) Option {
 // Manager manages lazy hydration, reference counting, and TTL/LRU eviction of
 // co-hosted keyspace runtimes.
 type Manager struct {
+	serverID          atomic.Uint64
+	serverIDSession   *concurrency.Session
+	connIDs           globalconn.Allocator
 	planCache         plannercore.PrefixPlanCache
 	ruDispatcher      *ruDispatcher
 	ruFactory         ruInterceptorFactory
@@ -363,6 +368,13 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 		evicting:      make(map[string]chan struct{}),
 		ctx:           ctx,
 		cancel:        cancel,
+	}
+	global := config.GetGlobalConfig()
+	if global.EnableGlobalKill {
+		m.serverID.Store(randomServerID())
+		m.connIDs = globalconn.NewGlobalAllocator(m.ServerID, global.Enable32BitsConnectionID)
+	} else {
+		m.connIDs = globalconn.NewSimpleAllocator()
 	}
 	if cfg.SharedPlanCacheMB > 0 {
 		m.startPlanCache(cfg.SharedPlanCacheMB << 20)
@@ -441,6 +453,7 @@ func (m *Manager) defaultHydrate(ctx context.Context, ks string, guard *tenantGu
 	}
 	extMgr := newExternalWorkloadManager(ctx, store, cfg.ExternalWorkload)
 	opts := session.MultiKSBootstrapOptions{
+		PodServerID:       m.ServerID(),
 		PlanCache:         m.scopedPlanCache(store),
 		BindingCache:      &multiKSBindingCache{},
 		RunDDL:            m.cfg.RunDDL,
@@ -1024,6 +1037,14 @@ func (m *Manager) Close() {
 	}
 	if m.planCache != nil {
 		m.planCache.Evict(true)
+	}
+	if m.serverIDSession != nil {
+		if err := m.serverIDSession.Close(); err != nil {
+			logutil.BgLogger().Warn("failed to revoke pod server ID lease", zap.Error(err))
+		}
+		if m.etcdPool == nil {
+			_ = m.serverIDSession.Client().Close()
+		}
 	}
 	if m.etcdPool != nil {
 		m.etcdPool.Close()

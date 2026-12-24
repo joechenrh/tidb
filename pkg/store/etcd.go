@@ -15,6 +15,7 @@
 package store
 
 import (
+	"crypto/tls"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
@@ -65,6 +66,11 @@ func GetEtcdAddrs(store kv.Storage) (kv.EtcdBackend, []string, error) {
 
 // NewEtcdCliWithAddrs creates a new clientv3.Client with specified addrs and etcd backend.
 func NewEtcdCliWithAddrs(addrs []string, ebd kv.EtcdBackend) (*clientv3.Client, error) {
+	return NewEtcdCliWithTLS(addrs, ebd.TLSConfig())
+}
+
+// NewEtcdCliWithTLS opens an unprefixed client before a keyspace store is available.
+func NewEtcdCliWithTLS(addrs []string, tlsConfig *tls.Config) (*clientv3.Client, error) {
 	cfg := config.GetGlobalConfig()
 	etcdLogCfg := zap.NewProductionConfig()
 	etcdLogCfg.Level = zap.NewAtomicLevelAt(zap.ErrorLevel)
@@ -84,7 +90,7 @@ func NewEtcdCliWithAddrs(addrs []string, ebd kv.EtcdBackend) (*clientv3.Client, 
 				Timeout: time.Duration(cfg.TiKVClient.GrpcKeepAliveTimeout) * time.Second,
 			}),
 		},
-		TLS: ebd.TLSConfig(),
+		TLS: tlsConfig,
 	})
 	return cli, err
 }
