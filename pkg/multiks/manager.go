@@ -122,6 +122,7 @@ type RuntimeStatus struct {
 	ISV2Bytes        uint64        `json:"isv2_bytes"`
 	ISV2CachedTables int           `json:"isv2_cached_tables"`
 	ISV2Tables       int           `json:"isv2_tables"`
+	ISV2UserTables   int           `json:"isv2_user_tables"`
 	TotalQueries     int64         `json:"total_queries"`
 	HeavyQueries     int64         `json:"heavy_queries"`
 	ActiveQueries    int64         `json:"active_queries"`
@@ -880,7 +881,7 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 				st.ActiveQueries, st.RejectedQueries, st.MemConsumedBytes = e.guard.metrics()
 				st.TotalQueries, st.HeavyQueries = e.guard.queryTotals()
 			}
-			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables = dom.MultiKSISV2Stats()
+			st.ISV2Bytes, st.ISV2CachedTables, st.ISV2Tables, st.ISV2UserTables = dom.MultiKSISV2Stats()
 		}
 		if rec := m.placements[e.keyspace]; rec != nil {
 			st.PlacementEpoch = rec.ctx.PlacementEpoch

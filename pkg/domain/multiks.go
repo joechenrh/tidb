@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/owner"
@@ -208,12 +209,23 @@ func (do *Domain) QueryGuard() QueryGuard {
 	return do.multiKS.queryGuard
 }
 
-// MultiKSISV2Stats reports ISv2 cache usage and indexed table versions.
-func (do *Domain) MultiKSISV2Stats() (bytes uint64, cachedTables, totalTables int) {
+// MultiKSISV2Stats reports ISv2 cache usage, indexed table versions, and live user tables.
+func (do *Domain) MultiKSISV2Stats() (bytes uint64, cachedTables, totalTables, userTables int) {
 	if do == nil || do.infoCache == nil || do.infoCache.Data == nil {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
-	return do.infoCache.Data.CacheStats()
+	bytes, cachedTables, totalTables = do.infoCache.Data.CacheStats()
+	is := do.InfoSchema()
+	for _, db := range is.AllSchemaNames() {
+		if metadef.IsMemOrSysDB(db.L) {
+			continue
+		}
+		tables, err := is.SchemaSimpleTableInfos(context.Background(), db)
+		if err == nil {
+			userTables += len(tables)
+		}
+	}
+	return bytes, cachedTables, totalTables, userTables
 }
 
 // AcquireMultiKSDDL lazily activates (or wakes from idle sleep) the keyspace's DDL

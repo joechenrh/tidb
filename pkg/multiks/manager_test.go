@@ -347,6 +347,13 @@ func TestManagerMultiKSDomainEndToEndIsolation(t *testing.T) {
 	require.Equal(t, bytes, st.ISV2Bytes)
 	require.Equal(t, cached, st.ISV2CachedTables)
 	require.Equal(t, tables, st.ISV2Tables)
+	require.Equal(t, 1, st.ISV2UserTables)
+	for range 3 {
+		execSQL(ha, "CREATE TABLE app.scratch (id INT)")
+		require.Equal(t, 2, mgr.SnapshotStatus().Runtimes[0].ISV2UserTables)
+		execSQL(ha, "DROP TABLE app.scratch")
+		require.Equal(t, 1, mgr.SnapshotStatus().Runtimes[0].ISV2UserTables)
+	}
 
 	// Evict both runtimes and verify clean re-hydration with data intact.
 	ha.Release()
