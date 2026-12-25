@@ -227,6 +227,7 @@ func (s *Sieve[K, V]) Purge() {
 		s.removeEntry(e)
 	}
 
+	s.hand = nil
 	s.ll.Init()
 }
 

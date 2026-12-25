@@ -38,6 +38,7 @@ func NewDriver(mgr *Manager) server.MultiKeyspaceDriver {
 
 func (d *mysqlDriver) RegisterHTTPHandlers(router *mux.Router) {
 	router.HandleFunc("/multi-keyspace/status", d.StatusHandler()).Name("MultiKeyspaceStatus")
+	router.HandleFunc("/multi-keyspace/freeze", d.FreezeHandler()).Name("MultiKeyspaceFreeze")
 	router.HandleFunc("/multi-keyspace/evict", d.EvictHandler()).Name("MultiKeyspaceEvict")
 	router.PathPrefix("/multi-keyspace/placements/").HandlerFunc(d.PlacementHandler()).Name("MultiKeyspacePlacement")
 }

@@ -915,13 +915,62 @@ func (is *infoschemaV2) CloneAndUpdateTS(startTS uint64) *infoschemaV2 {
 }
 
 func (is *infoschemaV2) searchTableItemByID(tableID int64) (*tableItem, bool) {
+	return is.Data.tableItemAt(tableID, is.infoSchema.schemaMetaVersion)
+}
+
+func (isd *Data) tableItemAt(tableID, schemaVersion int64) (*tableItem, bool) {
 	eq := func(a, b *tableItem) bool { return a.tableID == b.tableID }
 	return search(
-		is.byID.Load(),
-		is.infoSchema.schemaMetaVersion,
+		isd.byID.Load(),
+		schemaVersion,
 		tableItem{tableID: tableID, schemaVersion: math.MaxInt64},
 		eq,
 	)
+}
+
+// SnapshotCachedTables returns immutable metadata for the one visible revision
+// of each cached table. Unrelated DDL can leave its cache key older than schemaVersion.
+func (isd *Data) SnapshotCachedTables(schemaVersion int64) []*model.TableInfo {
+	cache := isd.tableCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	result := make([]*model.TableInfo, 0, len(cache.items))
+	for key, e := range cache.items {
+		if autoid.IsMemSchemaID(key.tableID) {
+			continue
+		}
+		if item, ok := isd.tableItemAt(key.tableID, schemaVersion); ok && item.schemaVersion == key.schemaVersion {
+			result = append(result, e.value.Meta())
+		}
+	}
+	return result
+}
+
+// ClearTableCache releases the cached tables without dropping the schema indexes.
+func (isd *Data) ClearTableCache() {
+	isd.tableCache.Purge()
+}
+
+// RestoreTableCache uses the same revision keys as TableByID.
+func (isd *Data) RestoreTableCache(schemaVersion int64, tbls []table.Table) {
+	for _, tbl := range tbls {
+		if item, ok := isd.tableItemAt(tbl.Meta().ID, schemaVersion); ok {
+			isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
+		}
+	}
+}
+
+// RebuildCachedTable reconstructs a decoded table using the live schema's allocators and session factory.
+func RebuildCachedTable(is InfoSchema, meta *model.TableInfo) (table.Table, error) {
+	v2, ok := is.(*infoschemaV2)
+	if !ok {
+		return nil, errors.New("expected InfoSchemaV2")
+	}
+	return v2.buildTable(meta.DBID, meta)
+}
+
+func (is *infoschemaV2) buildTable(dbID int64, info *model.TableInfo) (table.Table, error) {
+	return tableFromMeta(autoid.NewAllocatorsFromTblInfo(is.r, dbID, info), is.factory, info)
 }
 
 // TableByID implements the InfoSchema interface.
@@ -1584,8 +1633,7 @@ func (is *infoschemaV2) loadTableInfo(ctx context.Context, tblID, dbID int64, ts
 
 		ConvertCharsetCollateToLowerCaseIfNeed(tblInfo)
 		ConvertOldVersionUTF8ToUTF8MB4IfNeed(tblInfo)
-		allocs := autoid.NewAllocatorsFromTblInfo(is.r, dbID, tblInfo)
-		ret, err := tableFromMeta(allocs, is.factory, tblInfo)
+		ret, err := is.buildTable(dbID, tblInfo)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}

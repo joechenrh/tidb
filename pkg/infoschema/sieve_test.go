@@ -91,6 +91,8 @@ func TestSievePolicy(t *testing.T) {
 		require.True(t, ok)
 	}
 
+	cache.Purge()
+	require.Nil(t, cache.hand)
 	cache.Close()
 }
 

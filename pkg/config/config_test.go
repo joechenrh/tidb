@@ -2255,6 +2255,15 @@ func TestMultiKeyspaceRequiresRunDDL(t *testing.T) {
 func TestMultiKeyspaceValid(t *testing.T) {
 	mk := NewConfig().MultiKeyspace
 	mk.Enabled = true
+	require.Equal(t, "30s", mk.FreezeIdleTimeout)
+	for _, timeout := range []string{"-1s", "invalid"} {
+		mk.FreezeIdleTimeout = timeout
+		require.ErrorContains(t, mk.Valid(), "freeze-idle-timeout")
+	}
+	for _, timeout := range []string{"", "0s", "1m"} {
+		mk.FreezeIdleTimeout = timeout
+		require.NoError(t, mk.Valid())
+	}
 	require.Equal(t, 32, mk.PerKeyspaceMaxConnections)
 	mk.PerKeyspaceMaxConnections = 0
 	require.NoError(t, mk.Valid())

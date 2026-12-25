@@ -1138,6 +1138,8 @@ type MultiKeyspace struct {
 	// election back to sleep after no DDL executes for this duration (e.g. "30s").
 	// Empty or "0s" disables DDL idle sleep.
 	DDLIdleTimeout string `toml:"ddl-idle-timeout" json:"ddl-idle-timeout"`
+	// FreezeIdleTimeout controls automatic metadata freezing. Empty or zero disables it.
+	FreezeIdleTimeout string `toml:"freeze-idle-timeout" json:"freeze-idle-timeout"`
 	// PerQueryMemQuotaMB caps default per-query memory (in MiB) for sessions in
 	// multi-keyspace pool mode when the tenant has not overridden tidb_mem_quota_query.
 	PerQueryMemQuotaMB int64 `toml:"per-query-mem-quota-mb" json:"per-query-mem-quota-mb"`
@@ -1168,6 +1170,7 @@ func defaultMultiKeyspace() MultiKeyspace {
 		RunDDL:                    true,
 		LazyDDL:                   true,
 		DDLIdleTimeout:            "30s",
+		FreezeIdleTimeout:         "30s",
 		PerQueryMemQuotaMB:        64,
 		PerKeyspaceMemQuotaMB:     256,
 		PerKeyspaceMaxConcurrency: 8,
@@ -1193,6 +1196,12 @@ func (m MultiKeyspace) Valid() error {
 		d, err := time.ParseDuration(m.IdleTimeout)
 		if err != nil || d < 0 {
 			return fmt.Errorf("invalid multi-keyspace.idle-timeout %q", m.IdleTimeout)
+		}
+	}
+	if m.FreezeIdleTimeout != "" {
+		d, err := time.ParseDuration(m.FreezeIdleTimeout)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid multi-keyspace.freeze-idle-timeout %q", m.FreezeIdleTimeout)
 		}
 	}
 	if m.DDLIdleTimeout != "" {

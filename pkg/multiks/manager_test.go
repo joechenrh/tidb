@@ -617,3 +617,126 @@ func TestManagerConnectionCap(t *testing.T) {
 	require.NoError(t, err)
 	h.Release()
 }
+
+func TestFreezeMetadata(t *testing.T) {
+	ctx := t.Context()
+	st, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	mgr := NewManager(Config{RunDDL: true}, WithHydrateFunc(func(ctx context.Context, _ string) (kv.Storage, *domain.Domain, error) {
+		dom, err := session.BootstrapSessionMultiKS(ctx, st, session.MultiKSBootstrapOptions{RunDDL: true, LazyDDL: true})
+		return st, dom, err
+	}))
+	defer mgr.Close()
+	const ks = "ks_freeze"
+	h, err := mgr.Acquire(ctx, ks)
+	require.NoError(t, err)
+	dom := h.Domain()
+	se, err := session.CreateSessionWithDomain(st, dom)
+	require.NoError(t, err)
+	defer se.Close()
+	exec := func(sql string) {
+		rss, err := se.Execute(ctx, sql)
+		require.NoError(t, err)
+		for _, rs := range rss {
+			chk := rs.NewChunk(nil)
+			require.NoError(t, rs.Next(ctx, chk))
+			require.Equal(t, 1, chk.NumRows())
+			require.Equal(t, int64(42), chk.GetRow(0).GetInt64(0))
+			require.NoError(t, rs.Close())
+		}
+	}
+	exec("create table test.cold(id bigint primary key auto_increment, v bigint)")
+	exec("insert into test.cold(v) values (42)")
+	exec("create table test.other(id int)")
+	exec("select v from test.cold where id=1")
+	cold, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("cold"))
+	require.NoError(t, err)
+	id, dbID := cold.Meta().ID, cold.Meta().DBID
+	require.Positive(t, dbID)
+	cached := func(id int64) bool {
+		return dom.InfoSchema().(interface{ TableIsCached(int64) bool }).TableIsCached(id)
+	}
+	require.True(t, cached(id))
+	require.False(t, mgr.FreezeKeyspace(ks))
+	h.Release()
+	require.Zero(t, mgr.freezeIdle(time.Hour))
+	require.Equal(t, 1, mgr.FreezeIdleNow())
+	require.False(t, mgr.FreezeKeyspace(ks))
+	snap := mgr.SnapshotStatus()
+	require.Equal(t, 1, snap.FrozenKeyspaces)
+	require.Zero(t, snap.WarmIdleKeyspaces)
+	rt := snap.Runtimes[0]
+	require.Equal(t, "frozen", rt.RuntimeState)
+	require.Equal(t, rt.RuntimeState, rt.State)
+	require.Zero(t, rt.ISV2CachedTables)
+	require.Positive(t, rt.FrozenBytes)
+	require.Positive(t, rt.FrozenTables)
+	h, err = mgr.Acquire(ctx, ks)
+	require.NoError(t, err)
+	rt = mgr.SnapshotStatus().Runtimes[0]
+	require.NotEqual(t, "frozen", rt.State)
+	require.Equal(t, int64(1), rt.ThawCount)
+	require.Zero(t, rt.FrozenBytes)
+	require.Positive(t, rt.ISV2CachedTables)
+	require.True(t, cached(id))
+	restored, ok := dom.InfoSchema().TableByID(ctx, id)
+	require.True(t, ok)
+	require.NotSame(t, cold, restored)
+	require.Equal(t, dbID, restored.Meta().DBID)
+	exec("select v from test.cold where id=1")
+	exec("insert into test.cold(v) values (42)")
+	h.Release()
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		rec := httptest.NewRecorder()
+		mgr.FreezeHandler().ServeHTTP(rec, httptest.NewRequest(method, "/multi-keyspace/freeze?keyspace="+ks, nil))
+		if method == http.MethodGet {
+			require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+			continue
+		}
+		require.Equal(t, http.StatusOK, rec.Code)
+		var result struct {
+			Frozen int `json:"frozen"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		require.Equal(t, 1, result.Frozen)
+	}
+
+	// Run DDL outside the manager to simulate a schema change while frozen.
+	ver := dom.InfoSchema().SchemaMetaVersion()
+	exec("alter table test.cold add column added bigint default 42")
+	require.Greater(t, dom.InfoSchema().SchemaMetaVersion(), ver)
+	require.True(t, dom.IsMultiKSMetadataFrozen())
+	before := mgr.SnapshotStatus().Runtimes[0].ISV2CachedTables
+	h, ok = mgr.AcquireHydratedForRPC(ks, 0)
+	require.True(t, ok)
+	require.False(t, dom.IsMultiKSMetadataFrozen())
+	rt = mgr.SnapshotStatus().Runtimes[0]
+	require.Equal(t, int64(2), rt.ThawCount)
+	require.Equal(t, before, rt.ISV2CachedTables)
+	require.Zero(t, rt.FrozenBytes)
+	exec("select added from test.cold where id=1")
+	h.Release()
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			for range 30 {
+				h, err := mgr.Acquire(ctx, ks)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if dom.IsMultiKSMetadataFrozen() || mgr.FreezeKeyspace(ks) {
+					t.Error("froze an active tenant")
+				}
+				h.Release()
+			}
+		})
+	}
+	for range 30 {
+		mgr.FreezeIdleNow()
+		mgr.SnapshotStatus()
+	}
+	wg.Wait()
+}

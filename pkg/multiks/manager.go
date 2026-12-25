@@ -67,6 +67,7 @@ type Config struct {
 	RequirePlacement          bool
 	IdleTimeout               time.Duration
 	DDLIdleTimeout            time.Duration
+	FreezeIdleTimeout         time.Duration
 	SweepInterval             time.Duration
 	PerKeyspaceMaxConnections int
 	MaxActive                 int
@@ -91,7 +92,9 @@ func ConfigFromGlobal() Config {
 			ddlIdleTimeout = d
 		}
 	}
+	freezeIdleTimeout, _ := time.ParseDuration(mk.FreezeIdleTimeout)
 	return Config{
+		FreezeIdleTimeout:         max(0, freezeIdleTimeout),
 		RequirePlacement:          mk.RequirePlacement,
 		IdleTimeout:               idleTimeout,
 		DDLIdleTimeout:            ddlIdleTimeout,
@@ -112,13 +115,18 @@ type CloseRuntimeFunc func(store kv.Storage, dom *domain.Domain)
 
 // RuntimeStatus describes one hydrated keyspace entry in StatusSnapshot.
 type RuntimeStatus struct {
+	FrozenBytes      uint64        `json:"frozen_bytes"`
+	FrozenTables     int           `json:"frozen_tables"`
+	ThawCount        int64         `json:"thaw_count"`
+	LastThawMs       float64       `json:"last_thaw_ms"`
 	ReadRU           float64       `json:"read_ru"`
 	WriteRU          float64       `json:"write_ru"`
 	PlacementEpoch   uint64        `json:"placement_epoch"`
 	Pinned           bool          `json:"pinned"`
 	InTransConns     int           `json:"in_trans_conns"`
 	Keyspace         string        `json:"keyspace"`
-	State            string        `json:"state"`
+	State            string        `json:"state"` // Retained for existing status clients.
+	RuntimeState     string        `json:"runtime_state"`
 	DDLState         string        `json:"ddl_state,omitempty"`
 	ActiveConns      int64         `json:"active_conns"`
 	ISV2Bytes        uint64        `json:"isv2_bytes"`
@@ -142,6 +150,7 @@ type StatusSnapshot struct {
 	ConnectedIdleKeyspaces int             `json:"connected_idle_keyspaces"`
 	DrainingKeyspaces      int             `json:"draining_keyspaces"`
 	ActiveKeyspaces        int             `json:"active_keyspaces"`
+	FrozenKeyspaces        int             `json:"frozen_keyspaces"`
 	WarmIdleKeyspaces      int             `json:"warm_idle_keyspaces"`
 	TotalHydrated          int             `json:"total_hydrated"`
 	MaxActive              int             `json:"max_active"`
@@ -355,6 +364,9 @@ func NewManager(cfg Config, opts ...Option) *Manager {
 		if cfg.DDLIdleTimeout > 0 {
 			interval = min(interval, cfg.DDLIdleTimeout/2)
 		}
+		if cfg.FreezeIdleTimeout > 0 {
+			interval = min(interval, cfg.FreezeIdleTimeout/2)
+		}
 		cfg.SweepInterval = max(interval, minSweepInterval)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -566,6 +578,9 @@ func (m *Manager) Acquire(ctx context.Context, keyspaceName string) (*Handle, er
 			entry.lastActiveAt = time.Now()
 			h := &Handle{mgr: m, entry: entry, tenantCtx: entry.tenantCtx}
 			m.mu.Unlock()
+			if dom := h.Domain(); dom != nil {
+				dom.ThawMultiKSMetadata()
+			}
 			return h, nil
 		}
 
@@ -755,6 +770,9 @@ func (m *Manager) sweepLoop() {
 			if m.cfg.DDLIdleTimeout > 0 {
 				m.sleepIdleDDL(m.cfg.DDLIdleTimeout)
 			}
+			if m.cfg.FreezeIdleTimeout > 0 {
+				m.freezeIdle(m.cfg.FreezeIdleTimeout)
+			}
 			m.sweepIdle(false)
 		}
 	}
@@ -773,6 +791,50 @@ func (m *Manager) sleepIdleDDL(ddlIdleTimeout time.Duration) {
 	for _, dom := range doms {
 		dom.SleepMultiKSDDLIfIdle(ddlIdleTimeout)
 	}
+}
+
+// FreezeKeyspace freezes a single idle runtime, including pinned placements.
+func (m *Manager) FreezeKeyspace(keyspaceName string) bool {
+	m.mu.Lock()
+	e := m.entries[keyspaceName]
+	m.mu.Unlock()
+	return e != nil && m.freezeEntry(e, time.Now())
+}
+
+// FreezeIdleNow freezes all idle runtimes regardless of the configured timeout.
+func (m *Manager) FreezeIdleNow() int {
+	return m.freezeIdle(0)
+}
+
+func (m *Manager) freezeIdle(timeout time.Duration) int {
+	cutoff := time.Now().Add(-timeout)
+	m.mu.Lock()
+	candidates := make([]*runtimeEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.activeConns == 0 && !e.lastIdleAt.After(cutoff) {
+			candidates = append(candidates, e)
+		}
+	}
+	m.mu.Unlock()
+	count := 0
+	for _, e := range candidates {
+		if m.freezeEntry(e, cutoff) {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) freezeEntry(e *runtimeEntry, cutoff time.Time) bool {
+	idle := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		rec := m.placements[e.keyspace]
+		return !m.closed && m.entries[e.keyspace] == e && e.activeConns == 0 &&
+			!e.lastIdleAt.After(cutoff) && (rec == nil || rec.state == placementAuthorized)
+	}
+	dom := e.domain()
+	return dom != nil && !dom.IsMultiKSMetadataFrozen() && idle() && dom.FreezeMultiKSMetadata(idle)
 }
 
 // EvictKeyspace evicts the named runtime only if it is idle.
@@ -861,6 +923,7 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 
 	m.mu.Lock()
 	managers := make(map[string]sessmgr.Manager)
+	domains := make([]*domain.Domain, 0, len(m.entries))
 	snap := StatusSnapshot{
 		TotalHydrated:   len(m.entries),
 		MaxActive:       m.cfg.MaxActive,
@@ -909,6 +972,7 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 		} else if dom != nil && dom.InfoSyncer() != nil {
 			managers[e.keyspace] = dom.InfoSyncer().GetSessionManager()
 		}
+		domains = append(domains, dom)
 		snap.Runtimes = append(snap.Runtimes, st)
 	}
 	m.mu.Unlock()
@@ -916,9 +980,20 @@ func (m *Manager) SnapshotStatus() StatusSnapshot {
 	for i := range snap.Runtimes {
 		st := &snap.Runtimes[i]
 		st.classify(managers[st.Keyspace])
+		// Freeze checks idleness under m.mu, so read its statistics outside m.mu.
+		if dom := domains[i]; dom != nil {
+			var frozen bool
+			frozen, st.FrozenBytes, st.FrozenTables, st.ThawCount, st.LastThawMs = dom.MultiKSFreezeStats()
+			if frozen && st.State == "warm_idle" {
+				st.State = "frozen"
+			}
+		}
+		st.RuntimeState = st.State
 		switch st.State {
 		case "draining":
 			snap.DrainingKeyspaces++
+		case "frozen":
+			snap.FrozenKeyspaces++
 		case "warm_idle":
 			snap.WarmIdleKeyspaces++
 		case "connected_idle":
@@ -975,9 +1050,20 @@ func (m *Manager) SetSessionManagerFactory(fn func(string, *domain.Domain) sessm
 // At least one keyspace identifier is required and all supplied identifiers must match.
 func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) (*Handle, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
+	h := m.acquireHydratedLocked(keyspaceName, keyspaceID)
+	m.mu.Unlock()
+	if h == nil {
 		return nil, false
+	}
+	if dom := h.Domain(); dom != nil {
+		dom.ThawMultiKSMetadata()
+	}
+	return h, true
+}
+
+func (m *Manager) acquireHydratedLocked(keyspaceName string, keyspaceID uint32) *Handle {
+	if m.closed {
+		return nil
 	}
 
 	var chosen *runtimeEntry
@@ -985,7 +1071,7 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 	case keyspaceName != "":
 		e := m.entries[keyspaceName]
 		if e == nil || e.domain() == nil || (keyspaceID != 0 && e.keyspaceID != keyspaceID) {
-			return nil, false
+			return nil
 		}
 		chosen = e
 	case keyspaceID != 0:
@@ -997,14 +1083,14 @@ func (m *Manager) AcquireHydratedForRPC(keyspaceName string, keyspaceID uint32) 
 		}
 	}
 	if chosen == nil {
-		return nil, false
+		return nil
 	}
 	if rec := m.placements[chosen.keyspace]; (rec == nil && m.cfg.RequirePlacement) || (rec != nil && rec.state == placementRevoked) {
-		return nil, false
+		return nil
 	}
 	chosen.activeConns++
 	chosen.lastActiveAt = time.Now()
-	return &Handle{mgr: m, entry: chosen, tenantCtx: chosen.tenantCtx}, true
+	return &Handle{mgr: m, entry: chosen, tenantCtx: chosen.tenantCtx}
 }
 
 // Close stops background sweeping and closes all hydrated keyspace runtimes.

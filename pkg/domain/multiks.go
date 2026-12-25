@@ -16,6 +16,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -38,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -73,6 +76,15 @@ const (
 )
 
 type multiKSDomainState struct {
+	freezeMu         sync.Mutex
+	freezing         atomic.Bool
+	frozen           atomic.Bool
+	frozenMeta       []byte
+	frozenSchemaVer  int64
+	frozenTableCount int
+	thawCount        atomic.Int64
+	lastThawNs       atomic.Int64
+
 	ddlRunEnabled   bool
 	ddlMu           sync.Mutex
 	ddlState        atomic.Int32
@@ -207,6 +219,119 @@ func (do *Domain) QueryGuard() QueryGuard {
 		return nil
 	}
 	return do.multiKS.queryGuard
+}
+
+type frozenTable struct {
+	DBID int64
+	Info *model.TableInfo
+}
+
+// IsMultiKSMetadataFrozen reports whether the domain has dropped its table cache.
+func (do *Domain) IsMultiKSMetadataFrozen() bool {
+	return do.IsMultiKSMode() && do.multiKS.frozen.Load()
+}
+
+// FreezeMultiKSMetadata replaces idle table objects with one pointer-free JSON buffer.
+// Callers must not hold the manager lock, which isStillIdle acquires.
+func (do *Domain) FreezeMultiKSMetadata(isStillIdle func() bool) bool {
+	if !do.IsMultiKSMode() || do.infoCache == nil || do.infoCache.Data == nil {
+		return false
+	}
+	s := do.multiKS
+	s.freezeMu.Lock()
+	defer s.freezeMu.Unlock()
+	if s.frozen.Load() {
+		return false
+	}
+	is := do.InfoSchema()
+	if is == nil {
+		return false
+	}
+	ver := is.SchemaMetaVersion()
+	infos := do.infoCache.Data.SnapshotCachedTables(ver)
+	var payload []byte
+	if len(infos) > 0 {
+		snaps := make([]frozenTable, len(infos))
+		for i, info := range infos {
+			// DBID is excluded from TableInfo's JSON representation.
+			snaps[i] = frozenTable{DBID: info.DBID, Info: info}
+		}
+		var err error
+		payload, err = json.Marshal(snaps)
+		if err != nil {
+			logutil.BgLogger().Warn("cannot freeze table metadata", zap.Error(err))
+			return false
+		}
+	}
+	// An acquire between the final idle check and publication must wait for us.
+	s.freezing.Store(true)
+	defer s.freezing.Store(false)
+	if isStillIdle != nil && !isStillIdle() {
+		return false
+	}
+	do.infoCache.Data.ClearTableCache()
+	s.frozenMeta = payload
+	s.frozenSchemaVer = ver
+	s.frozenTableCount = len(infos)
+	s.frozen.Store(true)
+	return true
+}
+
+// ThawMultiKSMetadata restores cached tables before any acquiring caller proceeds.
+func (do *Domain) ThawMultiKSMetadata() {
+	if !do.IsMultiKSMode() {
+		return
+	}
+	s := do.multiKS
+	if !s.freezing.Load() && !s.frozen.Load() {
+		return
+	}
+	s.freezeMu.Lock()
+	defer s.freezeMu.Unlock()
+	if !s.frozen.Load() {
+		return
+	}
+	start := time.Now()
+	// Keep frozen set until restoration completes so concurrent callers also wait.
+	defer func() {
+		s.frozenMeta = nil
+		s.frozenSchemaVer = 0
+		s.frozenTableCount = 0
+		s.thawCount.Add(1)
+		s.lastThawNs.Store(time.Since(start).Nanoseconds())
+		s.frozen.Store(false)
+	}()
+	is := do.InfoSchema()
+	if len(s.frozenMeta) == 0 || is == nil || is.SchemaMetaVersion() != s.frozenSchemaVer {
+		return
+	}
+	var snaps []frozenTable
+	if err := json.Unmarshal(s.frozenMeta, &snaps); err != nil {
+		logutil.BgLogger().Warn("cannot decode frozen table metadata", zap.Error(err))
+		return
+	}
+	tbls := make([]table.Table, 0, len(snaps))
+	for _, snap := range snaps {
+		snap.Info.DBID = snap.DBID
+		tbl, err := infoschema.RebuildCachedTable(is, snap.Info)
+		if err != nil {
+			logutil.BgLogger().Warn("cannot restore frozen table", zap.Int64("tableID", snap.Info.ID), zap.Error(err))
+			continue
+		}
+		tbls = append(tbls, tbl)
+	}
+	do.infoCache.Data.RestoreTableCache(s.frozenSchemaVer, tbls)
+}
+
+// MultiKSFreezeStats returns the current snapshot size and cumulative thaw statistics.
+func (do *Domain) MultiKSFreezeStats() (frozen bool, frozenBytes uint64, frozenTables int, thawCount int64, lastThawMs float64) {
+	if !do.IsMultiKSMode() {
+		return
+	}
+	s := do.multiKS
+	s.freezeMu.Lock()
+	defer s.freezeMu.Unlock()
+	return s.frozen.Load(), uint64(len(s.frozenMeta)), s.frozenTableCount, s.thawCount.Load(), float64(s.lastThawNs.Load()) / float64(time.Millisecond)
 }
 
 // MultiKSISV2Stats reports ISv2 cache usage, indexed table versions, and live user tables.

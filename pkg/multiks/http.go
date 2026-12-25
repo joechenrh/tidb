@@ -46,6 +46,28 @@ func (m *Manager) writeStatus(w http.ResponseWriter) {
 	}
 }
 
+// FreezeHandler freezes the requested idle keyspace or all idle keyspaces if omitted.
+func (m *Manager) FreezeHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		ks := r.URL.Query().Get("keyspace")
+		frozen := 0
+		if ks == "" {
+			frozen = m.FreezeIdleNow()
+		} else if m.FreezeKeyspace(ks) {
+			frozen = 1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		status := m.SnapshotStatus()
+		if err := json.NewEncoder(w).Encode(map[string]any{"frozen": frozen, "keyspace": ks, "total_hydrated": status.TotalHydrated, "status": status}); err != nil {
+			logutil.BgLogger().Warn("failed to encode multi-keyspace freeze response", zap.Error(err))
+		}
+	}
+}
+
 // EvictHandler evicts the requested idle keyspace or all idle keyspaces if omitted.
 func (m *Manager) EvictHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
