@@ -644,15 +644,32 @@ func TestGCOldVersionPivotDeletedLeadsToTableNotExistsNormalSQL(t *testing.T) {
 	ok, _ := infoschema.IsV2(dom.InfoSchema())
 	require.True(t, ok)
 	tk.MustExec("create table t (id int)")
-	tk.MustExec("create table bump (id int)") // Bump schema version so cutVer is between CREATE and ALTER.
+	// Cache two superseded versions and the pivot before advancing cutVer.
+	tk.MustQuery("select * from t")
+	tk.MustExec("alter table t alter column id set default 1")
+	tk.MustQuery("select * from t")
+	tk.MustExec("alter table t alter column id set default 2")
+	tk.MustQuery("select * from t")
+	tk.MustExec("create table bump (id int)") // Bump schema version so cutVer is between ALTERs.
 	tkTxn := testkit.NewTestKit(t, store)
 	tkTxn.MustExec("use test")
 	tkTxn.MustExec("begin") // Start txn before DDL; don't touch `t` or MDL may block the DDL job.
 	defer tkTxn.MustExec("rollback")
 	cutVer := tkTxn.Session().GetInfoSchema().SchemaMetaVersion()
 	tk.MustExec("alter table t add column d int")
-	dom.InfoCache().Data.GCOldVersion(cutVer)
-	tkTxn.MustExec("select id from t")
+	tk.MustQuery("select id, d from t")
+
+	data := dom.InfoCache().Data
+	bytesBefore, cachedBefore, _ := data.CacheStats()
+	data.GCOldVersion(cutVer)
+	bytesAfter, cachedAfter, _ := data.CacheStats()
+	require.Equal(t, cachedBefore-2, cachedAfter)
+	require.Less(t, bytesAfter, bytesBefore)
+
+	// Both the pivot and the current table must be served without a reload.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", `return(true)`)
+	tkTxn.MustQuery("select id from t")
+	tk.MustQuery("select id, d from t")
 }
 
 func TestGCOldVersionPivotDeletedLeadsToReferredFKMissing(t *testing.T) {

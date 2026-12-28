@@ -533,7 +533,11 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 	if succ1 {
 		succ2 = isd.byName.CompareAndSwap(byNameOld, byNameNew)
 	}
-	if !succ1 || !succ2 {
+	if succ1 && succ2 {
+		for _, ti := range dels {
+			isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+		}
+	} else {
 		logutil.BgLogger().Info("infoschema v2 GCOldVersion() writes conflict",
 			zap.Bool("byID", succ1), zap.Bool("byName", succ2))
 	}
